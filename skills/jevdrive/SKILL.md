@@ -23,7 +23,7 @@ Write the goal as the end state, in plain words: "Open the Bluetooth page in Sys
 
 ## Read the result
 
-- `status: "done"`: Jev chose "goal complete". Look at `surface` (window title / page URL) or the `screenshot` if the outcome matters.
+- `status: "done"`: Jev chose "goal complete". `final_view` is what the window shows now (native: title and visible text; browser: page title, URL, headings). Answer from it; you don't need to read the screen again.
 - `status: "handoff"`: Jev stopped. `reason` says why, `next` says what to do, `steps_taken` lists what happened, `top_candidates` shows what Jev was considering, and `screenshot` is the current window.
   - `model_abstained`: usually the next step needs text, or the element is not clickable.
   - `low_confidence`, `no_progress`, `step_budget`, `action_failed`: give guidance, act yourself, or narrow the goal.

@@ -349,7 +349,7 @@ const ACT_YOURSELF =
   "For native apps you can also act with your own cua-driver (run_steps on surface.pid/window_id, targeting role+name), then resume.";
 
 const NEXT: Record<StopReason, string> = {
-  done: "Jev chose goal_complete. Check the screenshot or window yourself if the result matters.",
+  done: "Jev chose goal_complete. final_view shows what the window displays now; no need to look again.",
   low_confidence: `Jev was unsure; see top_candidates and the screenshot. ${ACT_YOURSELF}`,
   model_abstained: `Jev found no suitable element; the next step may need typed text. ${ACT_YOURSELF}`,
   no_progress: `Actions stopped changing the window or it went in a cycle. ${ACT_YOURSELF}`,
