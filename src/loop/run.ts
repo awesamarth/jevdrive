@@ -1,0 +1,374 @@
+// The loop: observe → candidates → Jev → act. Stops with "done", or hands off to the calling agent.
+//
+// A run's whole state lives in its run folder (run.json + steps.jsonl + screenshots), so a run can be
+// resumed or stopped from a different process than the one that started it (CLI and MCP alike).
+// Live surfaces (open windows, browser tabs) are also cached in-process, so an MCP server resumes
+// exactly where it stopped; a new process reattaches or reopens from the persisted SurfaceRef.
+import { appendFile, mkdir, readdir, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { decide, DONE, HANDOFF, JEV_MODEL, type Decision } from "../decide/jev";
+import { fingerprint, volatileShapes } from "./progress";
+import { acquireAppLock } from "./lock";
+import { NativeSurface } from "../surface/native";
+import { BrowserSurface } from "../surface/browser";
+import type { BrowserMode, Observation, Surface, SurfaceRef } from "../surface/types";
+import { resolveBrowser } from "../surface/browsers";
+
+export type StopReason =
+  | "done"
+  | "low_confidence" // Jev's top pick is below minConfidence
+  | "model_abstained" // Jev picked "none of these" (often: the next step needs typed text)
+  | "no_progress" // actions stopped changing the window, or it cycled back to an earlier state
+  | "step_budget"
+  | "action_failed"
+  | "stopped" // the caller asked to stop
+  | "error";
+
+export type RunStatus = "running" | "done" | "handoff" | "stopped" | "error";
+
+export interface RunOptions {
+  maxSteps: number; // per run_task / resume call
+  minConfidence: number;
+}
+
+export interface StepLog {
+  step: number;
+  snapshot_id: string;
+  candidates: number;
+  decision: Omit<Decision, "probabilities"> & { top: [string, number][] };
+  action?: { candidate: string; kind: string; ok: boolean; message?: string; cua_ms: number };
+  changed?: boolean;
+}
+
+export interface TopCandidate {
+  id: string;
+  p: number;
+  /** Native apps: how the caller can target this element with its own cua-driver run_steps. */
+  target?: { role: string; name: string };
+}
+
+/** Persisted as <run_dir>/run.json. */
+export interface RunRecord {
+  run_id: string;
+  model: string;
+  goal: string;
+  app: string;
+  /** Optional window title substring the caller asked for; otherwise the app's frontmost window. */
+  window_hint?: string;
+  surface?: SurfaceRef;
+  status: RunStatus;
+  reason?: StopReason;
+  error?: string;
+  options: RunOptions;
+  history: string[]; // what has been done so far, in plain words; also sent to Jev
+  steps: StepLog[];
+  snapshot_id?: string;
+  top_candidates: TopCandidate[];
+  screenshot?: string;
+  totals: { steps: number; jev_ms: number; cua_ms: number; wall_ms: number; input_tokens: number; cost_usd: number };
+  created_at: string;
+  updated_at: string;
+  run_dir: string;
+}
+
+export const DEFAULT_OPTIONS: RunOptions = { maxSteps: 12, minConfidence: 0.35 };
+
+export function runsDir(): string {
+  return process.env.JEVDRIVE_RUNS_DIR ?? join(homedir(), ".jevdrive", "runs");
+}
+
+const locksDir = () => join(runsDir(), "..", "locks");
+
+/** Delete finished runs older than `olderThanMs`. Running runs are kept. */
+export async function cleanRuns(olderThanMs: number): Promise<{ removed: string[]; kept: number }> {
+  const removed: string[] = [];
+  let kept = 0;
+  if (!existsSync(runsDir())) return { removed, kept };
+  const cutoff = Date.now() - olderThanMs;
+  for (const id of await readdir(runsDir())) {
+    const r: RunRecord | undefined = await Bun.file(join(runsDir(), id, "run.json")).json().catch(() => undefined);
+    const updated = r ? Date.parse(r.updated_at) : 0;
+    if (r?.status === "running" || updated > cutoff) {
+      kept++;
+      continue;
+    }
+    await rm(join(runsDir(), id), { recursive: true, force: true });
+    removed.push(id);
+  }
+  return { removed, kept };
+}
+
+const runDirOf = (runId: string) => {
+  if (!/^[\w-]+$/.test(runId)) throw new Error(`invalid run_id: ${runId}`);
+  return join(runsDir(), runId);
+};
+
+async function save(r: RunRecord): Promise<void> {
+  r.updated_at = new Date().toISOString();
+  await Bun.write(join(r.run_dir, "run.json"), JSON.stringify(r, null, 2));
+}
+
+export async function loadRun(runId: string): Promise<RunRecord> {
+  const file = Bun.file(join(runDirOf(runId), "run.json"));
+  if (!(await file.exists())) throw new Error(`unknown run_id: ${runId}`);
+  return file.json();
+}
+
+export async function listRuns(limit = 10): Promise<string[]> {
+  if (!existsSync(runsDir())) return [];
+  return (await readdir(runsDir())).sort().reverse().slice(0, limit);
+}
+
+/** Ask a running run to stop; it checks for this before each step. */
+export async function requestStop(runId: string): Promise<void> {
+  await loadRun(runId);
+  await Bun.write(join(runDirOf(runId), "STOP"), new Date().toISOString());
+}
+
+// Top picks with non-trivial probability (always at least the first).
+const topOf = (p: Record<string, number>, n = 5) =>
+  (Object.entries(p).sort((a, b) => b[1] - a[1]) as [string, number][])
+    .slice(0, n)
+    .filter(([, v], i) => i === 0 || v >= 0.01);
+
+// Surfaces opened by this process, by run id.
+const live = new Map<string, Surface>();
+
+export interface StartInput {
+  goal: string;
+  /** Native app name or bundle id; or a Chromium browser (Chrome, Brave, Edge, ...) for browser runs. */
+  app?: string;
+  window?: string;
+  /** Browser runs: start at this URL. */
+  url?: string;
+  /** Browser runs: "isolated" (fresh profile, default with a url) or "mine" (your browser with its logins). */
+  browser?: BrowserMode;
+  options?: Partial<RunOptions>;
+}
+
+export async function startRun(input: StartInput): Promise<RunRecord> {
+  const browserMode: BrowserMode | undefined =
+    input.browser ?? (input.url ? "isolated" : resolveBrowser(input.app) ? "mine" : undefined);
+  if (!browserMode && !input.app) throw new Error("give an app (native runs) or a url / browser mode (browser runs)");
+
+  const runId = `${new Date().toISOString().replace(/[:.]/g, "-")}-${Math.random().toString(36).slice(2, 6)}`;
+  const runDir = runDirOf(runId);
+  await mkdir(runDir, { recursive: true });
+  const now = new Date().toISOString();
+  const r: RunRecord = {
+    run_id: runId,
+    model: JEV_MODEL,
+    goal: input.goal,
+    app: browserMode ? (resolveBrowser(input.app)?.name ?? input.app ?? "browser") : input.app!,
+    window_hint: input.window,
+    status: "running",
+    options: { ...DEFAULT_OPTIONS, ...input.options },
+    history: [],
+    steps: [],
+    top_candidates: [],
+    totals: { steps: 0, jev_ms: 0, cua_ms: 0, wall_ms: 0, input_tokens: 0, cost_usd: 0 },
+    created_at: now,
+    updated_at: now,
+    run_dir: runDir,
+  };
+  await save(r);
+  return drive(r, async () =>
+    browserMode
+      ? BrowserSurface.open(browserMode, { url: input.url, windowTitle: input.window, browser: input.app })
+      : NativeSurface.open(input.app!, input.window),
+  );
+}
+
+export interface TypeInput {
+  text: string;
+  /** Field to type into: a candidate id or the field's visible name. Default: the focused / only field. */
+  field?: string;
+  /** Press Enter after typing. */
+  submit?: boolean;
+  /** Keep the text out of run logs and out of what Jev sees (passwords, codes). */
+  secret?: boolean;
+}
+
+export async function resumeRun(
+  runId: string,
+  opts: { guidance?: string; type?: TypeInput } = {},
+  options?: Partial<RunOptions>,
+): Promise<RunRecord> {
+  const r = await loadRun(runId);
+  if (r.status === "running") throw new Error(`run ${runId} is still running`);
+  if (r.status === "done") throw new Error(`run ${runId} is already done; start a new run_task for a new goal`);
+  r.status = "running";
+  r.reason = undefined;
+  r.error = undefined;
+  r.options = { ...r.options, ...options };
+  await Bun.file(join(r.run_dir, "STOP")).delete().catch(() => {});
+  await save(r);
+
+  return drive(r, async () => {
+    let s = live.get(r.run_id);
+    if (s && !(await s.alive())) s = undefined;
+    if (!s) {
+      if (!r.surface) throw new Error("this run never opened a window; start a new run_task");
+      if (r.surface.kind === "native") s = await NativeSurface.reopen(r.surface, r.window_hint);
+      else {
+        const re = await BrowserSurface.reopen(r.surface);
+        s = re.surface;
+        if (re.note) r.history.push(`(${re.note})`);
+      }
+    }
+    if (opts.type) {
+      await s.observe(); // fresh refs for the field lookup
+      const where = await s.type(opts.type.text, opts.type);
+      const what = opts.type.secret ? "hidden text" : JSON.stringify(opts.type.text);
+      r.history.push(`the calling agent typed ${what} into ${where}${opts.type.submit ? " and pressed Enter" : ""}`);
+    }
+    r.history.push(
+      opts.guidance
+        ? `the calling agent says: ${opts.guidance}`
+        : opts.type
+          ? "the calling agent handed control back"
+          : "the calling agent took over, then handed control back",
+    );
+    return s;
+  });
+}
+
+async function drive(r: RunRecord, open: () => Promise<Surface>): Promise<RunRecord> {
+  const started = performance.now();
+  const log = (obj: unknown) => appendFile(join(r.run_dir, "steps.jsonl"), JSON.stringify(obj) + "\n");
+  const recent: string[] = []; // fingerprints seen in this drive, for cycle detection
+  let volatile = new Set<string>();
+  let release: (() => Promise<void>) | undefined;
+  let surface: Surface | undefined;
+  let stepsThisCall = 0;
+
+  const finish = async (status: RunStatus, reason: StopReason, error?: string): Promise<RunRecord> => {
+    r.status = status;
+    r.reason = reason;
+    r.error = error;
+    r.totals.wall_ms = Math.round(r.totals.wall_ms + performance.now() - started);
+    r.totals.jev_ms = Math.round(r.totals.jev_ms);
+    r.totals.cua_ms = Math.round(r.totals.cua_ms);
+    if (surface) r.surface = surface.ref();
+    if ((status === "handoff" || status === "error") && surface) {
+      r.screenshot = await surface.screenshot(join(r.run_dir, `step-${r.totals.steps}.png`));
+    }
+    await save(r);
+    await release?.();
+    return r;
+  };
+
+  try {
+    let t = performance.now();
+    surface = await open();
+    live.set(r.run_id, surface);
+    r.surface = surface.ref();
+    release = await acquireAppLock(locksDir(), surface.pid, r.run_id);
+    // Two reads without acting: whatever differs is content that moves on its own.
+    const before = await surface.observe();
+    await Bun.sleep(600);
+    let obs: Observation = await surface.observe();
+    volatile = volatileShapes(before.text, obs.text);
+    r.totals.cua_ms += performance.now() - t;
+
+    while (true) {
+      if (existsSync(join(r.run_dir, "STOP"))) return finish("stopped", "stopped");
+      if (stepsThisCall >= r.options.maxSteps) return finish("handoff", "step_budget");
+
+      const fp = fingerprint(obs.text, volatile);
+      recent.push(fp);
+      r.snapshot_id = obs.snapshotId;
+      const candidates = obs.candidates;
+      const d = await decide({ goal: r.goal, app: surface.appName, tree: obs.text, history: r.history, candidates });
+      const step = ++r.totals.steps;
+      stepsThisCall++;
+      r.totals.jev_ms += d.ms;
+      r.totals.input_tokens += d.inputTokens;
+      r.totals.cost_usd += d.costUsd;
+      const byId = new Map(candidates.map((c) => [c.id, c] as const));
+      const top = topOf(d.probabilities);
+      r.top_candidates = top.map(([id, p]) => {
+        const c = byId.get(id);
+        return c && surface!.kind === "native" ? { id, p, target: { role: c.role.replace(/^AX/, "").toLowerCase(), name: c.label } } : { id, p };
+      });
+      const { probabilities, ...rest } = d;
+      const entry: StepLog = { step, snapshot_id: obs.snapshotId, candidates: candidates.length, decision: { ...rest, top } };
+      const record = async () => {
+        r.steps.push(entry);
+        await log(entry);
+        r.surface = surface!.ref();
+        await save(r);
+      };
+
+      if (d.choice === DONE) { await record(); return finish("done", "done"); }
+      if (d.choice === HANDOFF) { await record(); return finish("handoff", "model_abstained"); }
+      if (d.confidence < r.options.minConfidence) { await record(); return finish("handoff", "low_confidence"); }
+
+      const cand = byId.get(d.choice)!;
+      t = performance.now();
+      const act = await surface.act(cand);
+      const cuaMs = performance.now() - t;
+      r.totals.cua_ms += cuaMs;
+      entry.action = { candidate: cand.id, kind: cand.kind, ok: act.ok, message: act.message, cua_ms: Math.round(cuaMs) };
+      const verb = cand.kind === "click" ? `pressed "${cand.label}"` : cand.label === "scroll down" ? "scrolled down" : "scrolled up";
+      if (!act.ok || !act.obs) {
+        r.history.push(`tried: ${verb}, but the action failed`);
+        await record();
+        return finish("handoff", "action_failed");
+      }
+
+      obs = act.obs;
+      const next = fingerprint(obs.text, volatile);
+      entry.changed = next !== fp;
+      const unchanged = cand.kind === "click" ? " (nothing visibly changed)" : " (nothing changed: already at the end in that direction)";
+      r.history.push(`${verb}${entry.changed ? "" : unchanged}`);
+      await record();
+
+      // No progress: two no-op actions in a row, or the window returned to a state seen in the last 4 steps.
+      const noops = r.steps.slice(-2).filter((s) => s.changed === false).length;
+      if (noops >= 2 || (entry.changed && recent.slice(-4, -1).includes(next))) return finish("handoff", "no_progress");
+    }
+  } catch (e) {
+    return finish("error", "error", e instanceof Error ? e.message : String(e));
+  }
+}
+
+// ---- what the calling agent sees -------------------------------------------------------------
+
+const ACT_YOURSELF =
+  "Call resume with `type` ({text, field?, submit?, secret?}) to have jevdrive type your text, or with `guidance`. " +
+  "For native apps you can also act with your own cua-driver (run_steps on surface.pid/window_id, targeting role+name), then resume.";
+
+const NEXT: Record<StopReason, string> = {
+  done: "Jev chose goal_complete. Check the screenshot or window yourself if the result matters.",
+  low_confidence: `Jev was unsure; see top_candidates and the screenshot. ${ACT_YOURSELF}`,
+  model_abstained: `Jev found no suitable element; the next step may need typed text. ${ACT_YOURSELF}`,
+  no_progress: `Actions stopped changing the window or it went in a cycle. ${ACT_YOURSELF}`,
+  step_budget: "The step budget ran out. Call resume to continue, or narrow the goal.",
+  action_failed: `Cua Driver could not perform the chosen action. ${ACT_YOURSELF}`,
+  stopped: "The run was stopped on request. Call resume to continue.",
+  error: "Something failed (see error). Fix it, then call resume.",
+};
+
+/** Compact, structured result for the calling agent (MCP tool result / CLI stdout). */
+export function summarize(r: RunRecord) {
+  return {
+    run_id: r.run_id,
+    status: r.status,
+    reason: r.reason,
+    ...(r.error ? { error: r.error } : {}),
+    next: r.reason ? NEXT[r.reason] : "Run in progress; call status again.",
+    goal: r.goal,
+    app: r.app,
+    surface: r.surface,
+    snapshot_id: r.snapshot_id,
+    steps_taken: r.history,
+    top_candidates: r.top_candidates,
+    screenshot: r.screenshot,
+    totals: { ...r.totals, cost_usd: Number(r.totals.cost_usd.toFixed(6)) },
+    model: r.model,
+    run_dir: r.run_dir,
+  };
+}

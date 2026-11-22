@@ -1,0 +1,75 @@
+// Native window surface: Cua's accessibility tree, clicks by element token.
+import * as cua from "../driver/cua";
+import { buildCandidates, parseTree } from "../candidates/tree";
+import type { ActOutcome, Observation, Surface, SurfaceRef } from "./types";
+
+export class NativeSurface implements Surface {
+  readonly kind = "native" as const;
+  private last?: Observation;
+
+  private constructor(
+    private readonly app: string,
+    private win: cua.WindowRef,
+  ) {}
+
+  static async open(app: string, windowTitle?: string): Promise<NativeSurface> {
+    return new NativeSurface(app, await cua.openApp(app, windowTitle));
+  }
+
+  /** Reattach to a persisted window, or reopen the app if that window is gone. */
+  static async reopen(ref: Extract<SurfaceRef, { kind: "native" }>, windowTitle?: string): Promise<NativeSurface> {
+    const win: cua.WindowRef = { pid: ref.pid, window_id: ref.window_id, app_name: ref.app, title: ref.title };
+    if (await cua.windowExists(win)) return new NativeSurface(ref.app, win);
+    return NativeSurface.open(ref.app, windowTitle);
+  }
+
+  get appName() {
+    return this.win.app_name;
+  }
+  get pid() {
+    return this.win.pid;
+  }
+
+  private toObs(state: cua.WindowState): Observation {
+    const text = state.tree_markdown ?? "";
+    this.win.title = String(state.window_title ?? this.win.title);
+    return (this.last = {
+      snapshotId: state.snapshot_id,
+      text,
+      title: this.win.title,
+      candidates: buildCandidates(parseTree(text)),
+    });
+  }
+
+  async observe(): Promise<Observation> {
+    return this.toObs(await cua.observe(this.win));
+  }
+
+  async act(c: { index: number; kind: string }): Promise<ActOutcome> {
+    if (c.kind !== "click" || !this.last) return { ok: false, message: `unsupported action ${c.kind}` };
+    const act = await cua.clickAndObserve(this.win, `${this.last.snapshotId}:${c.index}`);
+    if (!act.ok || !act.state?.tree_markdown) return { ok: false, message: act.steps[0]?.message };
+    return { ok: true, message: act.steps[0]?.message, obs: this.toObs(act.state) };
+  }
+
+  async type(text: string, opts: { field?: string; submit?: boolean }): Promise<string> {
+    const target = opts.field ? { role: "textfield", name: opts.field.replace(/^textfield:/, "") } : {};
+    const steps: unknown[] = [{ type_text: { pid: this.win.pid, window_id: this.win.window_id, ...target, text } }];
+    if (opts.submit) steps.push({ press_key: { pid: this.win.pid, window_id: this.win.window_id, key: "return" } });
+    const res = await cua.call("run_steps", { pid: this.win.pid, window_id: this.win.window_id, steps });
+    if (!res.ok) throw new Error(`typing failed: ${JSON.stringify(res.steps?.find((s: any) => !s.ok) ?? res).slice(0, 300)}`);
+    return opts.field ? `the field "${target.name}"` : "the focused field";
+  }
+
+  screenshot(path: string) {
+    return cua.screenshot(this.win, path);
+  }
+
+  alive() {
+    return cua.windowExists(this.win);
+  }
+
+  ref(): SurfaceRef {
+    return { kind: "native", app: this.app, pid: this.win.pid, window_id: this.win.window_id, title: this.win.title };
+  }
+}

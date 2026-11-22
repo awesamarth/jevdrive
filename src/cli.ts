@@ -1,0 +1,109 @@
+#!/usr/bin/env bun
+// jevdrive CLI. Results are JSON on stdout. Exit 0 for done and handoff (both are normal outcomes), 1 for errors.
+import { parseArgs } from "node:util";
+import { cleanRuns, listRuns, loadRun, requestStop, resumeRun, startRun, summarize } from "./loop/run";
+import { shutdown } from "./driver/cua";
+
+const USAGE = `jevdrive: cheap, fast computer use. Jev decides, Cua Driver acts.
+
+Usage:
+  jevdrive run <goal> --app <name|bundle-id> [--window <title part>] [--max-steps N]
+  jevdrive run <goal> --url <url> [--app Brave|Chrome|Edge] [--browser isolated|mine] [--max-steps N]
+  jevdrive run <goal> --app Brave                    (your Brave, current tab; same for Chrome/Edge)
+  jevdrive resume <run_id> [--guidance <text>] [--type <text> [--field <name>] [--submit] [--secret]] [--max-steps N]
+  jevdrive status [run_id]
+  jevdrive stop <run_id>
+  jevdrive clean [--older-than 7d]   delete finished runs (default: older than 7 days)
+  jevdrive mcp                  start the MCP stdio server
+
+Needs TYPESAFE_API_KEY and a running Cua Driver daemon (cua-driver serve).`;
+
+const { values, positionals } = parseArgs({
+  allowPositionals: true,
+  options: {
+    app: { type: "string" },
+    window: { type: "string" },
+    "older-than": { type: "string" },
+    "max-steps": { type: "string" },
+    guidance: { type: "string" },
+    url: { type: "string" },
+    browser: { type: "string" },
+    type: { type: "string" },
+    field: { type: "string" },
+    submit: { type: "boolean" },
+    secret: { type: "boolean" },
+    help: { type: "boolean", short: "h" },
+  },
+});
+
+const [cmd, arg] = positionals;
+const maxSteps = values["max-steps"] ? Number(values["max-steps"]) : undefined;
+const out = (v: unknown) => console.log(JSON.stringify(v, null, 2));
+
+function parseDuration(s: string): number {
+  const m = /^(\d+)\s*(m|h|d)$/.exec(s.trim());
+  if (!m) throw new Error(`bad duration "${s}"; use e.g. 30m, 12h, 7d, or 0d for all finished runs`);
+  return Number(m[1]) * { m: 60_000, h: 3_600_000, d: 86_400_000 }[m[2] as "m" | "h" | "d"];
+}
+
+async function main(): Promise<number> {
+  if (values.help || !cmd) {
+    console.error(USAGE);
+    return cmd ? 0 : 1;
+  }
+  switch (cmd) {
+    case "run": {
+      if (!arg || !(values.app || values.url || values.browser)) throw new Error("usage: jevdrive run <goal> --app <name> | --url <url> | --browser isolated|mine");
+      if (values.browser && values.browser !== "isolated" && values.browser !== "mine") throw new Error("--browser must be isolated or mine");
+      const r = await startRun({
+        goal: arg,
+        app: values.app,
+        window: values.window,
+        url: values.url,
+        browser: values.browser as "isolated" | "mine" | undefined,
+        options: { maxSteps },
+      });
+      out(summarize(r));
+      return r.status === "error" ? 1 : 0;
+    }
+    case "resume": {
+      if (!arg) throw new Error("usage: jevdrive resume <run_id>");
+      const type =
+        values.type !== undefined ? { text: values.type, field: values.field, submit: values.submit, secret: values.secret } : undefined;
+      const r = await resumeRun(arg, { guidance: values.guidance, type }, { maxSteps });
+      out(summarize(r));
+      return r.status === "error" ? 1 : 0;
+    }
+    case "status":
+      out(arg ? summarize(await loadRun(arg)) : { recent_runs: await listRuns() });
+      return 0;
+    case "stop":
+      if (!arg) throw new Error("usage: jevdrive stop <run_id>");
+      await requestStop(arg);
+      out({ run_id: arg, stop_requested: true });
+      return 0;
+    case "clean": {
+      out(await cleanRuns(parseDuration(values["older-than"] ?? "7d")));
+      return 0;
+    }
+    case "mcp": {
+      const { serveMcp } = await import("./mcp");
+      await serveMcp();
+      return -1; // keep running
+    }
+    default:
+      throw new Error(`unknown command: ${cmd}\n\n${USAGE}`);
+  }
+}
+
+try {
+  const code = await main();
+  if (code >= 0) {
+    await shutdown();
+    process.exit(code);
+  }
+} catch (e) {
+  out({ error: e instanceof Error ? e.message : String(e) });
+  await shutdown();
+  process.exit(1);
+}

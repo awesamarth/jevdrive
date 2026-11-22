@@ -1,0 +1,194 @@
+# jevdrive — agent brief
+
+Read this before doing anything. Written Nov 22, 2026 for a fresh agent with no prior context.
+
+## What we're building
+
+**jevdrive**: cheap, fast computer use for any AI agent. TypeSafe's **Jev** model makes the step-by-step UI decisions. **Cua Driver** observes the screen and performs the actions. The calling agent (ChatGPT desktop, Claude Code, Codex, Pi, ...) acts as the "brain" and is only pulled in when Jev gets stuck.
+
+Pitch: *"Jev is the reflex, your agent is the brain."* Frontier-model computer use sends a tree or screenshot to an expensive model on every click. Jev picks from a fixed set of options in ~0.1–0.4 s, at roughly 1/100th of the cost.
+
+## Why (owner context)
+
+- Owner: Samarth Saxena (github `awesamarth`). Main goal: **get TypeSafe's attention** (the company behind Jev) with a concrete, useful product. A pile of demos isn't enough; his earlier "Jev Experiments" got no traction.
+- It also serves as a portfolio piece. Quality, honesty of claims, and a clear benchmark matter more than feature count.
+- Preferences: TypeScript, **bun/bunx** (not npm/npx), `rg`, tmux for long-running processes. Pi is his daily coding agent. Don't edit unrelated repos.
+
+## Decisions already made (don't relitigate without asking)
+
+1. **Depend on Cua Driver, don't fork it.** Cua Driver is MIT and written in Rust (~490k lines, Mac/Win/Linux). Reasons:
+   - On macOS, the Accessibility and Screen Recording grants belong to `CuaDriver.app`, which Cua signs. So we need no Apple Developer ID, no notarization, and no TCC (macOS privacy permission) handling of our own.
+   - We get Windows/Linux and upstream fixes for free.
+   - Avoids "rebranded cua" optics. Credit it openly: "Built on Cua Driver".
+2. **Language: TypeScript on Bun.** Distribute via npm, plus `bun build --compile` single binaries later. Rust was considered and rejected: we don't own the driver, and TS is the owner's main stack. Both SDKs exist in TS.
+3. **Name: `jevdrive`**. npm placeholder `jevdrive@0.0.0` published Nov 22 by `awesamarth` to reserve it; private GitHub repo `awesamarth/jevdrive` created (empty, `origin` set). `jevpilot` is taken by an unrelated project, and `jev-pilot` is blocked by npm's punctuation-similarity rule.
+4. **Single-install UX:** a `jevdrive setup` command does four things:
+   - checks for cua-driver;
+   - if it's missing, runs Cua's official installer *after showing the user the command*;
+   - runs `cua-driver permissions grant`;
+   - writes MCP config and skills for the user's agents.
+5. **Jev-first.** Keep the decision provider behind an interface so other models could plug in later. Don't build that out now.
+6. **Trust Jev's "done" (owner's call, Nov 22).** Completion is a reserved `goal_complete` option in the same Choice as the next element. No separate Noul, no code-side verification of the goal, no extra friction. The safety nets that stay are the confidence gate, no-progress detection and the step budget.
+7. **Cua transport: `@trycua/cua-driver` SDK** via `CuaDriver.connect()` to the CuaDriver.app daemon (never `create()`, which silently falls back to an in-process runtime that attributes TCC permissions to our process). If the daemon is down, fail with a clear message.
+
+## Architecture
+
+```
+calling agent (ChatGPT desktop / Claude Code / Codex / Pi)
+   │  MCP stdio tool or CLI (JSON)
+   ▼
+jevdrive  ── loop: observe → build candidates → Jev Choice → act
+   │            └─ on low confidence / stall / needs free text → HANDOFF to caller
+   ▼
+Cua Driver daemon (via @trycua/cua-driver SDK, connect())
+   ▼
+OS accessibility + background input → apps
+```
+
+### Core loop (per step)
+
+1. **Observe:**
+   - Call `get_window_state` (pid, window_id) to get the AX tree as compact markdown, where rows `[N]` are addressed by `element_token` `<snapshot_id>:N`, plus a screenshot.
+   - Use `include_screenshot:false` when pixels aren't needed. For re-reads after acting, use diff reads (`since:"latest"`).
+   - Default walk is 250 nodes; use `query` / `max_depth` to narrow.
+   - We read with `timeout_ms: 3000`: Cua's default 1000 ms budget returned a PARTIAL tree for System Settings (search field missing).
+2. **Candidates** (`src/candidates/tree.ts`):
+   - Turn tree rows into candidates with stable IDs: `role:label`, plus parent/ordinal on duplicates, not the raw index.
+   - Only enabled, labelled, clickable elements: anything with `press`, plus `AXRow`/`AXCell`/`AXLink` (System Settings sidebar rows have no `press` and take their label from a child `AXStaticText`).
+   - Reserved options: `goal_complete` and `none_of_these` (handoff).
+   - No risk filter (owner, Nov 22): Cua executes what it is told and the calling agent owns the goal. The calling agent does not see each click, so safety lives in how it writes the goal.
+3. **Decide:** one Jev `Choice` over candidates + reserved options, with goal, app, `actions_taken_so_far` and the tree in `state`. Gate on `confidence` (`minConfidence` 0.35, a placeholder until benchmark data exists).
+4. **Act:** `run_steps` with one click by `element_token` and `observe: {since: null}` (full tree back in the same call). Only clicks for now; Jev never types.
+5. **Stop** on `goal_complete`, `none_of_these`, low confidence, no progress (two no-op actions in a row, or a cycle back to a state from the last 4 steps), step budget, action failure, or a stop request. Everything except `done` is a **handoff**.
+
+### Handoff payload (the differentiator)
+
+When Jev can't proceed, return structured JSON to the calling agent so it doesn't start over (`summarize()` in `src/loop/run.ts`):
+- `run_id`, `status`, `reason`, and `next` (what the caller should do, in words)
+- goal, app, window `{pid, window_id, title}`, `snapshot_id`
+- `steps_taken` (plain-language history)
+- `top_candidates` with probabilities and `target: {role, name}`
+- screenshot path, totals (steps, Jev ms, Cua ms, wall ms, input tokens, est. cost)
+
+**Cua element tokens are session-scoped.** A token from our SDK session is rejected in the caller's `cua-driver` session ("pid has no current snapshot in this session"). So handoffs give `role` + `name`, which `run_steps` can target directly (`{click: {role, name}}`, `{type_text: {role:"textfield", name:"Search", text}}`).
+
+The caller can either:
+- act itself (e.g. with cua-driver tools directly, or by supplying text), then call `jevdrive` again with `resume`; or
+- send a narrower sub-goal.
+
+The calling agent supplies free text such as form values and messages. Jev never invents text.
+
+### Surfaces
+
+- **MCP stdio server** (`jevdrive mcp`, `src/mcp.ts`): `run_task(goal, app, window?, max_steps?)`, `resume(run_id, guidance?, max_steps?)`, `status(run_id?)`, `stop(run_id)`. ChatGPT desktop supports local stdio MCP (Settings → MCP servers; config shared with Codex in `~/.codex/config.toml`).
+- **CLI** (`src/cli.ts`): `run`, `resume`, `status`, `stop`, `mcp`; JSON on stdout; exit 0 for done and handoff, 1 for errors.
+- **SKILL.md:** for agents with skills (Pi, Claude Code, Codex). Not written yet.
+- Every run writes `~/.jevdrive/runs/<run_id>/` (override: `JEVDRIVE_RUNS_DIR`): `run.json` (full state, rewritten each step), `steps.jsonl`, and a screenshot on handoff. Resume and stop work across processes because all state is on disk; stop is a `STOP` file checked before each step.
+
+## External facts (verified Nov 21–22, 2026)
+
+### Cua Driver
+
+- Installed locally: **cua-driver 0.56.4** at `/Applications/CuaDriver.app`, symlinked to `~/.local/bin/cua-driver`. Permissions are granted.
+- The daemon runs in tmux session `cua` (`cua-driver serve`). Socket: `~/Library/Caches/cua-driver/cua-driver.sock`. If the daemon is down, restart with `tmux new -d -s cua 'cua-driver serve'`.
+- Useful commands:
+  - `cua-driver list-tools`, `cua-driver describe <tool>`
+  - `cua-driver call <tool> '<json>'`
+  - `cua-driver mcp`, `cua-driver mcp-config --client <name>`
+  - `cua-driver manifest`
+  - `cua-driver status`, `cua-driver doctor`
+- TS SDK: `@trycua/cua-driver` (0.56.x, Rust-backed). On macOS it talks to the `CuaDriver.app` daemon. Works under Bun. `callTool(name, json)` returns `{structuredJson, rawJson, images[{mimeType, dataBase64}], isError, errorCode}`.
+- Measured Nov 22 on Calculator (5 runs each, small sample): `get_window_state` CLI 62 ms vs SDK 47 ms; `run_steps` click+observe CLI ~1007 ms vs SDK ~574 ms. Inside the loop, SDK click+full-read was ~800–950 ms per action: the gap was **Cua's agent cursor animation**. With `set_agent_cursor_enabled:false` on a named session, native click+full-read median ~530 ms vs ~910 ms (Calculator, 6 clicks × 2 runs each); browser clicks ~0.3 s vs 0.6–1.5 s. jevdrive turns the cursor off by default (`JEVDRIVE_CURSOR=1` shows it). Benchmark arms that drive cua-driver directly keep the cursor on unless we turn it off there too; note it either way. System Settings actions took ~2.2 s (with cursor).
+- Installer: `curl -fsSL https://cua.ai/driver/install.sh | bash` (macOS/Linux), `irm https://cua.ai/driver/install.ps1 | iex` (Windows). Telemetry is on by default; document `cua-driver telemetry disable`. Note that the installer auto-wires MCP into Claude Code, Codex and Cursor.
+- The API moves fast. Pin a minimum version and feature-check through `cua-driver manifest` / `list-tools`.
+
+### Jev / TypeSafe
+
+- Endpoint: `POST https://api.typesafe.ai/v1/systemone` with `Authorization: Bearer $TYPESAFE_API_KEY`.
+- Request body: `{model, state, questions}`. `model` is `jev-latest`, which currently points to `jev-1.14.0`; pin the version for benchmarks.
+- TS SDK: `@typesafe-ai/sdk` (0.7.0). **Broken on Bun as shipped:** `bufferResponse()` locks and releases the original body reader; Bun then marks the body used and `res.text()` throws `ERR_BODY_ALREADY_USED`. Workaround in `src/decide/client.ts` (custom `fetch` that pre-buffers and hides `body`). Worth reporting to TypeSafe.
+- Measured latency (ours, not TypeSafe's claim): Nov 21 night, 310–630 ms per decision on ~1.5k-token Calculator states. Nov 22 morning, 0.8–2 s per decision, and a tiny 3-option call varied 355 ms–4.2 s while a plain HEAD to the API varied 0.3–1.5 s, so network/API variance. Benchmarks must report median and p90 and the time of day.
+- Primitives:
+  - **Choice**: up to 255 options; returns `choice`, `probabilities`, `confidence`.
+  - **Score**: 2–10 ordered levels.
+  - **Noul**: yes/no, returns a probability and no confidence.
+- Questions are answered independently and in parallel. Question IDs aren't sent to the model, so instructions must carry the full meaning. Always include an "other"/abstain option.
+- Limits: 64k tokens per request, 32k for state plus the longest question. An opt-in header raises this to 262k. Images and the experimental `box` question type are behind opt-in headers.
+- Price is about $0.042 per 1M input tokens; output tokens are free.
+- Known weaknesses:
+  - multi-step state tracking: it repeats no-op actions;
+  - math and logic;
+  - overconfidence when it's wrong.
+  - So no-progress detection lives in code (completion itself is Jev's call, decision 6).
+
+## Milestones
+
+1. **Spike (do first):** one step end to end on macOS.
+   - `get_window_state` on a simple app (TextEdit or Calculator) → build candidates → a live Jev Choice → `run_steps` with `observe` → check the result.
+   - Log latency and tokens.
+   - Needs `TYPESAFE_API_KEY`. **Ask Samarth for it; never commit it** (`.env` + `.gitignore`).
+2. **Loop:** a multi-step `run_task` with no-progress detection, risk filtering, a step budget, and run folders.
+3. **Handoff and resume** contract, plus the MCP server and CLI.
+4. **Setup command** (cua-driver check/install/permissions, MCP config for ChatGPT desktop/Codex, Claude Code, and Pi) and a SKILL.md.
+5. **Browser support (owner: "the most important", Nov 22; isolated mode built, see Browser findings).** Pulled ahead of the benchmark. Chrome via Cua's browser tools (`get_browser_state` semantic_v2: visible content first, typed action refs, continuation; `browser_click` etc.), scroll as a reserved option, wait for page load. Safari is not supported by Cua's browser tools.
+6. **Benchmark** (see Benchmark plan below). This is the artifact to show TypeSafe.
+7. Later: Windows/Linux validation in VMs, other driver adapters.
+
+Status (Nov 22): 1–3 work on macOS. Calculator tasks finish end to end; System Settings "search Bluetooth" ran handoff (needs text) → caller typed via `run_steps` by role/name → `resume` → Jev clicked the result row and chose `goal_complete` (window title became "Bluetooth"). MCP smoke test (`spike/mcp-smoke.ts`) passes. Browser: Safari/Wikipedia test failed (see Known gaps). Nothing committed yet.
+
+## Browser findings (Nov 22)
+
+- AX route (Safari, `get_window_state`): page links are in the tree, but a Wikipedia article is 1000+ nodes, offscreen content is mixed in, and the first read after launch only had the browser chrome.
+- Cua's typed browser route works for Chrome: `browser_prepare` → `get_browser_state` bind (`binding_quality: exact`) → `browser_navigate` → `get_browser_state` `snapshot_format: semantic_v2`. The snapshot ranks visible content first: Wikipedia gave 99 refs (29 clickable with names), outline ~11.7k chars, `complete:false`, 4318 offscreen nodes omitted. Each ref has `role`, `name`, `actions` (`click`/`pointer`/`type`), `visibility` (`in_viewport`/`near_viewport`/...).
+- Scroll: `browser_pointer {action:"scroll", x, y, delta_y}` ~100 ms, snapshot ~0.6 s. Reaching the "abacus" link took 15 scrolls of 700 px; `browser_click` on its ref opened the Abacus article. At the end of a page a scroll leaves the refs unchanged (detectable). `effect` is `unverifiable` here too.
+- Profiles: `isolated_new` launches a driver-owned Chrome in the background with no prompts and no login state; it **ends with the Cua session** (CLI exit or 5 min idle). The user's own Chrome needs `cua-driver serve --grant existing-profile`, a Chrome "Allow remote debugging?" prompt (once per connection; reused up to 8 h / 30 min idle), and Chrome in front or on another Space.
+- Session labels cannot be reused after `end_session`.
+
+### Browser support as built (`src/surface/browser.ts`, Nov 22–23)
+
+- **Any Chromium browser, not just Chrome** (owner, Nov 23): Chrome, Brave, Edge, Chromium, Vivaldi, Opera (`src/surface/browsers.ts`). `app: "Brave"` (or bundle id) picks the browser; with no browser named, "mine" uses the frontmost running Chromium browser. Safari/Firefox are not Chromium: drive them as native apps.
+- **"mine" tested on Brave (Nov 23):** daemon restarted as `cua-driver serve --grant existing-profile` (tmux session `cua`; it now always runs with this grant on this Mac). First attach refused with `background_unavailable` (the consent prompt needs the browser in front); we retry `browser_prepare` once with `delivery_mode:"foreground"`. After the owner allowed it, later runs reused the connection with no prompt. A `url` opens in a **new tab** (`launch_app` with `urls`) and we bind the tab whose URL matches; binding "the active tab" right after opening picked the user's previous tab (an npm page) once. Brave "open the mechanical calculator article": done in 6.6 s, 1 click, ~$0.0003.
+
+- `run_task` with `url` (default `browser: "isolated"`) or `browser: "mine"`; naming a Chromium browser in `app` without `url` means mine. Native apps and browser tabs share one `Surface` interface (`src/surface/`), so the loop is the same.
+- Readiness: right after navigation a snapshot can have 0 refs, or refs with no layout yet; `observe()` retries until something clickable is `in_viewport`. Candidates are refs with a `click` action, a name, a non-text role, and visibility `in_viewport`/`near_viewport`. (One early read returned the whole page incl. footer; filtering by visibility fixed it.)
+- Bind right after launching the isolated Chrome can refuse ("could not prove this page belongs to that window"); `attach()` retries and re-lists windows each time.
+- Scroll: `scroll_down` is offered until a scroll stops moving the page; `scroll_up` only after that (Jev kept drifting to scroll_up mid-search otherwise). We track "N screens down from the top" and put it in the state. Wikipedia "find the abacus link": 2/2 done, 18 scrolls + click, ~40 s, ~82k Jev tokens (~$0.0034). Before these rules: Jev turned back after 4, then 11–12 screens. Scroll optimised Nov 23: one snapshot per scroll (was two), no readiness wait after a scroll, ~0.8 screen per scroll: Cua time per scroll ~1.5 s → ~0.73 s median; same task 2/2 done in ~26–28 s (was ~40 s), 16–18 scrolls. The semantic snapshot (~0.6 s) is now the cost.
+- Typing: the caller can't reach our browser session, so `resume` takes `type: {text, field?, submit?, secret?}` and jevdrive types it (`browser_type`, `\n` = Enter). Jev still never invents text. `secret` keeps the text out of history/logs. Wikipedia "open Ada Lovelace" over MCP: handoff (low confidence) → resume with type "Ada Lovelace" + Enter → done.
+- `mine` without the daemon grant fails fast (~1.3 s) with instructions. The grant gives Cua CDP access to the logged-in profile.
+- Isolated Chrome dies when the CLI process exits; CLI resume reopens a fresh one at the last URL (history says so). The MCP server keeps it alive (5 min idle).
+
+## Benchmark plan (agreed Nov 22)
+
+- Same model across the main arms so only the tool differs: **A** Codex + ChatGPT computer use, **B** Codex + cua-driver, **C** Codex + jevdrive, all `gpt-6.1-sol` with the same reasoning effort. Side arms: **D** Claude + cua-driver, **E** Claude + jevdrive.
+- Full run (owner declined a pilot). ~15 tasks × 3–5 repeats, state reset before each run, an external grader script reads the final UI state (grading only; the product has no done-check). Report success, wall time median/p90, tokens, $ at API list prices (subscription runs are estimated from token counts), agent turns, time of day and network caveats.
+- Apps: Calculator, System Settings, Finder, Clock, Spotify, Notion, Google Chrome. No Slack/Discord/Telegram/WhatsApp (risk of sending). Owner approves each app in ChatGPT → Settings → Computer use ("Always allow").
+- Owner will also run 3–4 tasks by hand in the ChatGPT app to sanity-check arm A.
+- ChatGPT computer use, headless: `codex exec --json --skip-git-repo-check -c mcp_servers.cua-driver.enabled=false "<prompt>" < /dev/null`. Its tool is the `cua_repl` MCP server (`~/.codex/plugins/cache/openai-bundled/unified-computer-use/*/.mcp.json`, a `node_repl` that talks to a native pipe). It only works while **ChatGPT.app is running** (else "Sky Computer Use native pipe startup failed"), and each app needs approval (else "Computer Use was not approved to use <App>"; headless runs cannot answer the prompt). Trial: 5+3 in Calculator, 27 s, ~87k input tokens (62k cached); it pressed all four buttons in one JS call.
+
+## Known gaps and footguns
+
+Not built yet:
+- **Scroll in native apps.** Browser has scroll options; native windows do not (AXPress usually works on offscreen rows anyway).
+- **Menus.** `AXMenuBar`/`AXMenuBarItem` rows are excluded from candidates, so Jev cannot use app menus (`invoke_menu` exists in Cua).
+- **Readiness (native).** `openApp` returns as soon as a window exists; the first read can come before content loads. Browser readiness is handled.
+- **Typing.** Jev never types. Text needs a handoff; the caller answers with `resume` + `type`.
+- Cua `effect` / `escalation` fields are ignored; we only check `ok` and the tree.
+- SKILL.md, `jevdrive setup`, image/`box` fallback.
+
+Footguns:
+- **API key in MCP:** Bun loads `.env` only from the cwd. An agent launching `jevdrive mcp` from elsewhere has no `TYPESAFE_API_KEY` unless its MCP config passes it. `setup` must handle this.
+- **Jev limits:** max 255 options per Choice (Wikipedia had 264 candidates; `decide()` now splits into groups of 250 in one request and settles disagreements with a second call). State + longest question must stay under 32k tokens; tree size is not capped yet (800-element Safari read was ~34k chars).
+- **Jev cannot plan sequences.** K positional questions ("which is press #i") in one request failed 5/5 on Calculator: positions after the second blur (5 → 5 → 3 …) with 0.8+ confidence. One decision per click. Script: `spike/multi-press.ts`.
+- **No-progress detection** compares tree fingerprints. Cua reports `effect:"unverifiable"` for ordinary AXPress clicks whether or not anything happened, so it cannot tell us. At the start of each drive we read twice 600 ms apart and blank lines that changed on their own (`src/loop/progress.ts`). Content that only starts moving later is not caught; the step budget is the backstop.
+- **Window choice:** frontmost window = highest `z_index` from `list_windows` with a pid (verified with two Chrome windows); callers can pass a title substring (`window`).
+- **Concurrency:** one run per app pid (lock files in `~/.jevdrive/locks`); a second run gets a clear error. Check-then-write, not atomic.
+- **Benchmark contamination:** Codex reads the global `~/.agents/skills/cua-driver` skill and tried cua-driver in the ChatGPT-computer-use arm. Each arm must see only its own tool. The Codex shell sandbox also could not reach the cua-driver socket ("daemon is not running"), so arm B needs the sandbox relaxed.
+- **Codex fixed overhead:** ~60–85k input tokens per run before doing anything; it applies to arm C too, so jevdrive savings show on long tasks, not short ones.
+- Run folders: `jevdrive clean [--older-than 7d]` deletes finished runs.
+
+## Rules
+
+- Don't claim numbers you haven't measured. Mark anything inherited from Cua as untested by us.
+- Never run destructive UI actions (delete/send/buy/pay/close unsaved) in tests unless the user explicitly asks.
+- Ask Samarth before any real npm publish, before pushing, and before making the GitHub repo public. Keep this AGENTS.md (it mentions the TypeSafe-attention goal) out of the public repo or rewrite it first.
+- Keep this file current when decisions change.

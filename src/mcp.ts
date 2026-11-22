@@ -1,0 +1,99 @@
+// MCP stdio server. stdout carries the protocol only; never console.log here.
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+import { listRuns, loadRun, requestStop, resumeRun, startRun, summarize } from "./loop/run";
+import { shutdown } from "./driver/cua";
+
+const json = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] });
+const safe = <A>(fn: (args: A) => Promise<unknown>) => async (args: A) => {
+  try {
+    return json(await fn(args));
+  } catch (e) {
+    return { ...json({ error: e instanceof Error ? e.message : String(e) }), isError: true };
+  }
+};
+
+export async function serveMcp(): Promise<void> {
+  const server = new McpServer({ name: "jevdrive", version: "0.0.0" });
+
+  server.registerTool(
+    "run_task",
+    {
+      title: "Run a GUI task with Jev",
+      description:
+        "Operate a native app or a browser tab (Chrome, Brave, Edge, ...) toward a goal using cheap, fast step-by-step decisions (TypeSafe Jev) and Cua Driver. " +
+        "Use for click-heavy work: navigating settings, buttons, lists, links, pages. Jev never types text: when a step needs " +
+        "text, or Jev is unsure, the run returns status 'handoff' with the steps so far, the top candidates and a screenshot. " +
+        "Then call resume, with `type` to have jevdrive type your text into a field, or with `guidance`. " +
+        "Native app: pass `app`. Browser: pass `url` (and optionally `browser`).",
+      inputSchema: {
+        goal: z.string().min(1).describe("What should be true when the task is done, in plain words."),
+        app: z.string().optional().describe("Native app: display name (e.g. 'Calculator') or bundle id. A Chromium browser name ('Brave', 'Chrome', 'Edge') means a browser run in that browser."),
+        url: z.string().optional().describe("Browser runs: open this URL first."),
+        browser: z
+          .enum(["isolated", "mine"])
+          .optional()
+          .describe("Browser runs: 'isolated' = a fresh profile with no logins (default with url); 'mine' = your running browser with its logins (url opens in a new tab)."),
+        window: z.string().optional().describe("Part of the window title, when there are several windows. Default: the frontmost one."),
+        max_steps: z.number().int().min(1).max(50).optional().describe("Step budget for this call. Default 12."),
+      },
+    },
+    safe(async ({ goal, app, url, browser, window, max_steps }) =>
+      summarize(await startRun({ goal, app, url, browser, window, options: { maxSteps: max_steps } })),
+    ),
+  );
+
+  server.registerTool(
+    "resume",
+    {
+      title: "Resume a handed-off run",
+      description:
+        "Continue a run after a handoff. Optionally have jevdrive type your text first (`type`), and/or give Jev a short " +
+        "note (`guidance`). For native apps you may instead act yourself with cua-driver, then call this.",
+      inputSchema: {
+        run_id: z.string().min(1),
+        type: z
+          .object({
+            text: z.string().describe("The exact text to type. Jev never invents text; it comes from you."),
+            field: z.string().optional().describe("Field name as shown on screen (e.g. 'Search Wikipedia'). Default: the only / focused field."),
+            submit: z.boolean().optional().describe("Press Enter after typing."),
+            secret: z.boolean().optional().describe("Passwords, codes: keep the text out of logs and out of what Jev sees."),
+          })
+          .optional(),
+        guidance: z.string().optional().describe("Short note for Jev, e.g. 'the search results are open; pick the official site'."),
+        max_steps: z.number().int().min(1).max(50).optional(),
+      },
+    },
+    safe(async ({ run_id, type, guidance, max_steps }) =>
+      summarize(await resumeRun(run_id, { guidance, type }, { maxSteps: max_steps })),
+    ),
+  );
+
+  server.registerTool(
+    "status",
+    {
+      title: "Run status",
+      description: "Current state of a run. Without run_id, lists recent run ids.",
+      inputSchema: { run_id: z.string().optional() },
+    },
+    safe(async ({ run_id }) => (run_id ? summarize(await loadRun(run_id)) : { recent_runs: await listRuns() })),
+  );
+
+  server.registerTool(
+    "stop",
+    {
+      title: "Stop a run",
+      description: "Ask a running run to stop before its next step.",
+      inputSchema: { run_id: z.string().min(1) },
+    },
+    safe(async ({ run_id }) => {
+      await requestStop(run_id);
+      return { run_id, stop_requested: true };
+    }),
+  );
+
+  const transport = new StdioServerTransport();
+  transport.onclose = () => void shutdown();
+  await server.connect(transport);
+}

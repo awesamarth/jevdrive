@@ -1,0 +1,56 @@
+// A surface is what the loop drives: one native window, or one browser tab.
+import type { Candidate } from "../candidates/tree";
+
+export interface Observation {
+  snapshotId: string;
+  /** What Jev reads as the current window/page. */
+  text: string;
+  title: string;
+  url?: string;
+  candidates: Candidate[];
+}
+
+export interface ActOutcome {
+  ok: boolean;
+  message?: string;
+  obs?: Observation;
+}
+
+export type BrowserMode = "isolated" | "mine";
+
+/** Persisted in run.json; enough to find or reopen the surface from another process. */
+export type SurfaceRef =
+  | { kind: "native"; app: string; pid: number; window_id: number; title: string }
+  | { kind: "browser"; browser: string; mode: BrowserMode; pid: number; window_id: number; title: string; url?: string };
+
+export interface Surface {
+  readonly kind: SurfaceRef["kind"];
+  readonly appName: string;
+  readonly pid: number;
+  observe(): Promise<Observation>;
+  act(c: Candidate): Promise<ActOutcome>;
+  /** Type caller-supplied text into `field` (a candidate id or a field's visible name), or the focused field. */
+  type(text: string, opts: { field?: string; submit?: boolean }): Promise<string>;
+  screenshot(path: string): Promise<string | undefined>;
+  alive(): Promise<boolean>;
+  ref(): SurfaceRef;
+}
+
+export const SCROLL_OPTIONS: Candidate[] = [
+  {
+    id: "scroll_down",
+    label: "scroll down",
+    role: "scroll",
+    kind: "scroll_down",
+    index: -1,
+    description: "Scroll the page down to see more of it. Use this to look for the needed element further down when it is not among the listed options.",
+  },
+  {
+    id: "scroll_up",
+    label: "scroll up",
+    role: "scroll",
+    kind: "scroll_up",
+    index: -1,
+    description: "Scroll back up. The end of the page has been reached; use this to go back to something higher up.",
+  },
+];

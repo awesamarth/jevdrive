@@ -1,0 +1,378 @@
+// Browser tab surface over Cua's typed browser tools (any Chromium-family browser: Chrome, Brave,
+// Edge, ...): get_browser_state semantic_v2 snapshots (visible content ranked first),
+// browser_click / browser_pointer scroll / browser_type by page ref.
+//
+// Modes:
+//  - isolated: Cua launches its own throwaway Chromium profile (Chrome, else Edge; or the named
+//    browser's executable if it is running). Background, no prompts, no logins. It lives as long
+//    as our Cua session (this process; 5 min idle).
+//  - mine: the user's running browser with its logins. Needs the daemon started with
+//    `cua-driver serve --grant existing-profile`, and the browser asks "Allow remote debugging?"
+//    (it comes to the front for that). A given url opens in a NEW tab; the user's tabs are not touched.
+import * as cua from "../driver/cua";
+import { CuaError } from "../driver/cua";
+import type { Candidate } from "../candidates/tree";
+import { SCROLL_OPTIONS, type ActOutcome, type BrowserMode, type Observation, type Surface, type SurfaceRef } from "./types";
+import { CHROMIUM_BROWSERS, frontmostRunningBrowser, resolveBrowser, type BrowserApp } from "./browsers";
+
+const SCROLL_PX = 600;
+const MAX_TEXT_CHARS = 60_000; // keeps state well under Jev's 32k-token limit
+
+interface Tab {
+  target_id: string;
+  tab_id: string;
+}
+
+interface Ref {
+  ref: string;
+  role: string;
+  name: string | null;
+  actions: string[];
+  visibility?: string;
+}
+
+const clean = (s: string) => s.replace(/\s+/g, " ").trim().slice(0, 100);
+// Text and wrapper nodes inside links repeat the link's name; the link itself is the candidate.
+const SKIP_ROLES = new Set(["statictext", "generic", "inlinetextbox"]);
+// Only what the user could see now (or right at the edge). Offscreen refs are reached by scrolling.
+const NEAR = new Set(["in_viewport", "near_viewport"]);
+const clickable = (r: Ref) => r.actions?.includes("click") && !!r.name && !!clean(r.name) && !SKIP_ROLES.has(r.role);
+
+export class BrowserSurface implements Surface {
+  readonly kind = "browser" as const;
+  private refs: Ref[] = [];
+  private page: { title?: string; url?: string } = {};
+  /** Screens scrolled down from the top of the current page (we track it; Cua does not report it). */
+  private screensDown = 0;
+  private lastBody = "";
+  private lastOutline = "";
+  /** A scroll down stopped moving the page: only then is scrolling up offered (search downward first). */
+  private atBottom = false;
+
+  private constructor(
+    readonly app: BrowserApp,
+    readonly mode: BrowserMode,
+    readonly pid: number,
+    private windowId: number,
+    private tab: Tab,
+    private bounds: { width: number; height: number },
+  ) {}
+
+  get appName() {
+    return this.app.name;
+  }
+
+  /** Open (or attach to) a browser and optionally go to `url`. */
+  static async open(
+    mode: BrowserMode,
+    opts: { url?: string; windowTitle?: string; browser?: string } = {},
+  ): Promise<BrowserSurface> {
+    const named = resolveBrowser(opts.browser);
+    if (opts.browser && !named) {
+      throw new Error(
+        `"${opts.browser}" is not a Chromium browser jevdrive can drive page-by-page (supported: ${CHROMIUM_BROWSERS.map((b) => b.name).join(", ")}). ` +
+          "For Safari or Firefox, use it as a native app (app: \"Safari\") instead.",
+      );
+    }
+    let app: BrowserApp;
+    let pid: number;
+    if (mode === "isolated") {
+      // Use the named browser's own executable when it is running; otherwise Cua's attested Chrome/Edge.
+      const running = named ? await runningPid(named) : undefined;
+      const prep = await cua.call("browser_prepare", {
+        allow_launch: true,
+        profile: { mode: "isolated_new" },
+        ...(running ? { pid: running } : {}),
+      });
+      pid = prep.prepared_pid;
+      app = named ?? (await appOfPid(pid)) ?? CHROMIUM_BROWSERS[0]!;
+    } else {
+      app = named ?? (await frontmostRunningBrowser()) ?? CHROMIUM_BROWSERS[0]!;
+      // With a url: open it in a new tab of the user's browser (macOS `open` behaviour), so the
+      // tab they were on is left alone; the new tab becomes the active one we bind.
+      const launched = await cua.call("launch_app", { bundle_id: app.bundleId, ...(opts.url ? { urls: [opts.url] } : {}) });
+      pid = launched.pid;
+    }
+    const { win, tab } = await attach(pid, mode, opts.windowTitle, undefined, app.name, mode === "mine" ? opts.url : undefined);
+    const s = new BrowserSurface(app, mode, pid, win.window_id, tab, { width: win.bounds?.width ?? 1200, height: win.bounds?.height ?? 800 });
+    if (opts.url && mode === "isolated") await s.navigate(opts.url);
+    return s;
+  }
+
+  /** From another process: reattach to the user's browser, or start a fresh isolated one at the last URL. */
+  static async reopen(ref: Extract<SurfaceRef, { kind: "browser" }>): Promise<{ surface: BrowserSurface; note?: string }> {
+    const app = resolveBrowser(ref.browser) ?? CHROMIUM_BROWSERS[0]!;
+    if (ref.mode === "mine") {
+      try {
+        const { win, tab } = await attach(ref.pid, "mine", undefined, ref.window_id, app.name);
+        return { surface: new BrowserSurface(app, "mine", ref.pid, win.window_id, tab, win.bounds ?? { width: 1200, height: 800 }) };
+      } catch {
+        return { surface: await BrowserSurface.open("mine", { url: ref.url, browser: app.bundleId }), note: "the browser tab was reopened" };
+      }
+    }
+    const surface = await BrowserSurface.open("isolated", { url: ref.url, browser: ref.browser });
+    return {
+      surface,
+      note: `the isolated browser had closed, so a fresh one was opened at ${ref.url ?? "a blank page"}; anything typed earlier is gone`,
+    };
+  }
+
+  async navigate(url: string): Promise<void> {
+    await cua.call("browser_navigate", { ...this.tab, url });
+  }
+
+  async observe(): Promise<Observation> {
+    return this.build(await this.read(true));
+  }
+
+  /**
+   * One semantic snapshot. With `waitReady` (after navigation or a click) the page may still be
+   * loading (0 refs, or no layout yet so nothing is known to be in the viewport): retry until something
+   * clickable is on screen. After a scroll the page is already loaded, and near the end of a page
+   * there may be nothing clickable, so one read is enough.
+   */
+  private async read(waitReady: boolean): Promise<any> {
+    let snap: any;
+    for (let i = 0; i < (waitReady ? 10 : 1); i++) {
+      snap = await cua.call("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2" });
+      if ((snap.refs ?? []).some((r: Ref) => r.visibility === "in_viewport" && clickable(r))) break;
+      await Bun.sleep(400);
+    }
+    return snap;
+  }
+
+  /** Turn a snapshot into what Jev sees. Uses the current scroll position / end-of-page state. */
+  private build(snap: any): Observation {
+    this.refs = snap.refs ?? [];
+    if (snap.page?.url !== this.page.url) {
+      this.screensDown = 0; // a new page starts at the top
+      this.atBottom = false;
+    }
+    this.page = snap.page ?? {};
+    const outline = String(snap.outline ?? "");
+    this.lastOutline = outline;
+    const body =
+      (outline.length > MAX_TEXT_CHARS ? outline.slice(0, MAX_TEXT_CHARS) + "\n[page outline cut]" : outline) +
+      (snap.snapshot?.complete === false ? "\n[more of the page exists outside the visible area]" : "");
+    this.lastBody = body;
+    const text = this.header() + body;
+
+    const candidates: Candidate[] = [];
+    const seen = new Map<string, number>();
+    for (const r of this.refs) {
+      if (!clickable(r) || !NEAR.has(r.visibility ?? "")) continue;
+      const label = clean(r.name!);
+      let id = `${r.role}:${label}`;
+      const n = seen.get(id) ?? 0;
+      seen.set(id, n + 1);
+      if (n > 0) id = `${id}#${n}`;
+      candidates.push({ id, label, role: r.role, kind: "click", index: -1, ref: r.ref });
+    }
+    for (const opt of SCROLL_OPTIONS) {
+      if (opt.kind === "scroll_down" && this.atBottom) continue;
+      if (opt.kind === "scroll_up" && !(this.atBottom && this.screensDown > 0)) continue;
+      candidates.push(opt);
+    }
+    return { snapshotId: String(snap.snapshot?.id ?? ""), text, title: this.page.title ?? "", url: this.page.url, candidates };
+  }
+
+  /** About one screen, keeping ~20% overlap so nothing falls between two views. */
+  private scrollPx(): number {
+    return Math.max(SCROLL_PX, Math.round(this.bounds.height * 0.8));
+  }
+
+  private header(): string {
+    const pos = this.screensDown === 0 ? "at the top of the page" : `${this.screensDown} screen(s) down from the top`;
+    return `Page: ${this.page.title ?? ""} (${this.page.url ?? ""})\nScroll position: ${pos}${this.atBottom ? " (reached the end of the page)" : ""}\n`;
+  }
+
+  async act(c: Candidate): Promise<ActOutcome> {
+    if (c.kind === "scroll_down" || c.kind === "scroll_up") {
+      await cua.call("browser_pointer", {
+        ...this.tab,
+        action: "scroll",
+        x: Math.round(this.bounds.width / 2),
+        y: Math.round(this.bounds.height / 2),
+        delta_y: (c.kind === "scroll_down" ? 1 : -1) * this.scrollPx(),
+      });
+      // One read: compare its outline with the last one to see whether the page moved, update the
+      // position, then build the observation (header and scroll options reflect the new position).
+      const snap = await this.read(false);
+      const moved = String(snap.outline ?? "") !== this.lastOutline;
+      if (moved) this.screensDown = Math.max(0, this.screensDown + (c.kind === "scroll_down" ? 1 : -1));
+      else if (c.kind === "scroll_down") this.atBottom = true;
+      return { ok: true, obs: this.build(snap) };
+    } else {
+      try {
+        await cua.call("browser_click", { ...this.tab, ref: c.ref });
+      } catch (e) {
+        // Trusted input refuses when something covers the element or it is outside the viewport.
+        if (!(e instanceof CuaError) || !/trust_unavailable/.test(JSON.stringify(e.payload))) throw e;
+        await cua.call("browser_click", { ...this.tab, ref: c.ref, input_route: "dom_event" });
+      }
+      await Bun.sleep(300);
+    }
+    return { ok: true, obs: await this.observe() };
+  }
+
+  async type(text: string, opts: { field?: string; submit?: boolean }): Promise<string> {
+    const editable = this.refs.filter((r) => r.actions?.includes("type"));
+    let target: Ref | undefined;
+    if (opts.field) {
+      const want = opts.field.replace(/^[a-z]+:/, "").toLowerCase();
+      target =
+        editable.find((r) => clean(r.name ?? "").toLowerCase() === want) ??
+        editable.find((r) => clean(r.name ?? "").toLowerCase().includes(want));
+    } else if (editable.length === 1) {
+      target = editable[0];
+    }
+    if (!target) {
+      const names = editable.map((r) => clean(r.name ?? "(unnamed)"));
+      throw new Error(
+        opts.field
+          ? `no text field named like "${opts.field}" on the page; fields: ${JSON.stringify(names)}`
+          : `say which field to type into; fields on the page: ${JSON.stringify(names)}`,
+      );
+    }
+    await cua.call("browser_click", { ...this.tab, ref: target.ref });
+    await cua.call("browser_type", { ...this.tab, ref: target.ref, text: opts.submit ? `${text}\n` : text, replace: true });
+    await Bun.sleep(300);
+    return `the field "${clean(target.name ?? "")}"`;
+  }
+
+  async screenshot(path: string): Promise<string | undefined> {
+    try {
+      const { images } = await cua.callWithImages("get_browser_state", {
+        ...this.tab,
+        snapshot_format: "semantic_v2",
+        include_screenshot: true,
+      });
+      if (!images[0]?.dataBase64) return undefined;
+      await Bun.write(path, Buffer.from(images[0].dataBase64, "base64"));
+      return path;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async alive(): Promise<boolean> {
+    try {
+      await cua.call("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2", query: "__jevdrive_ping__" });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  ref(): SurfaceRef {
+    return {
+      kind: "browser",
+      browser: this.app.bundleId,
+      mode: this.mode,
+      pid: this.pid,
+      window_id: this.windowId,
+      title: this.page.title ?? "",
+      url: this.page.url,
+    };
+  }
+}
+
+async function waitForWindow(pid: number, title?: string, windowId?: number): Promise<any> {
+  for (let i = 0; i < 30; i++) {
+    const { windows } = await cua.call<{ windows: any[] }>("list_windows", { pid });
+    const w = windowId ? windows.find((x) => x.window_id === windowId) : cua.pickWindow(windows, title?.toLowerCase());
+    if (w) return w;
+    await Bun.sleep(250);
+  }
+  throw new Error(`no Chrome window found (pid ${pid}${title ? `, title like "${title}"` : ""})`);
+}
+
+/**
+ * Pick the browser's window and bind it to a browser target. A just-launched Chrome can refuse
+ * ("could not prove this page belongs to that window") while its windows settle, so each retry
+ * re-lists the windows. For the user's Chrome, run the browser_prepare call Cua asks for, once.
+ */
+async function attach(
+  pid: number,
+  mode: BrowserMode,
+  title?: string,
+  windowId?: number,
+  browserName = "browser",
+  /** Bind the tab showing this URL (a tab we just opened), not whatever tab was active before. */
+  wantUrl?: string,
+): Promise<{ win: any; tab: Tab }> {
+  let prepared = false;
+  for (let i = 0; ; i++) {
+    const win = await waitForWindow(pid, title, windowId);
+    try {
+      const b = await cua.call("get_browser_state", { pid, window_id: win.window_id });
+      if (b.status !== "ok" || !b.mutation_allowed) throw new CuaError("get_browser_state", b);
+      const tabs: any[] = b.tabs ?? [];
+      const tab = wantUrl
+        ? tabs.find((t) => sameUrl(t.url, wantUrl))
+        : (tabs.find((t) => t.active === true) ?? tabs[0]);
+      if (!tab) {
+        throw new Error(wantUrl ? `no tab showing ${wantUrl} yet (tabs: ${tabs.map((t) => t.url).join(", ")})` : `the ${browserName} window has no tab`);
+      }
+      return { win, tab: { target_id: b.target_id, tab_id: tab.tab_id } };
+    } catch (e) {
+      const payload: any = e instanceof CuaError ? e.payload : undefined;
+      const next = payload?.detail?.next_call ?? payload?.next_call;
+      if (mode === "mine" && !prepared && next?.tool === "browser_prepare") {
+        prepared = true;
+        const args = typeof next.arguments === "string" ? JSON.parse(next.arguments) : next.arguments;
+        const prepare = async (extra: Record<string, unknown> = {}) => {
+          try {
+            return await cua.call("browser_prepare", { ...args, ...extra });
+          } catch (prepErr) {
+            return prepErr instanceof CuaError ? prepErr.payload : { refusal: { message: String(prepErr) } };
+          }
+        };
+        let prep: any = await prepare();
+        // The consent prompt needs the browser in front. "mine" means the user chose their own browser,
+        // so allow it to come forward once for a new connection (Cua restores the previous app after).
+        if (prep?.status !== "ok" && /background_unavailable|in front|foreground/i.test(JSON.stringify(prep?.refusal ?? prep))) {
+          prep = await prepare({ delivery_mode: "foreground" });
+        }
+        if (prep?.status !== "ok" && prep?.prepared !== true) throw new Error(mineRefusal(prep, browserName));
+        continue;
+      }
+      if (payload?.refusal?.code && /consent|setup|grant/.test(payload.refusal.code)) throw new Error(mineRefusal(payload, browserName));
+      if (i >= 12) {
+        throw new Error(`could not bind the ${browserName} window after retries: ${(e instanceof Error ? e.message : String(e)).slice(0, 600)}`);
+      }
+      await Bun.sleep(500);
+    }
+  }
+}
+
+function mineRefusal(p: any, name = "your browser"): string {
+  const r = p?.refusal ?? {};
+  if (r.detail?.reason === "launch_grant_required" || /grant/.test(r.message ?? "")) {
+    return (
+      `using your own ${name} needs a one-time permission for Cua: restart its daemon with the existing-profile grant ` +
+      "(`cua-driver stop`, then `cua-driver serve --grant existing-profile`). The browser will then ask \"Allow remote debugging?\" " +
+      "once per connection. Or use browser \"isolated\" (a fresh profile without your logins)."
+    );
+  }
+  if (r.code === "browser_consent_revoked") return `${name}'s "Allow remote debugging?" prompt was cancelled.`;
+  if (r.detail?.reason === "browser_consent_unanswered") return `${name}'s "Allow remote debugging?" prompt was not answered in time.`;
+  return `could not attach to ${name}: ${r.message ?? JSON.stringify(p).slice(0, 400)}`;
+}
+
+async function runningPid(b: BrowserApp): Promise<number | undefined> {
+  const { windows } = await cua.call<{ windows: any[] }>("list_windows", {});
+  return windows.find((w) => w.layer === 0 && w.app_name === b.name)?.pid;
+}
+
+async function appOfPid(pid: number): Promise<BrowserApp | undefined> {
+  const { windows } = await cua.call<{ windows: any[] }>("list_windows", { pid });
+  const name = windows.find((w) => w.app_name)?.app_name;
+  return CHROMIUM_BROWSERS.find((b) => b.name === name);
+}
+
+/** Same page, ignoring scheme, "www.", a trailing slash and the fragment (redirects like http→https). */
+function sameUrl(a: string | undefined, b: string): boolean {
+  const norm = (u: string) => u.trim().replace(/#.*$/, "").replace(/^https?:\/\//, "").replace(/^www\./, "").replace(/\/$/, "").toLowerCase();
+  return !!a && (norm(a) === norm(b) || norm(a).startsWith(norm(b)));
+}

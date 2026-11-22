@@ -1,0 +1,188 @@
+// Thin adapter over Cua Driver via @trycua/cua-driver, connected to the CuaDriver.app daemon.
+// connect() (not create()) so we never fall back to an in-process runtime, which would
+// attribute macOS permissions to our process instead of CuaDriver.app.
+import { CuaDriver } from "@trycua/cua-driver";
+
+export class CuaError extends Error {
+  constructor(
+    readonly tool: string,
+    readonly payload: unknown,
+  ) {
+    super(`cua-driver ${tool} failed: ${JSON.stringify(payload)}`);
+  }
+}
+
+let driver: ReturnType<typeof CuaDriver.connect> | undefined;
+let session: Promise<string> | undefined;
+
+function getDriver() {
+  if (driver) return driver;
+  const d = CuaDriver.connect(undefined);
+  if (!d.isAvailable()) {
+    throw new Error("Cua Driver daemon is not running. Start it with `cua-driver serve` (or open CuaDriver.app).");
+  }
+  return (driver = d);
+}
+
+/**
+ * One named Cua session per process. Browser tools need a label, and the agent cursor (on by default)
+ * costs time: measured Nov 22, native click+observe median ~910 ms with it vs ~530 ms without, and
+ * browser clicks ~0.6–1.5 s vs ~0.3 s. Set JEVDRIVE_CURSOR=1 to show it (e.g. for demos).
+ */
+function getSession(): Promise<string> {
+  session ??= (async () => {
+    const label = `jevdrive-${process.pid}-${Math.random().toString(36).slice(2, 6)}`;
+    const d = getDriver();
+    await d.callTool("start_session", JSON.stringify({ session: label }));
+    if (process.env.JEVDRIVE_CURSOR !== "1") {
+      await d.callTool("set_agent_cursor_enabled", JSON.stringify({ session: label, enabled: false }));
+    }
+    return label;
+  })();
+  return session;
+}
+
+export async function call<T = any>(tool: string, args: Record<string, unknown> = {}): Promise<T> {
+  return (await callWithImages<T>(tool, args)).json;
+}
+
+export async function callWithImages<T = any>(
+  tool: string,
+  args: Record<string, unknown> = {},
+): Promise<{ json: T; images: { mimeType: string; dataBase64: string }[] }> {
+  const label = await getSession();
+  let res = await getDriver().callTool(tool, JSON.stringify({ session: label, ...args }));
+  if (res.isError && res.errorCode === "session_ended") {
+    // Idle sessions expire (long-lived MCP server); start a fresh one and retry once.
+    session = undefined;
+    res = await getDriver().callTool(tool, JSON.stringify({ session: await getSession(), ...args }));
+  }
+  const body = res.structuredJson ?? res.rawJson;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    parsed = { text: res.text, raw: body.slice(0, 500) };
+  }
+  if (res.isError) throw new CuaError(tool, { code: res.errorCode, ...(parsed as object) });
+  return { json: parsed as T, images: res.images as any };
+}
+
+export async function shutdown(): Promise<void> {
+  if (driver && session) {
+    const label = await session.catch(() => undefined);
+    if (label) await driver.callTool("end_session", JSON.stringify({ session: label })).catch(() => {});
+  }
+  await driver?.shutdown();
+  driver = undefined;
+  session = undefined;
+}
+
+export interface WindowRef {
+  pid: number;
+  window_id: number;
+  app_name: string;
+  title: string;
+}
+
+// Cua's default read budget (1000 ms) truncates slow trees such as System Settings.
+const READ_TIMEOUT_MS = 3000;
+// Cua walks 250 nodes by default, which cuts web pages mid-article. Jev input is cheap; read more.
+const MAX_ELEMENTS = 800;
+
+export interface WindowState {
+  snapshot_id: string;
+  tree_markdown?: string;
+  tree_diff?: string;
+  window_title?: string;
+  truncated?: boolean;
+  [k: string]: unknown;
+}
+
+/**
+ * Launch (in the background) or find an app and return its first on-screen window.
+ * `app` is a bundle id (com.apple.calculator) or a display name (Calculator).
+ */
+export async function openApp(app: string, windowTitle?: string): Promise<WindowRef> {
+  const isBundleId = /^[\w-]+(\.[\w-]+)+$/.test(app);
+  const launched = await call<{ pid: number; name: string }>("launch_app", isBundleId ? { bundle_id: app } : { name: app });
+  const want = windowTitle?.toLowerCase();
+  for (let i = 0; i < 20; i++) {
+    const { windows } = await call<{ windows: any[] }>("list_windows", { pid: launched.pid });
+    const w = pickWindow(windows, want);
+    if (w) return { pid: w.pid, window_id: w.window_id, app_name: w.app_name, title: w.title };
+    await Bun.sleep(250);
+  }
+  const { windows } = await call<{ windows: any[] }>("list_windows", { pid: launched.pid });
+  const titles = windows.filter((w) => w.layer === 0).map((w) => w.title);
+  throw new Error(want ? `no ${app} window titled like "${windowTitle}"; open windows: ${JSON.stringify(titles)}` : `no window for ${app}`);
+}
+
+/**
+ * The app's frontmost normal window (with a pid, a higher z_index is further front; verified with two
+ * Chrome windows), optionally the frontmost one whose title contains `want`.
+ */
+export function pickWindow(windows: any[], want?: string): any | undefined {
+  const normal = windows
+    .filter((w) => w.layer === 0)
+    .filter((w) => !want || String(w.title ?? "").toLowerCase().includes(want))
+    .sort((a, b) => Number(b.is_on_screen) - Number(a.is_on_screen) || (b.z_index ?? -1) - (a.z_index ?? -1));
+  return normal[0];
+}
+
+/** Is this window still there? */
+export async function windowExists(win: WindowRef): Promise<boolean> {
+  try {
+    const { windows } = await call<{ windows: any[] }>("list_windows", { pid: win.pid });
+    return windows.some((w) => w.window_id === win.window_id);
+  } catch {
+    return false;
+  }
+}
+
+/** Save a PNG of the window to `path`. Returns the path, or undefined if capture failed. */
+export async function screenshot(win: WindowRef, path: string): Promise<string | undefined> {
+  try {
+    const { images } = await callWithImages("get_window_state", {
+      pid: win.pid,
+      window_id: win.window_id,
+      include_screenshot: true,
+      include_accessibility_tree: false,
+    });
+    const img = images[0];
+    if (!img?.dataBase64) return undefined;
+    await Bun.write(path, Buffer.from(img.dataBase64, "base64"));
+    return path;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function observe(win: WindowRef, opts: { screenshot?: boolean } = {}): Promise<WindowState> {
+  return call<WindowState>("get_window_state", {
+    pid: win.pid,
+    window_id: win.window_id,
+    include_screenshot: opts.screenshot ?? false,
+    timeout_ms: READ_TIMEOUT_MS,
+    max_elements: MAX_ELEMENTS,
+  });
+}
+
+export interface ActResult {
+  ok: boolean;
+  steps: { ok: boolean; message?: string; refound?: string }[];
+  state?: WindowState;
+  raw: any;
+}
+
+/** Click one element and read the full window back in the same call. */
+export async function clickAndObserve(win: WindowRef, elementToken: string): Promise<ActResult> {
+  const raw = await call("run_steps", {
+    pid: win.pid,
+    window_id: win.window_id,
+    steps: [{ tool: "click", args: { pid: win.pid, window_id: win.window_id, element_token: elementToken } }],
+    // Full read (not a diff): the decision model needs the whole current tree.
+    observe: { since: null, timeout_ms: READ_TIMEOUT_MS, max_elements: MAX_ELEMENTS },
+  });
+  return { ok: raw.ok === true, steps: raw.steps ?? [], state: raw.observation?.state, raw };
+}
