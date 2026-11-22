@@ -3,6 +3,9 @@
 import { parseArgs } from "node:util";
 import { cleanRuns, listRuns, loadRun, requestStop, resumeRun, startRun, summarize } from "./loop/run";
 import { shutdown } from "./driver/cua";
+import { loadKeyIntoEnv } from "./config";
+
+loadKeyIntoEnv();
 
 const USAGE = `jevdrive: cheap, fast computer use. Jev decides, Cua Driver acts.
 
@@ -13,10 +16,12 @@ Usage:
   jevdrive resume <run_id> [--guidance <text>] [--type <text> [--field <name>] [--submit] [--secret]] [--max-steps N]
   jevdrive status [run_id]
   jevdrive stop <run_id>
+  jevdrive setup [--own-browser] [--yes] [--dry-run] [--agents claude,codex,pi]
+                                     install/check Cua Driver, save your TypeSafe key, add jevdrive to your agents
   jevdrive clean [--older-than 7d]   delete finished runs (default: older than 7 days)
   jevdrive mcp                  start the MCP stdio server
 
-Needs TYPESAFE_API_KEY and a running Cua Driver daemon (cua-driver serve).`;
+Run \`jevdrive setup\` once first.`;
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -33,6 +38,10 @@ const { values, positionals } = parseArgs({
     submit: { type: "boolean" },
     secret: { type: "boolean" },
     help: { type: "boolean", short: "h" },
+    yes: { type: "boolean", short: "y" },
+    "dry-run": { type: "boolean" },
+    "own-browser": { type: "boolean" },
+    agents: { type: "string" },
   },
 });
 
@@ -82,6 +91,17 @@ async function main(): Promise<number> {
       await requestStop(arg);
       out({ run_id: arg, stop_requested: true });
       return 0;
+    case "setup": {
+      const { setup } = await import("./setup");
+      const results = await setup({
+        yes: !!values.yes,
+        dryRun: !!values["dry-run"],
+        ownBrowser: !!values["own-browser"],
+        agents: values.agents?.split(",").map((a) => a.trim().toLowerCase()).filter(Boolean),
+      });
+      out({ setup: results });
+      return results.some((r) => r.status === "failed") ? 1 : 0;
+    }
     case "clean": {
       out(await cleanRuns(parseDuration(values["older-than"] ?? "7d")));
       return 0;

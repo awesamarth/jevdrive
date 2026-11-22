@@ -1,0 +1,348 @@
+// `jevdrive setup`: one command from zero to working, safe to re-run.
+//  1. Cua Driver: find it (or install it with Cua's official installer, after showing the command).
+//  2. macOS permissions for CuaDriver.app (Cua's own `permissions grant` flow).
+//  3. The Cua daemon: running, optionally with the grant that lets jevdrive use your own browser.
+//  4. TypeSafe API key: checked with one tiny Jev call, saved to ~/.jevdrive/config.json (0600).
+//  5. MCP server registered with each installed agent through its own CLI (Claude Code, Codex /
+//     ChatGPT desktop, Pi), and the jevdrive skill linked where those agents look for skills.
+// Human-readable progress goes to stderr; a JSON summary goes to stdout.
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
+import { choice } from "@typesafe-ai/sdk";
+import { configPath, jevdriveHome, readConfig, writeConfig } from "./config";
+import { createTypeSafeClient } from "./decide/client";
+import { JEV_MODEL } from "./decide/jev";
+
+const MIN_CUA = [0, 56, 0];
+const INSTALL_CMD =
+  process.platform === "win32"
+    ? "irm https://cua.ai/driver/install.ps1 | iex"
+    : "curl -fsSL https://cua.ai/driver/install.sh | bash";
+
+export interface SetupOptions {
+  yes: boolean; // answer "yes" to every question (non-interactive)
+  dryRun: boolean; // report what would change; change nothing
+  ownBrowser: boolean; // (re)start the Cua daemon with --grant existing-profile
+  agents?: string[]; // limit to these agents: claude, codex, pi
+}
+
+type Status = "ok" | "changed" | "skipped" | "failed" | "would-change";
+interface StepResult {
+  step: string;
+  status: Status;
+  detail: string;
+}
+
+const home = homedir();
+const say = (s = "") => process.stderr.write(s + "\n");
+const mark: Record<Status, string> = { ok: "✓", changed: "✓", skipped: "·", failed: "✗", "would-change": "→" };
+
+function run(cmd: string[], opts: { inherit?: boolean } = {}) {
+  const p = Bun.spawnSync(cmd, {
+    stdin: opts.inherit ? "inherit" : "ignore",
+    stdout: opts.inherit ? "inherit" : "pipe",
+    stderr: opts.inherit ? "inherit" : "pipe",
+  });
+  return { code: p.exitCode, out: p.stdout?.toString() ?? "", err: p.stderr?.toString() ?? "" };
+}
+
+export async function setup(o: SetupOptions): Promise<StepResult[]> {
+  const results: StepResult[] = [];
+  const rl = process.stdin.isTTY && !o.yes ? createInterface({ input: process.stdin, output: process.stderr }) : undefined;
+  const ask = async (q: string, dflt = true): Promise<boolean> => {
+    if (o.yes) return true;
+    if (!rl) return false; // not interactive and no --yes: never change things silently
+    const a = (await rl.question(`${q} ${dflt ? "[Y/n]" : "[y/N]"} `)).trim().toLowerCase();
+    return a === "" ? dflt : a.startsWith("y");
+  };
+  const record = (step: string, status: Status, detail: string) => {
+    results.push({ step, status, detail });
+    say(`${mark[status]} ${step}: ${detail}`);
+  };
+
+  say(`jevdrive setup${o.dryRun ? " (dry run: nothing will be changed)" : ""}\n`);
+  try {
+    // 1. Cua Driver -------------------------------------------------------------------------
+    let cua = findCua();
+    if (!cua) {
+      say(`Cua Driver is not installed. jevdrive is built on it. Cua's official installer is:\n\n    ${INSTALL_CMD}\n`);
+      say("It installs CuaDriver.app, may add cua-driver to Claude Code / Codex / Cursor MCP configs, and has telemetry on by default (`cua-driver telemetry disable`).");
+      if (o.dryRun) record("Cua Driver", "would-change", "would run the installer above");
+      else if (await ask("Run it now?")) {
+        const r = run(["bash", "-c", INSTALL_CMD], { inherit: true });
+        cua = findCua();
+        if (r.code !== 0 || !cua) return done(record("Cua Driver", "failed", "installer did not finish; run it yourself, then re-run setup"));
+        record("Cua Driver", "changed", `installed (${cua})`);
+      } else return done(record("Cua Driver", "skipped", "not installed; install it, then re-run setup"));
+    }
+    if (!cua) return results;
+    const c: string = cua;
+    const version = run([c, "--version"]).out.trim().split(/\s+/).pop() ?? "";
+    if (!atLeast(version, MIN_CUA)) {
+      record("Cua Driver", "failed", `version ${version || "?"} is older than ${MIN_CUA.join(".")}; update with \`cua-driver update --apply\``);
+    } else if (!results.some((r) => r.step === "Cua Driver")) {
+      record("Cua Driver", "ok", `${version} (${c})`);
+    }
+
+    // 2. macOS permissions -------------------------------------------------------------------
+    if (process.platform === "darwin") {
+      const perm = run([c, "permissions", "status"]).out;
+      const on = (perm.match(/✅ on/g) ?? []).length;
+      if (on >= 2) record("macOS permissions", "ok", "Accessibility and Screen Recording are on for CuaDriver.app");
+      else if (o.dryRun) record("macOS permissions", "would-change", "would run `cua-driver permissions grant`");
+      else if (await ask("CuaDriver.app needs Accessibility and Screen Recording. Walk through granting them now?")) {
+        run([c, "permissions", "grant"], { inherit: true });
+        const again = (run([c, "permissions", "status"]).out.match(/✅ on/g) ?? []).length;
+        record("macOS permissions", again >= 2 ? "changed" : "failed", again >= 2 ? "granted" : "still missing; run `cua-driver permissions grant`");
+      } else record("macOS permissions", "skipped", "run `cua-driver permissions grant` later");
+    }
+
+    // 3. Daemon ------------------------------------------------------------------------------
+    const running = () => run([c, "status"]).out.includes("is running");
+    const startArgs = ["serve", ...(o.ownBrowser ? ["--grant", "existing-profile"] : [])];
+    const start = async () => {
+      // Through LaunchServices, so macOS attributes the grants to CuaDriver.app (as Cua's SDK does).
+      if (process.platform === "darwin" && existsSync("/Applications/CuaDriver.app")) {
+        run(["open", "-n", "-g", "-a", "CuaDriver", "--args", ...startArgs]);
+      } else {
+        Bun.spawn([c, ...startArgs], { stdio: ["ignore", "ignore", "ignore"] }).unref();
+      }
+      for (let i = 0; i < 60 && !running(); i++) await Bun.sleep(250);
+      return running();
+    };
+    if (running() && !o.ownBrowser) {
+      record("Cua daemon", "ok", "running");
+    } else if (running() && o.ownBrowser) {
+      // The grant can only be given at start, and we cannot read whether the running daemon has it.
+      if (o.dryRun) record("Cua daemon", "would-change", "would restart it with --grant existing-profile");
+      else if (await ask("Restart the Cua daemon with --grant existing-profile (lets jevdrive use your own browser and its logins)? Other agents using Cua lose their session.", false)) {
+        run([c, "stop"]);
+        for (let i = 0; i < 40 && running(); i++) await Bun.sleep(250);
+        record("Cua daemon", (await start()) ? "changed" : "failed", "restarted with --grant existing-profile");
+      } else record("Cua daemon", "skipped", "running without the browser grant");
+    } else if (o.dryRun) {
+      record("Cua daemon", "would-change", `would start \`cua-driver ${startArgs.join(" ")}\``);
+    } else {
+      record("Cua daemon", (await start()) ? "changed" : "failed", `started \`cua-driver ${startArgs.join(" ")}\``);
+    }
+
+    // 4. API key -----------------------------------------------------------------------------
+    const saved = readConfig().typesafe_api_key;
+    let key = process.env.TYPESAFE_API_KEY || saved;
+    let from = process.env.TYPESAFE_API_KEY ? "environment" : saved ? "config" : "";
+    if (!key && !o.dryRun) {
+      key = await readSecret("TypeSafe API key (from typesafe.ai; input hidden): ");
+      from = "prompt";
+    }
+    if (!key) {
+      record("TypeSafe API key", o.dryRun ? "would-change" : "failed", o.dryRun ? "would ask for it" : "none given; re-run setup or set TYPESAFE_API_KEY");
+    } else {
+      const check = await checkKey(key);
+      if (!check.ok) record("TypeSafe API key", "failed", `rejected: ${check.error}`);
+      else if (key === saved) record("TypeSafe API key", "ok", `works (${check.ms} ms), saved in ${configPath()}`);
+      else if (o.dryRun) record("TypeSafe API key", "would-change", `works; would save it to ${configPath()}`);
+      else {
+        writeConfig({ ...readConfig(), typesafe_api_key: key });
+        record("TypeSafe API key", "changed", `works (${check.ms} ms); saved to ${configPath()} (only you can read it), from ${from}`);
+      }
+    }
+
+    // 5. Agents ------------------------------------------------------------------------------
+    const launch = mcpLaunch();
+    say(`\njevdrive MCP server command: ${[launch.command, ...launch.args].join(" ")}`);
+    const want = (name: string) => !o.agents || o.agents.includes(name);
+    for (const agent of AGENTS.filter((a) => want(a.name))) {
+      const bin = Bun.which(agent.bin);
+      if (!bin) {
+        record(`${agent.label} MCP`, "skipped", `${agent.bin} not found`);
+        continue;
+      }
+      const current = agent.get(bin);
+      if (current?.includes(launch.args[0]!)) {
+        record(`${agent.label} MCP`, "ok", "already registered");
+        continue;
+      }
+      if (o.dryRun) {
+        record(`${agent.label} MCP`, "would-change", current ? "would replace the existing jevdrive entry" : "would register jevdrive");
+        continue;
+      }
+      if (current) agent.remove(bin);
+      const r = run([bin, ...agent.add, "--", launch.command, ...launch.args]);
+      record(`${agent.label} MCP`, r.code === 0 ? "changed" : "failed", r.code === 0 ? "registered jevdrive" : (r.err || r.out).trim().slice(0, 300));
+    }
+
+    // Skill: one copy in ~/.jevdrive/skills, linked where agents look (as Cua does for its skill).
+    const skillSrc = new URL("../skills/jevdrive/SKILL.md", import.meta.url).pathname;
+    const skillDir = join(jevdriveHome(), "skills", "jevdrive");
+    if (!o.dryRun) {
+      mkdirSync(skillDir, { recursive: true });
+      writeFileSync(join(skillDir, "SKILL.md"), await Bun.file(skillSrc).text());
+    }
+    const links = [
+      { label: "skill for Pi / Codex (~/.agents/skills)", path: join(home, ".agents", "skills", "jevdrive"), needs: undefined as string | undefined },
+      { label: "skill for Claude Code (~/.claude/skills)", path: join(home, ".claude", "skills", "jevdrive"), needs: join(home, ".claude") },
+    ];
+    for (const l of links) {
+      if ((l.needs && !existsSync(l.needs)) || (!want("claude") && l.path.includes(".claude")) || (!want("pi") && !want("codex") && l.path.includes(".agents"))) {
+        record(l.label, "skipped", "agent not present");
+        continue;
+      }
+      const state = linkState(l.path, skillDir);
+      if (state === "ours") record(l.label, "ok", "linked");
+      else if (state === "foreign") record(l.label, "skipped", `${l.path} exists and is not jevdrive's; left alone`);
+      else if (o.dryRun) record(l.label, "would-change", `would link ${l.path}`);
+      else {
+        mkdirSync(dirname(l.path), { recursive: true });
+        symlinkSync(skillDir, l.path);
+        record(l.label, "changed", `linked ${l.path}`);
+      }
+    }
+
+    say("\nNext: restart your agents (ChatGPT desktop: quit and reopen; it reads Codex's MCP config) so they load jevdrive.");
+    say("Try: jevdrive run \"Open the Bluetooth page\" --app \"System Settings\"");
+    if (!o.ownBrowser) say("To let jevdrive use your own browser with its logins: jevdrive setup --own-browser");
+    return results;
+  } finally {
+    rl?.close();
+  }
+
+  function done(_: void) {
+    return results;
+  }
+}
+
+// ---- pieces ------------------------------------------------------------------------------------
+
+function findCua(): string | undefined {
+  const candidates = [
+    Bun.which("cua-driver"),
+    join(home, ".local", "bin", "cua-driver"),
+    "/Applications/CuaDriver.app/Contents/MacOS/cua-driver",
+  ];
+  return candidates.find((p): p is string => !!p && existsSync(p));
+}
+
+export function atLeast(v: string, min: number[]): boolean {
+  const parts = v.split(".").map((x) => parseInt(x, 10));
+  for (let i = 0; i < min.length; i++) {
+    const a = parts[i] ?? 0;
+    if (Number.isNaN(a)) return false;
+    if (a !== min[i]) return a > min[i]!;
+  }
+  return true;
+}
+
+/**
+ * How agents should start the MCP server. Absolute bun + script path: agents launched from the Dock
+ * (ChatGPT desktop) get a minimal PATH where `#!/usr/bin/env bun` would not resolve.
+ */
+export function mcpLaunch(): { command: string; args: string[] } {
+  const bin = Bun.which("jevdrive");
+  const script = bin ?? resolve(new URL("./cli.ts", import.meta.url).pathname);
+  return { command: process.execPath, args: [script, "mcp"] };
+}
+
+async function checkKey(apiKey: string): Promise<{ ok: true; ms: number } | { ok: false; error: string }> {
+  try {
+    const t = performance.now();
+    await createTypeSafeClient({ apiKey }).systemOne({
+      model: JEV_MODEL,
+      state: { note: "jevdrive setup key check" },
+      questions: { ok: choice("Is this a setup check?", { yes: null, no: null }) },
+    });
+    return { ok: true, ms: Math.round(performance.now() - t) };
+  } catch (e) {
+    return { ok: false, error: (e instanceof Error ? e.message : String(e)).slice(0, 200) };
+  }
+}
+
+/** Read a line without echoing it (falls back to a plain line when stdin is not a terminal). */
+async function readSecret(prompt: string): Promise<string> {
+  process.stderr.write(prompt);
+  if (!process.stdin.isTTY) {
+    for await (const line of console) return line.trim();
+    return "";
+  }
+  return new Promise((done) => {
+    let buf = "";
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+    const onData = (d: Buffer) => {
+      for (const ch of d.toString("utf8")) {
+        if (ch === "\r" || ch === "\n") {
+          process.stdin.setRawMode(false);
+          process.stdin.pause();
+          process.stdin.off("data", onData);
+          process.stderr.write("\n");
+          return done(buf.trim());
+        }
+        if (ch === "\u0003") process.exit(130); // Ctrl-C
+        if (ch === "\u007f") buf = buf.slice(0, -1);
+        else buf += ch;
+      }
+    };
+    process.stdin.on("data", onData);
+  });
+}
+
+function linkState(path: string, target: string): "missing" | "ours" | "foreign" {
+  try {
+    const st = lstatSync(path);
+    if (st.isSymbolicLink() && resolve(dirname(path), readlinkSync(path)) === target) return "ours";
+    return "foreign";
+  } catch {
+    return "missing";
+  }
+}
+
+interface Agent {
+  name: string;
+  label: string;
+  bin: string;
+  add: string[]; // args before `--` and the server command
+  get: (bin: string) => string | undefined; // current jevdrive entry, if any
+  remove: (bin: string) => void;
+}
+
+const AGENTS: Agent[] = [
+  {
+    name: "claude",
+    label: "Claude Code",
+    bin: "claude",
+    add: ["mcp", "add", "--scope", "user", "jevdrive"],
+    get: (bin) => {
+      const r = run([bin, "mcp", "get", "jevdrive"]);
+      return r.code === 0 ? r.out : undefined;
+    },
+    remove: (bin) => void run([bin, "mcp", "remove", "--scope", "user", "jevdrive"]),
+  },
+  {
+    name: "codex",
+    label: "Codex / ChatGPT desktop",
+    bin: "codex",
+    add: ["mcp", "add", "jevdrive"],
+    get: (bin) => {
+      const r = run([bin, "mcp", "get", "jevdrive"]);
+      return r.code === 0 ? r.out : undefined;
+    },
+    remove: (bin) => void run([bin, "mcp", "remove", "jevdrive"]),
+  },
+  {
+    name: "pi",
+    label: "Pi",
+    bin: "pi",
+    add: ["mcp", "add", "jevdrive"],
+    get: () => {
+      try {
+        const cfg = JSON.parse(readFileSync(join(home, ".pi", "agent", "mcp.json"), "utf8"));
+        const e = cfg?.mcpServers?.jevdrive;
+        return e ? JSON.stringify(e) : undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    remove: (bin) => void run([bin, "mcp", "remove", "jevdrive"]),
+  },
+];

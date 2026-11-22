@@ -82,7 +82,10 @@ The calling agent supplies free text such as form values and messages. Jev never
 
 - **MCP stdio server** (`jevdrive mcp`, `src/mcp.ts`): `run_task(goal, app, window?, max_steps?)`, `resume(run_id, guidance?, max_steps?)`, `status(run_id?)`, `stop(run_id)`. ChatGPT desktop supports local stdio MCP (Settings → MCP servers; config shared with Codex in `~/.codex/config.toml`).
 - **CLI** (`src/cli.ts`): `run`, `resume`, `status`, `stop`, `mcp`; JSON on stdout; exit 0 for done and handoff, 1 for errors.
-- **SKILL.md:** for agents with skills (Pi, Claude Code, Codex). Not written yet.
+- **SKILL.md** (`skills/jevdrive/SKILL.md`): when to use jevdrive, run/resume/type, reading results, rules (Jev clicks without asking, so the caller owns risky goals).
+- **`jevdrive setup`** (`src/setup.ts`, built Nov 23): Cua Driver check (or the official installer after showing the command), `cua-driver permissions grant` if needed, daemon running (started via `open -n -g -a CuaDriver --args serve`; `--own-browser` restarts it with `--grant existing-profile` after asking), API key checked with one tiny Jev call and saved to `~/.jevdrive/config.json` (0600; env `TYPESAFE_API_KEY` wins), MCP registered through each agent's own CLI (`claude mcp add --scope user`, `codex mcp add` which ChatGPT desktop shares, `pi mcp add`), skill written to `~/.jevdrive/skills/jevdrive` and symlinked into `~/.agents/skills` (Pi, Codex) and `~/.claude/skills` (same pattern as Cua's skill). Idempotent: re-runs report "already registered"; never overwrites a foreign skill dir. `--dry-run`, `--yes`, `--agents`. Non-interactive without `--yes` changes nothing. MCP launch is absolute `bun` + script path, because Dock-launched apps (ChatGPT desktop) get a minimal PATH where `#!/usr/bin/env bun` would not resolve.
+- Installed on this Mac (Nov 23): `bun link` → `~/.bun/bin/jevdrive`; setup run with all three agents; `claude mcp list`, `codex mcp get`, `pi mcp list` all show jevdrive connected with 4 tools. Config backups from before: `~/.jevdrive/backup-20261123/`.
+- Results include `final_view` (native: window title + visible static text; browser: title, URL, headings, text), so the caller can see the outcome without its own screenshot. Found via `claude -p` using jevdrive over MCP for "6 + 9 in Calculator": it worked, but Claude spent extra turns trying to look at the display (8 turns, $0.23).
 - Every run writes `~/.jevdrive/runs/<run_id>/` (override: `JEVDRIVE_RUNS_DIR`): `run.json` (full state, rewritten each step), `steps.jsonl`, and a screenshot on handoff. Resume and stop work across processes because all state is on disk; stop is a `STOP` file checked before each step.
 
 ## External facts (verified Nov 21–22, 2026)
@@ -173,10 +176,11 @@ Not built yet:
 - **Readiness (native).** `openApp` returns as soon as a window exists; the first read can come before content loads. Browser readiness is handled.
 - **Typing.** Jev never types. Text needs a handoff; the caller answers with `resume` + `type`.
 - Cua `effect` / `escalation` fields are ignored; we only check `ok` and the tree.
-- SKILL.md, `jevdrive setup`, image/`box` fallback.
+- Image/`box` fallback. Windows/Linux paths in setup are untested.
 
 Footguns:
-- **API key in MCP:** Bun loads `.env` only from the cwd. An agent launching `jevdrive mcp` from elsewhere has no `TYPESAFE_API_KEY` unless its MCP config passes it. `setup` must handle this.
+- **API key:** Bun loads `.env` only from the cwd; outside the repo the key comes from `~/.jevdrive/config.json` (written by setup).
+- **Daemon grant is not persistent:** `--grant existing-profile` lasts until the daemon restarts (reboot, Cua update). Then "mine" browser runs fail with instructions to re-run `jevdrive setup --own-browser`.
 - **Jev limits:** max 255 options per Choice (Wikipedia had 264 candidates; `decide()` now splits into groups of 250 in one request and settles disagreements with a second call). State + longest question must stay under 32k tokens; tree size is not capped yet (800-element Safari read was ~34k chars).
 - **Jev cannot plan sequences.** K positional questions ("which is press #i") in one request failed 5/5 on Calculator: positions after the second blur (5 → 5 → 3 …) with 0.8+ confidence. One decision per click. Script: `spike/multi-press.ts`.
 - **No-progress detection** compares tree fingerprints. Cua reports `effect:"unverifiable"` for ordinary AXPress clicks whether or not anything happened, so it cannot tell us. At the start of each drive we read twice 600 ms apart and blank lines that changed on their own (`src/loop/progress.ts`). Content that only starts moving later is not caught; the step budget is the backstop.

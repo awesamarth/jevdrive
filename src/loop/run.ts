@@ -15,6 +15,7 @@ import { NativeSurface } from "../surface/native";
 import { BrowserSurface } from "../surface/browser";
 import type { BrowserMode, Observation, Surface, SurfaceRef } from "../surface/types";
 import { resolveBrowser } from "../surface/browsers";
+import { visibleText } from "../candidates/tree";
 
 export type StopReason =
   | "done"
@@ -67,6 +68,8 @@ export interface RunRecord {
   snapshot_id?: string;
   top_candidates: TopCandidate[];
   screenshot?: string;
+  /** What the window shows at the end (native: visible text; browser: page title, URL, headings). */
+  final_view?: string[];
   totals: { steps: number; jev_ms: number; cua_ms: number; wall_ms: number; input_tokens: number; cost_usd: number };
   created_at: string;
   updated_at: string;
@@ -243,6 +246,7 @@ async function drive(r: RunRecord, open: () => Promise<Surface>): Promise<RunRec
   let release: (() => Promise<void>) | undefined;
   let surface: Surface | undefined;
   let stepsThisCall = 0;
+  let lastObs: Observation | undefined;
 
   const finish = async (status: RunStatus, reason: StopReason, error?: string): Promise<RunRecord> => {
     r.status = status;
@@ -252,6 +256,7 @@ async function drive(r: RunRecord, open: () => Promise<Surface>): Promise<RunRec
     r.totals.jev_ms = Math.round(r.totals.jev_ms);
     r.totals.cua_ms = Math.round(r.totals.cua_ms);
     if (surface) r.surface = surface.ref();
+    if (lastObs) r.final_view = finalView(lastObs);
     if ((status === "handoff" || status === "error") && surface) {
       r.screenshot = await surface.screenshot(join(r.run_dir, `step-${r.totals.steps}.png`));
     }
@@ -277,6 +282,7 @@ async function drive(r: RunRecord, open: () => Promise<Surface>): Promise<RunRec
       if (existsSync(join(r.run_dir, "STOP"))) return finish("stopped", "stopped");
       if (stepsThisCall >= r.options.maxSteps) return finish("handoff", "step_budget");
 
+      lastObs = obs;
       const fp = fingerprint(obs.text, volatile);
       recent.push(fp);
       r.snapshot_id = obs.snapshotId;
@@ -320,6 +326,7 @@ async function drive(r: RunRecord, open: () => Promise<Surface>): Promise<RunRec
       }
 
       obs = act.obs;
+      lastObs = obs;
       const next = fingerprint(obs.text, volatile);
       entry.changed = next !== fp;
       const unchanged = cand.kind === "click" ? " (nothing visibly changed)" : " (nothing changed: already at the end in that direction)";
@@ -352,6 +359,19 @@ const NEXT: Record<StopReason, string> = {
   error: "Something failed (see error). Fix it, then call resume.",
 };
 
+const FINAL_VIEW_LINES = 40;
+
+function finalView(o: Observation): string[] {
+  if (o.url !== undefined) {
+    // Browser: the page and its visible headings / text (outline rows with a quoted name).
+    const grab = (role: string) => [...o.text.matchAll(new RegExp(`^\\s*- ${role} "([^"]+)"`, "gm"))].map((m) => m[1]!.trim());
+    return [`${o.title} (${o.url})`, ...dedupe([...grab("heading"), ...grab("statictext")])].slice(0, FINAL_VIEW_LINES);
+  }
+  return [o.title, ...dedupe(visibleText(o.text).map((t) => t.trim()).filter(Boolean))].slice(0, FINAL_VIEW_LINES);
+}
+
+const dedupe = (xs: string[]) => [...new Set(xs)];
+
 /** Compact, structured result for the calling agent (MCP tool result / CLI stdout). */
 export function summarize(r: RunRecord) {
   return {
@@ -363,7 +383,7 @@ export function summarize(r: RunRecord) {
     goal: r.goal,
     app: r.app,
     surface: r.surface,
-    snapshot_id: r.snapshot_id,
+    final_view: r.final_view,
     steps_taken: r.history,
     top_candidates: r.top_candidates,
     screenshot: r.screenshot,
