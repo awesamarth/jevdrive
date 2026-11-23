@@ -280,7 +280,8 @@ async function drive(r: RunRecord, open: () => Promise<Surface>): Promise<RunRec
     release = await acquireAppLock(locksDir(), surface.pid, r.run_id);
     // Two reads without acting: whatever differs is content that moves on its own.
     const before = await surface.observe();
-    await Bun.sleep(600);
+    // Keep native volatility sampling, but don't add a fixed startup delay to browser reads.
+    if (surface.kind === "native") await Bun.sleep(600);
     let obs: Observation = await surface.observe();
     volatile = volatileShapes(before.text, obs.text);
     r.totals.cua_ms += performance.now() - t;
