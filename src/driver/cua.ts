@@ -88,7 +88,7 @@ export interface WindowRef {
 // Cua's default read budget (1000 ms) truncates slow trees such as System Settings.
 const READ_TIMEOUT_MS = 3000;
 // Cua walks 250 nodes by default, which cuts web pages mid-article. Jev input is cheap; read more.
-const MAX_ELEMENTS = 800;
+const MAX_ELEMENTS = 2000; // Notion: the sidebar alone used up 800 and the page content was cut
 
 export interface WindowState {
   snapshot_id: string;

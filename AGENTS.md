@@ -179,6 +179,13 @@ Status (Nov 22): 1–3 work on macOS. Calculator tasks finish end to end; System
 - Goals: the calling agent writes them; the MCP `goal` description and SKILL.md now show end-state vs click-list examples (Claude Code earlier sent "Clear the calculator, then press 6, +, 9, =" despite the old description).
 - Known weakness: history says only "clicked an element in the top left (29% across, 6% down)"; Jev can't name what it clicked, and Spotify's window title never changes, so it loses track of progress.
 
+## Notion probe (Nov 23)
+
+- Owner made a test page "Jevdrive Testing" with subpages "Scientists reveal", "smoove off", "Is it really over".
+- Cua's 800-node budget was used up by Notion's sidebar, so the page content (the subpages) was missing; `MAX_ELEMENTS` is now 2000 (Notion is ~408 elements in full).
+- The sidebar lists the owner's private page titles, and they go to Jev (and to ChatGPT/Claude in benchmark arms). Proposed: collapse the sidebar for the benchmark.
+- "smoove off is open" style runs, 6 runs over 3 phrasings: 5 correct (click → done, done confidence 0.7–0.89); 1 **false done** at step 1 with confidence 0.48 (plus one earlier at 0.45), both with the goal phrased "The page 'smoove off' is open" while a link named "smoove off" was visible. A correct Spotify done was 0.49, so a done-confidence gate would need a threshold between those; not decided (decision 6 says trust Jev's done).
+
 ## Benchmark plan (agreed Nov 22)
 
 - Same model across the main arms so only the tool differs: **A** Codex + ChatGPT computer use, **B** Codex + cua-driver, **C** Codex + jevdrive, all `gpt-6.1-sol` with the same reasoning effort. Side arms: **D** Claude + cua-driver, **E** Claude + jevdrive.
