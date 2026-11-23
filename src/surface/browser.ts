@@ -14,6 +14,7 @@ import { CuaError } from "../driver/cua";
 import type { Candidate } from "../candidates/tree";
 import { SCROLL_OPTIONS, type ActOutcome, type BrowserMode, type Observation, type Surface, type SurfaceRef } from "./types";
 import { CHROMIUM_BROWSERS, frontmostRunningBrowser, resolveBrowser, type BrowserApp } from "./browsers";
+import { usableBrowserSnapshot, type BrowserSnapshot } from "./browser-readiness";
 import { findExactPageLink, linkLabelKey, linkSearchLabels, NEAR_VIEWPORT, type PageLinkRef } from "./link-search";
 
 const SCROLL_PX = 600;
@@ -129,24 +130,30 @@ export class BrowserSurface implements Surface {
     return this.build(await this.read(true));
   }
 
-  /**
-   * One semantic snapshot. With `waitReady` (after navigation or a click) the page may still be
-   * loading (0 refs, or no layout yet so nothing is known to be in the viewport): retry until something
-   * clickable is on screen. After a scroll the page is already loaded, and near the end of a page
-   * there may be nothing clickable, so one read is enough.
-   */
-  private async read(waitReady: boolean): Promise<any> {
-    let snap: any;
-    for (let i = 0; i < (waitReady ? 10 : 1); i++) {
-      snap = await cua.call("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2" });
-      if ((snap.refs ?? []).some((r: Ref) => r.visibility === "in_viewport" && clickable(r))) break;
-      await Bun.sleep(400);
+  /** Read immediately. Retry only if no rendered content has arrived, never just because there
+   * are no clickable controls. After a scroll, do one read with no readiness wait. */
+  private async read(waitReady: boolean): Promise<BrowserSnapshot> {
+    const snapshot = async () => {
+      const snap = await cua.call<BrowserSnapshot>("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2" });
+      if (snap.status !== "ok") throw new CuaError("get_browser_state", snap);
+      return snap;
+    };
+    const deadline = performance.now() + 3_600; // blank/streaming pages must not block indefinitely
+    let snap = await snapshot();
+    if (!waitReady) return snap;
+    let backoff = 100;
+    while (!usableBrowserSnapshot(snap)) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) break;
+      await Bun.sleep(Math.min(backoff, remaining));
+      snap = await snapshot();
+      backoff = Math.min(backoff * 2, 400);
     }
     return snap;
   }
 
   /** Turn a snapshot into what Jev sees. Uses the current scroll position / end-of-page state. */
-  private build(snap: any): Observation {
+  private build(snap: BrowserSnapshot): Observation {
     this.refs = snap.refs ?? [];
     if (snap.page?.url !== this.page.url) {
       this.screensDown = 0; // a new page starts at the top
@@ -243,9 +250,9 @@ export class BrowserSurface implements Surface {
     const key = pageKey(this.page.url);
     this.lookedUp.add(key); // at most one bounded lookup per page; fall back to the normal viewport and scrolling
     const refresh = async (message: string): Promise<ActOutcome> => ({ ok: true, message, obs: await this.observe() });
-    let result: { status?: string; page?: { url?: string }; refs?: Ref[]; snapshot?: { scope?: string; complete?: boolean } };
+    let result: BrowserSnapshot;
     try {
-      result = await cua.call("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2", query: label });
+      result = await cua.call<BrowserSnapshot>("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2", query: label });
     } catch (e) {
       if (!(e instanceof CuaError)) throw e;
       return refresh("page-wide link lookup unavailable");
