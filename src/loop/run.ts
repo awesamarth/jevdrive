@@ -371,8 +371,8 @@ async function visionStep(
   let t = performance.now();
   const shot = await surface.visionShot!();
   r.totals.cua_ms += performance.now() - t;
-  // JEVDRIVE_VISION_PREV=0 turns off the before/after pair (for comparisons).
-  const usePrev = process.env.JEVDRIVE_VISION_PREV !== "0";
+  // Off by default (owner, Nov 23: no measured benefit, ~35% slower). JEVDRIVE_VISION_PREV=1 sends the pair.
+  const usePrev = process.env.JEVDRIVE_VISION_PREV === "1";
   const d = await decideVision({
     goal: r.goal,
     app: surface.appName,
