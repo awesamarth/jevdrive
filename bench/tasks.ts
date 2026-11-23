@@ -115,7 +115,8 @@ async function foregroundNotionBreadcrumb(w: cua.WindowRef, from: string) {
   });
 }
 
-const notion: Task = {
+// Kept for interpreting the archived runs; deliberately not selectable by the runner.
+export const retiredNotionTask: Task = {
   id: "notion-open-child",
   prompt: "Open the page titled 'smoove off' in the Notion desktop app. Leave that page visible without editing anything.",
   async reset() {
@@ -149,4 +150,4 @@ const notion: Task = {
   },
 };
 
-export const tasks = [calculator, notion];
+export const tasks = [calculator];
