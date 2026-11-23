@@ -48,9 +48,24 @@ const parent = "Jevdrive Testing";
 const child = "smoove off";
 const fixture = new Set([parent, child, "Scientists reveal", "Is it really over"]);
 
+interface ListedWindow extends cua.WindowRef {
+  layer: number;
+  is_on_screen: boolean;
+  z_index?: number | null;
+  bounds?: { width: number; height: number };
+}
+
 async function notionWindow(): Promise<cua.WindowRef> {
-  const { windows } = await cua.call<{ windows: (cua.WindowRef & { layer: number; is_on_screen: boolean })[] }>("list_windows");
-  const normal = windows.filter((w) => w.app_name === "Notion" && w.layer === 0);
+  const { windows } = await cua.call<{ windows: ListedWindow[] }>("list_windows");
+  const normal = windows.filter((w) => {
+    if (w.app_name !== "Notion" || w.layer !== 0) return false;
+    // AppKit can leave a 66×20 auxiliary surface titled “Window” after `cua_repl`.
+    // Do not read it, or ignore document-sized/background windows of any title.
+    const b = w.bounds;
+    const auxiliary = w.title === "Window" && w.is_on_screen === false && w.z_index == null &&
+      b && b.width > 0 && b.width <= 128 && b.height > 0 && b.height <= 32;
+    return !auxiliary;
+  });
   const win = normal[0];
   if (normal.length !== 1 || !win?.is_on_screen || !fixture.has(win.title)) {
     throw new Error("Notion requires one on-screen fixture window. No nonfixture window was read.");
