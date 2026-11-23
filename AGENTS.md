@@ -164,9 +164,17 @@ Status (Nov 22): 1–3 work on macOS. Calculator tasks finish end to end; System
 
 - ChatGPT computer use opens all 7 approved apps headlessly (one `codex exec`, ~79k input tokens).
 - Clock: fine (tabs are radio buttons). Notion (Electron): AX tree works, 66 candidates on the home page, but it shows the owner's private page titles.
-- **Spotify: jevdrive cannot drive it.** CEF app: AX tree has only the window buttons and menu bar, and Cua's browser route refuses (`browser_route_unavailable`, not a recognized browser). Screenshot-based agents (ChatGPT) can. Fix would be the image/`box` fallback.
+- **Spotify (before vision mode): jevdrive could not drive it.** CEF app: AX tree has only the window buttons and menu bar, and Cua's browser route refuses (`browser_route_unavailable`, not a recognized browser). Screenshot-based agents (ChatGPT) can. Fix would be the image/`box` fallback.
 - **Finder:** items and sidebar cells have only an `open` action; single click selects, `double_click` performs AXOpen. Candidates with `open` (and no `press`) now get kind `open` → double click. Finder's tree also contains a top-level `AXScrollArea (desktop)` with every Desktop file: `windowOnly()` drops it from candidates and from what Jev sees. jevdrive "open Projects, then Archive" in a test folder: done, 2 steps, 5 s.
 - Fixtures must not contain the owner's file names (`test/fixtures/finder.md` desktop names are replaced with dummies).
+
+## Vision mode (built Nov 23, `src/decide/vision.ts`, `visionStep` in `src/loop/run.ts`)
+
+- Trigger: a native window whose tree yields 0 candidates (`vision: "auto"`, default). One `jev-preview` request with the screenshot (images opt-in header) and two questions: Choice `click_an_element` / `goal_complete` / `none_of_these`, and Box "the element to click next toward the goal". We click the box centre via Cua `click {x, y, capture_id}` (screenshot pixels; capture-bound so a stale screenshot is refused), wait 700 ms, look again. Gate on the Choice confidence only: box confidence was 0.28–0.5 on correct boxes. No-progress = 3 clicks on the same spot in a row (tree fingerprints don't work: the tree is empty and Spotify's progress bar moves).
+- No `cua-perception` extension needed (that one is frozen, AGPL OmniParser, catalog not available here).
+- Spotify, Nov 23, checked by looking at the screenshot after each run: "open Search" done, 1 click, 6.7 s; "open Liked Songs without playing" done, 1 click, 12.5 s; "go Home, then open gym from the shortcuts" done but 4 clicks for 2 needed (it reopened Home after gym was already open), 20.5 s, ~17k tokens. Nothing played.
+- Per vision call: 1.4–6.2 s, ~3.35k input tokens. jev-preview pricing not verified; cost assumes jev-1.14.0's rate.
+- Known weakness: history says only "clicked an element in the top left (29% across, 6% down)"; Jev can't name what it clicked, and Spotify's window title never changes, so it loses track of progress.
 
 ## Benchmark plan (agreed Nov 22)
 

@@ -10,6 +10,14 @@ export interface Observation {
   candidates: Candidate[];
 }
 
+/** A screenshot Jev can look at, and the frame its click coordinates live in. */
+export interface VisionShot {
+  png: Uint8Array;
+  width: number; // screenshot pixels: the space Cua's x/y click uses
+  height: number;
+  captureId: string; // binds the click to exactly this screenshot
+}
+
 export interface ActOutcome {
   ok: boolean;
   message?: string;
@@ -32,6 +40,9 @@ export interface Surface {
   /** Type caller-supplied text into `field` (a candidate id or a field's visible name), or the focused field. */
   type(text: string, opts: { field?: string; submit?: boolean }): Promise<string>;
   screenshot(path: string): Promise<string | undefined>;
+  /** Vision fallback (native windows): a screenshot to decide from, and a pixel click on it. */
+  visionShot?(): Promise<VisionShot>;
+  clickAt?(x: number, y: number, captureId: string): Promise<ActOutcome>;
   alive(): Promise<boolean>;
   ref(): SurfaceRef;
 }

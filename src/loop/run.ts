@@ -9,6 +9,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { decide, DONE, HANDOFF, JEV_MODEL, type Decision } from "../decide/jev";
+import { CLICK, decideVision, VISION_MODEL } from "../decide/vision";
 import { fingerprint, volatileShapes } from "./progress";
 import { acquireAppLock } from "./lock";
 import { NativeSurface } from "../surface/native";
@@ -32,14 +33,16 @@ export type RunStatus = "running" | "done" | "handoff" | "stopped" | "error";
 export interface RunOptions {
   maxSteps: number; // per run_task / resume call
   minConfidence: number;
+  /** "auto": when the window's tree offers nothing to click, decide from a screenshot. */
+  vision: "auto" | "off";
 }
 
 export interface StepLog {
   step: number;
   snapshot_id: string;
   candidates: number;
-  decision: Omit<Decision, "probabilities"> & { top: [string, number][] };
-  action?: { candidate: string; kind: string; ok: boolean; message?: string; cua_ms: number };
+  decision: Omit<Decision, "probabilities"> & { top: [string, number][]; vision?: { box: unknown; box_confidence: number | null } };
+  action?: { candidate: string; kind: string; ok: boolean; message?: string; cua_ms: number; at?: [number, number] };
   changed?: boolean;
 }
 
@@ -76,7 +79,7 @@ export interface RunRecord {
   run_dir: string;
 }
 
-export const DEFAULT_OPTIONS: RunOptions = { maxSteps: 12, minConfidence: 0.35 };
+export const DEFAULT_OPTIONS: RunOptions = { maxSteps: 12, minConfidence: 0.35, vision: "auto" };
 
 export function runsDir(): string {
   return process.env.JEVDRIVE_RUNS_DIR ?? join(homedir(), ".jevdrive", "runs");
@@ -247,6 +250,7 @@ async function drive(r: RunRecord, open: () => Promise<Surface>): Promise<RunRec
   let surface: Surface | undefined;
   let stepsThisCall = 0;
   let lastObs: Observation | undefined;
+  const visionClicks: [number, number][] = []; // fractions of the window, for repeat detection
 
   const finish = async (status: RunStatus, reason: StopReason, error?: string): Promise<RunRecord> => {
     r.status = status;
@@ -283,6 +287,13 @@ async function drive(r: RunRecord, open: () => Promise<Surface>): Promise<RunRec
       if (stepsThisCall >= r.options.maxSteps) return finish("handoff", "step_budget");
 
       lastObs = obs;
+      if (obs.candidates.length === 0 && r.options.vision !== "off" && surface.visionShot && surface.clickAt) {
+        const res = await visionStep(r, surface, log, visionClicks);
+        stepsThisCall++;
+        if (res.stop) return finish(res.stop.status, res.stop.reason);
+        obs = res.obs!;
+        continue;
+      }
       const fp = fingerprint(obs.text, volatile);
       recent.push(fp);
       r.snapshot_id = obs.snapshotId;
@@ -340,6 +351,81 @@ async function drive(r: RunRecord, open: () => Promise<Surface>): Promise<RunRec
   } catch (e) {
     return finish("error", "error", e instanceof Error ? e.message : String(e));
   }
+}
+
+/**
+ * One step decided from a screenshot (the tree had nothing to click). Jev answers, on the image,
+ * whether to click / stop, and where. We click the box centre with the capture id it was chosen on.
+ * Tree-based no-progress detection does not apply (the tree is empty); instead three clicks on the
+ * same spot in a row count as no progress. Box confidence is logged but not gated on: in tests it
+ * was 0.42–0.5 on correct boxes.
+ */
+async function visionStep(
+  r: RunRecord,
+  surface: Surface,
+  log: (o: unknown) => Promise<void>,
+  clicks: [number, number][],
+): Promise<{ obs?: Observation; stop?: { status: RunStatus; reason: StopReason } }> {
+  let t = performance.now();
+  const shot = await surface.visionShot!();
+  r.totals.cua_ms += performance.now() - t;
+  const d = await decideVision({ goal: r.goal, app: surface.appName, title: surface.ref().title, history: r.history, png: shot.png });
+  const step = ++r.totals.steps;
+  r.totals.jev_ms += d.ms;
+  r.totals.input_tokens += d.inputTokens;
+  r.totals.cost_usd += d.costUsd;
+  const top = topOf(d.probabilities);
+  r.top_candidates = top.map(([id, p]) => ({ id, p }));
+  const { probabilities, box, boxConfidence, ...rest } = d;
+  const entry: StepLog = {
+    step,
+    snapshot_id: shot.captureId,
+    candidates: 0,
+    decision: { ...rest, top, vision: { box, box_confidence: boxConfidence } },
+  };
+  r.model = `${JEV_MODEL} + ${VISION_MODEL} (vision)`;
+  const record = async () => {
+    r.steps.push(entry);
+    await log(entry);
+    r.surface = surface.ref();
+    await save(r);
+  };
+
+  if (d.choice === DONE) { await record(); return { stop: { status: "done", reason: "done" } }; }
+  if (d.choice !== CLICK) { await record(); return { stop: { status: "handoff", reason: "model_abstained" } }; }
+  if (d.confidence < r.options.minConfidence) { await record(); return { stop: { status: "handoff", reason: "low_confidence" } }; }
+
+  const fx = (box.left + box.right) / 2;
+  const fy = (box.top + box.bottom) / 2;
+  const x = Math.round(fx * shot.width);
+  const y = Math.round(fy * shot.height);
+  t = performance.now();
+  const act = await surface.clickAt!(x, y, shot.captureId);
+  const cuaMs = performance.now() - t;
+  r.totals.cua_ms += cuaMs;
+  entry.action = { candidate: "vision:click", kind: "click", ok: act.ok, message: act.message, cua_ms: Math.round(cuaMs), at: [x, y] };
+  const where = `${describeSpot(fx, fy)} (${Math.round(fx * 100)}% across, ${Math.round(fy * 100)}% down)`;
+  if (!act.ok || !act.obs) {
+    r.history.push(`tried to click ${where}, but the click failed`);
+    await record();
+    return { stop: { status: "handoff", reason: "action_failed" } };
+  }
+  r.history.push(`clicked ${where}`);
+  await record();
+
+  clicks.push([fx, fy]);
+  const same = (a: [number, number], b: [number, number]) => Math.abs(a[0] - b[0]) < 0.03 && Math.abs(a[1] - b[1]) < 0.03;
+  const last3 = clicks.slice(-3);
+  if (last3.length === 3 && same(last3[0]!, last3[1]!) && same(last3[1]!, last3[2]!)) {
+    return { stop: { status: "handoff", reason: "no_progress" } };
+  }
+  return { obs: act.obs };
+}
+
+function describeSpot(fx: number, fy: number): string {
+  const v = fy < 0.2 ? "top" : fy > 0.8 ? "bottom" : "middle";
+  const h = fx < 0.33 ? "left" : fx > 0.67 ? "right" : "center";
+  return `an element in the ${v === "middle" && h === "center" ? "center" : `${v} ${h}`} of the window`;
 }
 
 // ---- what the calling agent sees -------------------------------------------------------------
