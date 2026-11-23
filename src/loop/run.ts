@@ -335,7 +335,10 @@ async function drive(r: RunRecord, open: () => Promise<Surface>): Promise<RunRec
       if (!act.ok && act.retryable && !retriedStale) {
         retriedStale = true;
         await record();
-        obs = await surface.observe();
+        if (stepsThisCall >= r.options.maxSteps) return finish("handoff", "step_budget");
+        t = performance.now();
+        obs = lastObs = await surface.observe();
+        r.totals.cua_ms += performance.now() - t;
         continue;
       }
       if (!act.ok || !act.obs) {

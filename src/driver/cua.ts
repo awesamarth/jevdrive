@@ -88,7 +88,7 @@ export interface WindowRef {
 // Cua's default read budget (1000 ms) truncates slow trees such as System Settings.
 const READ_TIMEOUT_MS = 3000;
 // Cua walks 250 nodes by default, which cuts web pages mid-article. Jev input is cheap; read more.
-const MAX_ELEMENTS = 2000; // Notion: the sidebar alone used up 800 and the page content was cut
+const MAX_ELEMENTS = 2000; // Notion: another tab's AX subtree used up the 800-node walk before the test page
 
 export interface WindowState {
   snapshot_id: string;
@@ -168,9 +168,21 @@ export async function observe(win: WindowRef, opts: { screenshot?: boolean } = {
   });
 }
 
+interface ActStep {
+  ok: boolean;
+  phase?: string;
+  message?: string;
+  refound?: string;
+}
+
+/** Retry only an explicit action refusal, not a failed observation after an action ran. */
+export function isStaleElementRefusal(step?: ActStep): boolean {
+  return step?.ok === false && step.phase === "action" && /^element_token is stale\b/i.test(step.message ?? "");
+}
+
 export interface ActResult {
   ok: boolean;
-  steps: { ok: boolean; message?: string; refound?: string }[];
+  steps: ActStep[];
   state?: WindowState;
   raw: any;
 }

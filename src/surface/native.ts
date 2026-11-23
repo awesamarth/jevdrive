@@ -49,9 +49,8 @@ export class NativeSurface implements Surface {
     if ((c.kind !== "click" && c.kind !== "open") || !this.last) return { ok: false, message: `unsupported action ${c.kind}` };
     const act = await cua.clickAndObserve(this.win, `${this.last.snapshotId}:${c.index}`, c.kind === "open" ? "double_click" : "click");
     if (!act.ok || !act.state?.tree_markdown) {
-      const message = act.steps[0]?.message;
-      // The window changed between our read and the click (seen in Notion): look again, don't hand off.
-      return { ok: false, message, retryable: /stale/i.test(String(message)) };
+      const step = act.steps[0];
+      return { ok: false, message: step?.message, retryable: cua.isStaleElementRefusal(step) };
     }
     return { ok: true, message: act.steps[0]?.message, obs: this.toObs(act.state) };
   }
