@@ -32,6 +32,8 @@ export async function decideVision(input: {
   title: string;
   history: string[];
   png: Uint8Array;
+  /** The screenshot taken just before the last click, so Jev can see what that click changed. */
+  previousPng?: Uint8Array;
 }): Promise<VisionDecision> {
   client ??= createTypeSafeClient({ images: true });
   const t0 = performance.now();
@@ -42,11 +44,18 @@ export async function decideVision(input: {
       app: input.app,
       window_title: input.title,
       actions_taken_so_far: input.history.length ? input.history : ["(none yet)"],
-      screenshot: image(input.png),
+      ...(input.previousPng
+        ? {
+            screenshot_before_the_last_click: image(input.previousPng),
+            screenshot_now: image(input.png),
+            how_to_read_the_screenshots:
+              "Compare the two screenshots to see what the last click changed. Decide from screenshot_now.",
+          }
+        : { screenshot_now: image(input.png) }),
     },
     questions: {
       next: choice(
-        "Looking at the screenshot of the app window, what should happen next toward the goal, given the actions already taken?",
+        "Looking at the current screenshot of the app window, what should happen next toward the goal, given the actions already taken?",
         {
           [CLICK]: "Click one element visible in the screenshot that moves toward the goal.",
           [DONE]: "The goal is already fully complete, as shown in the screenshot. Nothing more to click.",
@@ -54,7 +63,7 @@ export async function decideVision(input: {
         },
       ),
       target: box(
-        "The single element in the screenshot that should be clicked next to make progress toward the goal, given the actions already taken.",
+        "In screenshot_now: the single element that should be clicked next to make progress toward the goal, given the actions already taken.",
       ),
     },
   });

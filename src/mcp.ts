@@ -28,7 +28,14 @@ export async function serveMcp(): Promise<void> {
         "Then call resume, with `type` to have jevdrive type your text into a field, or with `guidance`. " +
         "Native app: pass `app`. Browser: pass `url` (and optionally `browser`).",
       inputSchema: {
-        goal: z.string().min(1).describe("What should be true when the task is done, in plain words."),
+        goal: z
+          .string()
+          .min(1)
+          .describe(
+            "The end state, in plain words: what should be true when the task is done. Not a list of clicks. " +
+              "Good: 'The gym playlist is open in Spotify', 'Calculator shows the result of 6 + 9'. " +
+              "Bad: 'Click Home, then click gym', 'Press 6, +, 9, ='.",
+          ),
         app: z.string().optional().describe("Native app: display name (e.g. 'Calculator') or bundle id. A Chromium browser name ('Brave', 'Chrome', 'Edge') means a browser run in that browser."),
         url: z.string().optional().describe("Browser runs: open this URL first."),
         browser: z

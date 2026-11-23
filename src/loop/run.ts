@@ -251,6 +251,7 @@ async function drive(r: RunRecord, open: () => Promise<Surface>): Promise<RunRec
   let stepsThisCall = 0;
   let lastObs: Observation | undefined;
   const visionClicks: [number, number][] = []; // fractions of the window, for repeat detection
+  const visionPrev: { png?: Uint8Array; retried?: boolean } = {}; // screenshot before the last vision click
 
   const finish = async (status: RunStatus, reason: StopReason, error?: string): Promise<RunRecord> => {
     r.status = status;
@@ -288,7 +289,7 @@ async function drive(r: RunRecord, open: () => Promise<Surface>): Promise<RunRec
 
       lastObs = obs;
       if (obs.candidates.length === 0 && r.options.vision !== "off" && surface.visionShot && surface.clickAt) {
-        const res = await visionStep(r, surface, log, visionClicks);
+        const res = await visionStep(r, surface, log, visionClicks, visionPrev);
         stepsThisCall++;
         if (res.stop) return finish(res.stop.status, res.stop.reason);
         obs = res.obs!;
@@ -365,11 +366,21 @@ async function visionStep(
   surface: Surface,
   log: (o: unknown) => Promise<void>,
   clicks: [number, number][],
+  prev: { png?: Uint8Array; retried?: boolean },
 ): Promise<{ obs?: Observation; stop?: { status: RunStatus; reason: StopReason } }> {
   let t = performance.now();
   const shot = await surface.visionShot!();
   r.totals.cua_ms += performance.now() - t;
-  const d = await decideVision({ goal: r.goal, app: surface.appName, title: surface.ref().title, history: r.history, png: shot.png });
+  // JEVDRIVE_VISION_PREV=0 turns off the before/after pair (for comparisons).
+  const usePrev = process.env.JEVDRIVE_VISION_PREV !== "0";
+  const d = await decideVision({
+    goal: r.goal,
+    app: surface.appName,
+    title: surface.ref().title,
+    history: r.history,
+    png: shot.png,
+    previousPng: usePrev ? prev.png : undefined,
+  });
   const step = ++r.totals.steps;
   // Keep what Jev looked at, for replay and debugging (local run folder only).
   await Bun.write(join(r.run_dir, `vision-step-${step}.png`), shot.png);
@@ -407,6 +418,13 @@ async function visionStep(
   r.totals.cua_ms += cuaMs;
   entry.action = { candidate: "vision:click", kind: "click", ok: act.ok, message: act.message, cua_ms: Math.round(cuaMs), at: [x, y] };
   const where = `${describeSpot(fx, fy)} (${Math.round(fx * 100)}% across, ${Math.round(fy * 100)}% down)`;
+  if (!act.ok && act.retryable && !prev.retried) {
+    // Transient: look again (new screenshot, new decision) instead of handing off. Once per click.
+    prev.retried = true;
+    await record();
+    await Bun.sleep(800);
+    return { obs: await surface.observe() };
+  }
   if (!act.ok || !act.obs) {
     r.history.push(`tried to click ${where}, but the click failed`);
     await record();
@@ -414,6 +432,8 @@ async function visionStep(
   }
   r.history.push(`clicked ${where}`);
   await record();
+  prev.png = shot.png;
+  prev.retried = false;
 
   clicks.push([fx, fy]);
   const same = (a: [number, number], b: [number, number]) => Math.abs(a[0] - b[0]) < 0.03 && Math.abs(a[1] - b[1]) < 0.03;

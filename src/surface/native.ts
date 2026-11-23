@@ -85,7 +85,9 @@ export class NativeSurface implements Surface {
       await Bun.sleep(700); // let the UI react before the next look
       return { ok: true, message: r.summary, obs: await this.observe() };
     } catch (e) {
-      return { ok: false, message: e instanceof Error ? e.message.slice(0, 300) : String(e) };
+      const message = e instanceof Error ? e.message.slice(0, 300) : String(e);
+      // Seen once in 10 Spotify runs: "window ... is not among the process's current AXWindows".
+      return { ok: false, message, retryable: /off_space_or_ax_unresolved/.test(message) };
     }
   }
 

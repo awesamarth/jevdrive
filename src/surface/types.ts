@@ -20,6 +20,8 @@ export interface VisionShot {
 
 export interface ActOutcome {
   ok: boolean;
+  /** A transient refusal (e.g. the window's AX surface was briefly unresolved): look again and retry. */
+  retryable?: boolean;
   message?: string;
   obs?: Observation;
 }

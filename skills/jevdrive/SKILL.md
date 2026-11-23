@@ -19,7 +19,7 @@ Use the MCP tools (`run_task`, `resume`, `status`, `stop`) when the jevdrive MCP
 
 Optional: `window` (part of a window title when there are several), `max_steps` (default 12 per call).
 
-Write the goal as the end state, in plain words: "Open the Bluetooth page in System Settings", "Open the Wikipedia article about the abacus". With `browser: "mine"` a `url` opens in a new tab; the user's other tabs are left alone.
+Write the goal as the end state, in plain words, not as a list of clicks: "The Bluetooth page is open in System Settings", "Calculator shows the result of 6 + 9". Not "Click Bluetooth" or "Press 6, +, 9, =": Jev decides each step itself and judges "done" by comparing the screen with the end state. With `browser: "mine"` a `url` opens in a new tab; the user's other tabs are left alone.
 
 ## Read the result
 
