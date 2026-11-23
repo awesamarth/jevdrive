@@ -48,6 +48,7 @@ async function ask(input: DecideInput, groups: Candidate[][], note?: string) {
     questions[`next_${i}`] = choice(
       "What should happen next toward the goal, given the actions already taken and what the window shows now? " +
         "Pick the single UI element to press (or scroll, when offered), or say the goal is complete." +
+        (cands.some((c) => c.kind === "find_link") ? " If a page-wide link lookup names the intended link, prefer it to scrolling to look for that link." : "") +
         (groups.length > 1 ? " Only some of the window's elements are listed as options here; if the right one is not listed, pick none_of_these." : "") +
         (note ? ` ${note}` : ""),
       optionsFor(cands),

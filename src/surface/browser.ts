@@ -14,6 +14,7 @@ import { CuaError } from "../driver/cua";
 import type { Candidate } from "../candidates/tree";
 import { SCROLL_OPTIONS, type ActOutcome, type BrowserMode, type Observation, type Surface, type SurfaceRef } from "./types";
 import { CHROMIUM_BROWSERS, frontmostRunningBrowser, resolveBrowser, type BrowserApp } from "./browsers";
+import { findExactPageLink, linkLabelKey, linkSearchLabels, NEAR_VIEWPORT, type PageLinkRef } from "./link-search";
 
 const SCROLL_PX = 600;
 const MAX_TEXT_CHARS = 60_000; // keeps state well under Jev's 32k-token limit
@@ -23,25 +24,21 @@ interface Tab {
   tab_id: string;
 }
 
-interface Ref {
-  ref: string;
-  role: string;
-  name: string | null;
-  actions: string[];
-  visibility?: string;
-}
+type Ref = PageLinkRef;
 
 const clean = (s: string) => s.replace(/\s+/g, " ").trim().slice(0, 100);
 // Text and wrapper nodes inside links repeat the link's name; the link itself is the candidate.
 const SKIP_ROLES = new Set(["statictext", "generic", "inlinetextbox"]);
-// Only what the user could see now (or right at the edge). Offscreen refs are reached by scrolling.
-const NEAR = new Set(["in_viewport", "near_viewport"]);
 const clickable = (r: Ref) => r.actions?.includes("click") && !!r.name && !!clean(r.name) && !SKIP_ROLES.has(r.role);
+const pageKey = (url?: string) => url?.split("#", 1)[0] ?? "";
 
 export class BrowserSurface implements Surface {
   readonly kind = "browser" as const;
   private refs: Ref[] = [];
   private page: { title?: string; url?: string } = {};
+  private goal?: string;
+  private lookupLabels: string[] = [];
+  private readonly lookedUp = new Set<string>();
   /** Screens scrolled down from the top of the current page (we track it; Cua does not report it). */
   private screensDown = 0;
   private lastBody = "";
@@ -121,6 +118,13 @@ export class BrowserSurface implements Surface {
     await cua.call("browser_navigate", { ...this.tab, url });
   }
 
+  setGoal(goal: string): void {
+    if (this.goal === goal) return;
+    this.goal = goal;
+    this.lookupLabels = process.env.JEVDRIVE_BROWSER_FIND === "0" ? [] : linkSearchLabels(goal);
+    this.lookedUp.clear();
+  }
+
   async observe(): Promise<Observation> {
     return this.build(await this.read(true));
   }
@@ -160,13 +164,25 @@ export class BrowserSurface implements Surface {
     const candidates: Candidate[] = [];
     const seen = new Map<string, number>();
     for (const r of this.refs) {
-      if (!clickable(r) || !NEAR.has(r.visibility ?? "")) continue;
+      if (!clickable(r) || !NEAR_VIEWPORT.has(r.visibility ?? "")) continue;
       const label = clean(r.name!);
       let id = `${r.role}:${label}`;
       const n = seen.get(id) ?? 0;
       seen.set(id, n + 1);
       if (n > 0) id = `${id}#${n}`;
       candidates.push({ id, label, role: r.role, kind: "click", index: -1, ref: r.ref });
+    }
+    const key = pageKey(this.page.url);
+    if (/^https?:\/\//.test(key) && !this.lookedUp.has(key)) {
+      const nearby = new Set(candidates.filter((c) => c.role === "link").map((c) => linkLabelKey(c.label)));
+      const pageTitle = linkLabelKey((this.page.title ?? "").split(/\s+[-–—|]\s+/u, 1)[0] ?? "");
+      for (const label of this.lookupLabels) {
+        if (nearby.has(linkLabelKey(label)) || linkLabelKey(label) === pageTitle) continue;
+        candidates.push({
+          id: `find_link:${label}`, label, role: "link", kind: "find_link", index: -1,
+          description: `Search this page for the exact link label ${JSON.stringify(label)} and click it only if there is one match. This can reach off-screen links without scrolling or entering a URL. Use it before scrolling if this is the link the goal asks for.`,
+        });
+      }
     }
     for (const opt of SCROLL_OPTIONS) {
       if (opt.kind === "scroll_down" && this.atBottom) continue;
@@ -202,17 +218,48 @@ export class BrowserSurface implements Surface {
       if (moved) this.screensDown = Math.max(0, this.screensDown + (c.kind === "scroll_down" ? 1 : -1));
       else if (c.kind === "scroll_down") this.atBottom = true;
       return { ok: true, obs: this.build(snap) };
-    } else {
+    }
+    if (c.kind === "find_link") return this.findLink(c.label);
+    await this.clickRef(c.ref!);
+    await Bun.sleep(300);
+    return { ok: true, obs: await this.observe() };
+  }
+
+  private async clickRef(ref: string, offscreen = false): Promise<void> {
+    if (!offscreen) {
       try {
-        await cua.call("browser_click", { ...this.tab, ref: c.ref });
+        await cua.call("browser_click", { ...this.tab, ref });
+        return;
       } catch (e) {
         // Trusted input refuses when something covers the element or it is outside the viewport.
         if (!(e instanceof CuaError) || !/trust_unavailable/.test(JSON.stringify(e.payload))) throw e;
-        await cua.call("browser_click", { ...this.tab, ref: c.ref, input_route: "dom_event" });
       }
-      await Bun.sleep(300);
     }
-    return { ok: true, obs: await this.observe() };
+    // Off-screen links require the explicit background route. No direct URL navigation and no foreground input.
+    await cua.call("browser_click", { ...this.tab, ref, input_route: "dom_event" });
+  }
+
+  private async findLink(label: string): Promise<ActOutcome> {
+    const key = pageKey(this.page.url);
+    this.lookedUp.add(key); // at most one bounded lookup per page; fall back to the normal viewport and scrolling
+    const refresh = async (message: string): Promise<ActOutcome> => ({ ok: true, message, obs: await this.observe() });
+    let result: { status?: string; page?: { url?: string }; refs?: Ref[]; snapshot?: { scope?: string; complete?: boolean } };
+    try {
+      result = await cua.call("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2", query: label });
+    } catch (e) {
+      if (!(e instanceof CuaError)) throw e;
+      return refresh("page-wide link lookup unavailable");
+    }
+    if (result.status !== "ok" || result.snapshot?.scope !== "query" || result.snapshot.complete !== true) {
+      return refresh("page-wide link lookup was incomplete; no click sent");
+    }
+    if (pageKey(result.page?.url) !== key) return refresh("the page changed during link lookup");
+    const hit = findExactPageLink(result.refs ?? [], label);
+    if (!hit) return refresh("no unique exact link found; viewport controls and scrolling are still available");
+    // The lookup replaced the previous snapshot. Click only a fresh ref returned by that exact lookup.
+    await this.clickRef(hit.ref, hit.visibility === "offscreen");
+    await Bun.sleep(300);
+    return refresh(`clicked the unique link${hit.visibility === "offscreen" ? " off-screen" : ""}`);
   }
 
   async type(text: string, opts: { field?: string; submit?: boolean }): Promise<string> {

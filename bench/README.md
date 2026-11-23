@@ -1,5 +1,7 @@
 # GUI benchmark
 
+**Paused at the owner's request.** Keep existing results. Do not launch or resume batches until explicitly reauthorized; use standalone product smoke tests for now.
+
 A batch runs **5 repeats per arm** on one idle macOS desktop. The runner uses Codex with `gpt-6.2-astra`, medium reasoning, and exactly one enabled GUI MCP server per arm: OpenAI `cua_repl`, Cua Driver directly, or jevdrive. Claude is out for this batch. Don't run two batches against the same desktop at once.
 
 ## Run and report

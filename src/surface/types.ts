@@ -37,6 +37,8 @@ export interface Surface {
   readonly kind: SurfaceRef["kind"];
   readonly appName: string;
   readonly pid: number;
+  /** Optional goal-derived action hints, without observing or acting. */
+  setGoal?(goal: string): void;
   observe(): Promise<Observation>;
   act(c: Candidate): Promise<ActOutcome>;
   /** Type caller-supplied text into `field` (a candidate id or a field's visible name), or the focused field. */
