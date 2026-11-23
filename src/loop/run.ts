@@ -371,6 +371,8 @@ async function visionStep(
   r.totals.cua_ms += performance.now() - t;
   const d = await decideVision({ goal: r.goal, app: surface.appName, title: surface.ref().title, history: r.history, png: shot.png });
   const step = ++r.totals.steps;
+  // Keep what Jev looked at, for replay and debugging (local run folder only).
+  await Bun.write(join(r.run_dir, `vision-step-${step}.png`), shot.png);
   r.totals.jev_ms += d.ms;
   r.totals.input_tokens += d.inputTokens;
   r.totals.cost_usd += d.costUsd;
