@@ -85,6 +85,36 @@ async function notionState(w: cua.WindowRef) {
   return { title, tree, snapshotId: s.snapshot_id };
 }
 
+async function notionParentAfterReset(w: cua.WindowRef) {
+  for (let n = 0; n < 12; n++) {
+    const current = await notionWindow();
+    if (current.pid !== w.pid || current.window_id !== w.window_id) throw new Error("Notion changed windows during reset.");
+    if (current.title === parent) return notionState(w);
+    await Bun.sleep(250);
+  }
+  return notionState(w);
+}
+
+async function foregroundNotionBreadcrumb(w: cua.WindowRef, from: string) {
+  const { json: s, images } = await cua.callWithImages("get_window_state", {
+    pid: w.pid, window_id: w.window_id, include_screenshot: true,
+    tree_format: "elements", query: parent, max_elements: 2000,
+  });
+  const links = (s.elements ?? []).filter((x: { role: string; label?: string; enabled?: boolean }) =>
+    x.role === "AXLink" && x.label === parent && x.enabled === true,
+  );
+  const f = links[0]?.screenshot_frame;
+  if (links.length !== 1 || s.window_title !== from || s.screenshot_frame_valid !== true ||
+    !s.capture_id || !images[0] || !f || ![f.x, f.y, f.w, f.h, s.screenshot_width, s.screenshot_height].every(Number.isFinite) ||
+    f.x < 0 || f.y < 0 || f.w <= 0 || f.h <= 0 || f.x + f.w > s.screenshot_width || f.y + f.h > s.screenshot_height) {
+    throw new Error("Notion reset: could not ground a foreground click on the unique fixture breadcrumb.");
+  }
+  await cua.call("click", {
+    pid: w.pid, window_id: w.window_id, capture_id: s.capture_id,
+    x: Math.floor(f.x + f.w / 2), y: Math.floor(f.y + f.h / 2), delivery_mode: "foreground",
+  });
+}
+
 const notion: Task = {
   id: "notion-open-child",
   prompt: "Open the page titled 'smoove off' in the Notion desktop app. Leave that page visible without editing anything.",
@@ -92,17 +122,20 @@ const notion: Task = {
     const w = await notionWindow();
     let s = await notionState(w);
     if (s.title !== parent) {
-      const breadcrumbs = [...s.tree.matchAll(/^\s*- \[(\d+)\] AXLink "Jevdrive Testing" \[actions=\[press\]\]/gm)];
+      const from = s.title;
+      const breadcrumbs = [...s.tree.matchAll(/^\s*- \[(\d+)\] AXLink "Jevdrive Testing"(?=\s|$)[^\n]*/gm)];
       if (breadcrumbs.length !== 1) throw new Error("Notion reset: fixture breadcrumb is ambiguous or missing.");
-      const effect = await cua.clickAndObserve(w, `${s.snapshotId}:${breadcrumbs[0]![1]}`);
-      if (!effect.ok) throw new Error("Notion reset: fixture breadcrumb refused.");
-      for (let n = 0; n < 12; n++) {
-        await Bun.sleep(250);
-        const current = await notionWindow();
-        if (current.pid !== w.pid || current.window_id !== w.window_id) throw new Error("Notion changed windows during reset.");
-        if (current.title === parent) break;
+      if (/actions=\[[^\]]*\bpress\b/.test(breadcrumbs[0]![0])) {
+        const effect = await cua.clickAndObserve(w, `${s.snapshotId}:${breadcrumbs[0]![1]}`);
+        if (!effect.ok) throw new Error("Notion reset: fixture breadcrumb refused.");
+        s = await notionParentAfterReset(w);
       }
-      s = await notionState(w);
+      // On the fixture after OpenAI's arm, AX press was absent and a background pixel click was a confirmed no-op.
+      // This reset is outside the timed run and requires explicit authorization for visible input.
+      if (s.title === from && process.env.JEVDRIVE_BENCH_FOREGROUND_RESET === "1") {
+        await foregroundNotionBreadcrumb(w, from);
+        s = await notionParentAfterReset(w);
+      }
     }
     if (s.title !== parent || !/AXLink "smoove off"/.test(s.tree)) throw new Error("Notion fixture parent was not verified.");
     return w;

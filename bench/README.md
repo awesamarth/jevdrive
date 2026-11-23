@@ -16,6 +16,8 @@ bun bench/report.ts "$OUT/results.jsonl"
 
 Supported task IDs are defined in [`tasks.ts`](tasks.ts). To stop after the active sample, create `$OUT/STOP`. After reviewing an interruption, remove that marker if present and run `bun bench/run.ts "$OUT" calculator-add --resume`. Resume skips already-valid repeats and preserves previous attempt logs. Output includes private tool traces, images from tool results or handoffs, and usage. Keep raw output local; don't publish it unreviewed.
 
+On Notion, the fixture breadcrumb can lose its `AXPress` action after `cua_repl`. With the desktop owner's permission to briefly foreground Notion and use visible input, set `JEVDRIVE_BENCH_FOREGROUND_RESET=1` on the runner. Only the unique, capture-bound fixture breadcrumb can be clicked through this fallback; it is outside the timed interval and does not change the benchmarked tools.
+
 ## Measurement rules
 
 - Reset and verify the starting UI before each sample. Rotate arm order. Take one Codex turn with the same task prompt and reasoning effort. End-to-end wall time starts before the Codex process starts and ends when it exits; reset and independent final UI read are out of band. Keep startup, model, retries and handoffs in the timed interval.
