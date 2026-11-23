@@ -318,7 +318,7 @@ async function drive(r: RunRecord, open: () => Promise<Surface>): Promise<RunRec
       const cuaMs = performance.now() - t;
       r.totals.cua_ms += cuaMs;
       entry.action = { candidate: cand.id, kind: cand.kind, ok: act.ok, message: act.message, cua_ms: Math.round(cuaMs) };
-      const verb = cand.kind === "click" ? `pressed "${cand.label}"` : cand.label === "scroll down" ? "scrolled down" : "scrolled up";
+      const verb = cand.kind === "click" ? `pressed "${cand.label}"` : cand.kind === "open" ? `opened "${cand.label}"` : cand.label === "scroll down" ? "scrolled down" : "scrolled up";
       if (!act.ok || !act.obs) {
         r.history.push(`tried: ${verb}, but the action failed`);
         await record();
@@ -329,7 +329,7 @@ async function drive(r: RunRecord, open: () => Promise<Surface>): Promise<RunRec
       lastObs = obs;
       const next = fingerprint(obs.text, volatile);
       entry.changed = next !== fp;
-      const unchanged = cand.kind === "click" ? " (nothing visibly changed)" : " (nothing changed: already at the end in that direction)";
+      const unchanged = cand.kind === "click" || cand.kind === "open" ? " (nothing visibly changed)" : " (nothing changed: already at the end in that direction)";
       r.history.push(`${verb}${entry.changed ? "" : unchanged}`);
       await record();
 

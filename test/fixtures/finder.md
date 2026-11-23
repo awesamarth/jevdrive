@@ -1,0 +1,152 @@
+- [0] AXWindow "Projects" [id=FinderWindow actions=[raise]]
+    - [1] AXOutline (sidebar) [id=_NS:8]
+      - [2] AXRow [actions=[showdefaultui,showalternateui]]
+        - [3] AXCell [actions=[open]]
+          - AXStaticText = "Recents"
+      - [4] AXRow [actions=[showdefaultui,showalternateui]]
+        - [5] AXCell [actions=[open]]
+          - AXStaticText = "Shared"
+      - [6] AXRow [actions=[showdefaultui,showalternateui]]
+          - AXStaticText = "Favourites"
+      - [7] AXRow [actions=[showdefaultui,showalternateui]]
+        - [8] AXCell [actions=[open]]
+          - AXStaticText = "Desktop"
+      - [9] AXRow [actions=[showdefaultui,showalternateui]]
+        - [10] AXCell [actions=[open]]
+          - AXStaticText = "Applications"
+      - [11] AXRow [actions=[showdefaultui,showalternateui]]
+        - [12] AXCell [actions=[open]]
+          - AXStaticText = "Documents"
+      - [13] AXRow [actions=[showdefaultui,showalternateui]]
+        - [14] AXCell [actions=[open]]
+          - AXStaticText = "Downloads"
+      - [15] AXRow [actions=[showdefaultui,showalternateui]]
+        - [16] AXCell [actions=[open]]
+          - AXStaticText = "Movies"
+      - [17] AXRow [actions=[showdefaultui,showalternateui]]
+        - [18] AXCell [actions=[open]]
+          - AXStaticText = "Music"
+      - [19] AXRow [actions=[showdefaultui,showalternateui]]
+        - [20] AXCell [actions=[open]]
+          - AXStaticText = "Pictures"
+      - [21] AXRow [actions=[showdefaultui,showalternateui]]
+          - AXStaticText = "Locations"
+      - [22] AXRow [actions=[showdefaultui,showalternateui]]
+        - [23] AXCell [actions=[open]]
+          - AXStaticText = "iCloud Drive"
+      - [24] AXRow [actions=[showdefaultui,showalternateui]]
+        - [25] AXCell [actions=[open]]
+          - AXStaticText = "awesamarth"
+      - [26] AXRow [actions=[showdefaultui,showalternateui]]
+        - [27] AXCell [actions=[open]]
+          - AXStaticText = "OpenMausBot 0.1.175-arm64"
+          - [28] AXButton "Eject" (eject) [enabled=false actions=[press]]
+      - [29] AXRow [actions=[showdefaultui,showalternateui]]
+        - [30] AXCell [actions=[open]]
+          - AXStaticText = "T3 Code (Beta) 0.1.11 Installer"
+          - [31] AXButton "Eject" (eject) [enabled=false actions=[press]]
+      - [32] AXRow [actions=[showdefaultui,showalternateui]]
+        - [33] AXCell [actions=[open]]
+          - AXStaticText = "AirDrop"
+      - [34] AXRow [actions=[showdefaultui,showalternateui]]
+        - [35] AXCell [actions=[open]]
+          - AXStaticText = "Network"
+      - [36] AXRow [actions=[showdefaultui,showalternateui]]
+        - [37] AXCell [actions=[open]]
+          - AXStaticText = "Bin"
+      - [38] AXRow [actions=[showdefaultui,showalternateui]]
+          - AXStaticText = "Tags"
+      - [39] AXRow [actions=[showdefaultui,showalternateui]]
+        - [40] AXCell [actions=[open]]
+          - AXStaticText = "Red"
+      - [41] AXRow [actions=[showdefaultui,showalternateui]]
+        - [42] AXCell [actions=[open]]
+          - AXStaticText = "Orange"
+      - [43] AXRow [actions=[showdefaultui,showalternateui]]
+        - [44] AXCell [actions=[open]]
+          - AXStaticText = "Yellow"
+      - [45] AXRow [actions=[showdefaultui,showalternateui]]
+        - [46] AXCell [actions=[open]]
+          - AXStaticText = "Green"
+      - [47] AXRow [actions=[showdefaultui,showalternateui]]
+        - [48] AXCell [actions=[open]]
+          - AXStaticText = "Blue"
+      - [49] AXRow [actions=[showdefaultui,showalternateui]]
+        - [50] AXCell [actions=[open]]
+          - AXStaticText = "Purple"
+      - [51] AXRow [actions=[showdefaultui,showalternateui]]
+        - [52] AXCell [actions=[open]]
+          - AXStaticText = "Grey"
+      - [53] AXRow [actions=[showdefaultui,showalternateui]]
+        - [54] AXCell [actions=[open]]
+          - AXStaticText = "All Tags…"
+      - [55] AXButton [actions=[press]]
+      - [56] AXButton [actions=[press]]
+      - [57] AXButton [actions=[press]]
+      - [58] AXButton [actions=[press]]
+      - [59] AXList (icon view) [id=IconView]
+        - [60] AXList [enabled=false]
+          - [61] AXImage "Archive" [id=Archive actions=[open]]
+        - AXStaticText = "1 item, 38.98 GB available"
+        - [62] AXSlider (resize icon) [id=_NS:86 actions=[increment,decrement]]
+  - [63] AXToolbar
+    - [64] AXGroup [help="See folders you viewed previously" custom_actions=["Move next","Remove from toolbar"]]
+      - AXGroup (Back/Forward)
+        - [65] AXButton (back) [actions=[press]]
+        - [66] AXButton (forward) [enabled=false actions=[press]]
+    - [67] AXGroup [help="Show items as icons, in a list, in columns or in a gallery" custom_actions=["Move previous","Move next","Remove from toolbar"]]
+        - [68] AXRadioButton (icon view) [actions=[press]]
+        - [69] AXRadioButton (list view) [actions=[press]]
+        - [70] AXRadioButton (column view) [actions=[press]]
+        - [71] AXRadioButton (gallery view) [actions=[press]]
+    - [72] AXMenuButton (Group) [help="Change the item grouping (hold down Option to change the sort)" actions=[press] custom_actions=["Move previous","Move next","Remove from toolbar"]]
+    - [73] AXButton (Share) [help="Share the selected items" enabled=false actions=[press] custom_actions=["Move previous","Move next","Remove from toolbar"]]
+    - [74] AXButton (Edit Tags) [help="Edit Tags" enabled=false actions=[press] custom_actions=["Move previous","Move next","Remove from toolbar"]]
+    - [75] AXMenuButton (Action) [help="Perform tasks with the selected items" actions=[press] custom_actions=["Move previous","Move next","Remove from toolbar"]]
+    - [76] AXButton (Search) [actions=[press]]
+  - [77] AXButton [actions=[press]]
+  - [78] AXButton [help="this button also has an action to zoom the window" actions=[press,zoomwindow]]
+  - [79] AXButton [actions=[press]]
+  - [80] AXStaticText = "Projects" [actions=[press]]
+- [81] AXMenuBar [id=_NS:1088 actions=[cancel]] (menus collapsed: run an item with invoke_menu path, or pass query to search menu items)
+  - [82] AXMenuBarItem "Apple" [actions=[cancel,press,pick]]
+  - [83] AXMenuBarItem "Finder" [id=_NS:1093 actions=[cancel,press,pick]]
+  - [84] AXMenuBarItem "File" [id=_NS:1115 actions=[cancel,press,pick]]
+  - [85] AXMenuBarItem "Edit" [id=_NS:1129 actions=[cancel,press,pick]]
+  - [86] AXMenuBarItem "View" [id=_NS:1139 actions=[cancel,press,pick]]
+  - [87] AXMenuBarItem "Go" [id=_NS:1154 actions=[cancel,press,pick]]
+  - [88] AXMenuBarItem "Window" [id=_NS:1165 actions=[cancel,press,pick]]
+  - [89] AXMenuBarItem "Help" [id=_NS:1175 actions=[cancel,press,pick]]
+- AXScrollArea (desktop)
+  - AXGroup (Desktop)
+    - [90] AXImage "desktop-file-1.txt" [actions=[open]]
+    - [91] AXImage "desktop-file-2.txt" [actions=[open]]
+    - [92] AXImage "desktop-file-3.txt" [actions=[open]]
+    - [93] AXImage "desktop-file-4.txt" [actions=[open]]
+    - [94] AXImage "desktop-file-5.txt" [actions=[open]]
+    - [95] AXImage "desktop-file-6.txt" [actions=[open]]
+    - [96] AXImage "desktop-file-7.txt" [actions=[open]]
+    - [97] AXImage "desktop-file-8.txt" [actions=[open]]
+    - [98] AXImage "desktop-file-9.txt" [actions=[open]]
+    - [99] AXImage "desktop-file-10.txt" [actions=[open]]
+    - [100] AXImage "desktop-file-11.txt" [actions=[open]]
+    - [101] AXImage "desktop-file-12.txt" [actions=[open]]
+    - [102] AXImage "desktop-file-13.txt" [actions=[open]]
+    - [103] AXImage "desktop-file-14.txt" [actions=[open]]
+    - [104] AXImage "desktop-file-15.txt" [actions=[open]]
+    - [105] AXImage "desktop-file-16.txt" [actions=[open]]
+    - [106] AXImage "desktop-file-17.txt" [actions=[open]]
+    - [107] AXImage "desktop-file-18.txt" [actions=[open]]
+    - [108] AXImage "desktop-file-19.txt" [actions=[open]]
+    - [109] AXImage "desktop-file-20.txt" [actions=[open]]
+    - [110] AXImage "desktop-file-21.txt" [actions=[open]]
+    - [111] AXImage "desktop-file-22.txt" [actions=[open]]
+    - [112] AXImage "desktop-file-23.txt" [actions=[open]]
+    - [113] AXImage "desktop-file-24.txt" [actions=[open]]
+    - [114] AXImage "desktop-file-25.txt" [actions=[open]]
+    - [115] AXImage "desktop-file-26.txt" [actions=[open]]
+    - [116] AXImage "desktop-file-27.txt" [actions=[open]]
+    - [117] AXImage "desktop-file-28.txt" [actions=[open]]
+    - [118] AXImage "desktop-file-29.txt" [actions=[open]]
+    - [119] AXImage "desktop-file-30.txt" [actions=[open]]
+    - [120] AXImage "desktop-file-31.txt" [actions=[open]]

@@ -1,6 +1,6 @@
 // Native window surface: Cua's accessibility tree, clicks by element token.
 import * as cua from "../driver/cua";
-import { buildCandidates, parseTree } from "../candidates/tree";
+import { buildCandidates, parseTree, windowOnly } from "../candidates/tree";
 import type { ActOutcome, Observation, Surface, SurfaceRef } from "./types";
 
 export class NativeSurface implements Surface {
@@ -31,7 +31,7 @@ export class NativeSurface implements Surface {
   }
 
   private toObs(state: cua.WindowState): Observation {
-    const text = state.tree_markdown ?? "";
+    const text = windowOnly(state.tree_markdown ?? "");
     this.win.title = String(state.window_title ?? this.win.title);
     return (this.last = {
       snapshotId: state.snapshot_id,
@@ -46,8 +46,8 @@ export class NativeSurface implements Surface {
   }
 
   async act(c: { index: number; kind: string }): Promise<ActOutcome> {
-    if (c.kind !== "click" || !this.last) return { ok: false, message: `unsupported action ${c.kind}` };
-    const act = await cua.clickAndObserve(this.win, `${this.last.snapshotId}:${c.index}`);
+    if ((c.kind !== "click" && c.kind !== "open") || !this.last) return { ok: false, message: `unsupported action ${c.kind}` };
+    const act = await cua.clickAndObserve(this.win, `${this.last.snapshotId}:${c.index}`, c.kind === "open" ? "double_click" : "click");
     if (!act.ok || !act.state?.tree_markdown) return { ok: false, message: act.steps[0]?.message };
     return { ok: true, message: act.steps[0]?.message, obs: this.toObs(act.state) };
   }

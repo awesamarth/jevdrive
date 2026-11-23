@@ -17,7 +17,7 @@ export interface Candidate {
   id: string; // stable across snapshots: role + label (+ ancestor / ordinal when needed)
   label: string;
   role: string;
-  kind: "click" | "scroll_down" | "scroll_up";
+  kind: "click" | "open" | "scroll_down" | "scroll_up"; // open = double-click (Finder items: AXOpen)
   index: number; // native: row index in the snapshot it was built from (-1 otherwise)
   ref?: string; // browser: page ref from get_browser_state
   description?: string; // extra meaning shown to Jev for this option
@@ -84,7 +84,8 @@ export function buildCandidates(rows: Row[]): Candidate[] {
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i]!;
     if (!r.enabled || SKIP_ROLES.has(r.role)) continue;
-    if (!r.actions.includes("press") && !CLICKABLE_ROLES.has(r.role)) continue;
+    const opens = r.actions.includes("open") && !r.actions.includes("press");
+    if (!r.actions.includes("press") && !opens && !CLICKABLE_ROLES.has(r.role)) continue;
     const label = labelOf(rows, i);
     if (!label) continue;
     let id = `${shortRole(r.role)}:${label}`;
@@ -94,9 +95,24 @@ export function buildCandidates(rows: Row[]): Candidate[] {
       const parent = r.ancestors[r.ancestors.length - 1];
       id = parent ? `${id}@${parent}#${n}` : `${id}#${n}`;
     }
-    out.push({ id, label, role: r.role, kind: "click", index: r.index });
+    out.push({ id, label, role: r.role, kind: opens ? "open" : "click", index: r.index });
   }
   return out;
+}
+
+/**
+ * Keep only the target window and the app's menu bar. Finder also owns the desktop, so its tree
+ * carries a top-level "AXScrollArea (desktop)" with every Desktop file: that is not the window being
+ * driven, and the file names should not go to the model.
+ */
+export function windowOnly(markdown: string): string {
+  const out: string[] = [];
+  let keep = true;
+  for (const line of markdown.split("\n")) {
+    if (/^- /.test(line)) keep = !/^- (?:\[\d+\] )?AXScrollArea \(desktop\)/.test(line);
+    if (keep) out.push(line);
+  }
+  return out.join("\n");
 }
 
 /** Text the UI shows (static text / values), for the model's state and for verification. */

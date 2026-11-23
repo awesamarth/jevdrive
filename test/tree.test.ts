@@ -36,3 +36,16 @@ test("rows without press get their label from child text (System Settings search
     expect(ids).not.toContain("row:"); // unlabelled rows are dropped
   });
 });
+
+test("Finder: items with only an `open` action become `open` candidates; the desktop is dropped", async () => {
+  const { windowOnly } = await import("../src/candidates/tree");
+  const raw = await Bun.file(new URL("./fixtures/finder.md", import.meta.url)).text();
+  expect(raw).toContain("AXScrollArea (desktop)");
+  const md = windowOnly(raw);
+  expect(md).not.toContain("(desktop)");
+  expect(md).toContain("AXMenuBar");
+  const cands = buildCandidates(parseTree(md));
+  const opens = cands.filter((c) => c.kind === "open");
+  expect(opens.length).toBeGreaterThan(0);
+  expect(cands.some((c) => c.label.startsWith("desktop-file-"))).toBe(false);
+});

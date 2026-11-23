@@ -160,6 +160,14 @@ Status (Nov 22): 1–3 work on macOS. Calculator tasks finish end to end; System
 - `mine` without the daemon grant fails fast (~1.3 s) with instructions. The grant gives Cua CDP access to the logged-in profile.
 - Isolated Chrome dies when the CLI process exits; CLI resume reopens a fresh one at the last URL (history says so). The MCP server keeps it alive (5 min idle).
 
+## App probes for the benchmark (Nov 23)
+
+- ChatGPT computer use opens all 7 approved apps headlessly (one `codex exec`, ~79k input tokens).
+- Clock: fine (tabs are radio buttons). Notion (Electron): AX tree works, 66 candidates on the home page, but it shows the owner's private page titles.
+- **Spotify: jevdrive cannot drive it.** CEF app: AX tree has only the window buttons and menu bar, and Cua's browser route refuses (`browser_route_unavailable`, not a recognized browser). Screenshot-based agents (ChatGPT) can. Fix would be the image/`box` fallback.
+- **Finder:** items and sidebar cells have only an `open` action; single click selects, `double_click` performs AXOpen. Candidates with `open` (and no `press`) now get kind `open` → double click. Finder's tree also contains a top-level `AXScrollArea (desktop)` with every Desktop file: `windowOnly()` drops it from candidates and from what Jev sees. jevdrive "open Projects, then Archive" in a test folder: done, 2 steps, 5 s.
+- Fixtures must not contain the owner's file names (`test/fixtures/finder.md` desktop names are replaced with dummies).
+
 ## Benchmark plan (agreed Nov 22)
 
 - Same model across the main arms so only the tool differs: **A** Codex + ChatGPT computer use, **B** Codex + cua-driver, **C** Codex + jevdrive, all `gpt-6.1-sol` with the same reasoning effort. Side arms: **D** Claude + cua-driver, **E** Claude + jevdrive.
