@@ -252,6 +252,7 @@ async function drive(r: RunRecord, open: () => Promise<Surface>): Promise<RunRec
   let lastObs: Observation | undefined;
   const visionClicks: [number, number][] = []; // fractions of the window, for repeat detection
   const visionPrev: { png?: Uint8Array; retried?: boolean } = {}; // screenshot before the last vision click
+  let retriedStale = false; // one fresh read + new decision per click when the element token went stale
 
   const finish = async (status: RunStatus, reason: StopReason, error?: string): Promise<RunRecord> => {
     r.status = status;
@@ -331,6 +332,12 @@ async function drive(r: RunRecord, open: () => Promise<Surface>): Promise<RunRec
       r.totals.cua_ms += cuaMs;
       entry.action = { candidate: cand.id, kind: cand.kind, ok: act.ok, message: act.message, cua_ms: Math.round(cuaMs) };
       const verb = cand.kind === "click" ? `pressed "${cand.label}"` : cand.kind === "open" ? `opened "${cand.label}"` : cand.label === "scroll down" ? "scrolled down" : "scrolled up";
+      if (!act.ok && act.retryable && !retriedStale) {
+        retriedStale = true;
+        await record();
+        obs = await surface.observe();
+        continue;
+      }
       if (!act.ok || !act.obs) {
         r.history.push(`tried: ${verb}, but the action failed`);
         await record();
@@ -339,6 +346,7 @@ async function drive(r: RunRecord, open: () => Promise<Surface>): Promise<RunRec
 
       obs = act.obs;
       lastObs = obs;
+      retriedStale = false;
       const next = fingerprint(obs.text, volatile);
       entry.changed = next !== fp;
       const unchanged = cand.kind === "click" || cand.kind === "open" ? " (nothing visibly changed)" : " (nothing changed: already at the end in that direction)";

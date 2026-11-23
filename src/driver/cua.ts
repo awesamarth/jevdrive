@@ -177,12 +177,19 @@ export interface ActResult {
 
 /** Click one element and read the full window back in the same call. */
 export async function clickAndObserve(win: WindowRef, elementToken: string, tool: "click" | "double_click" = "click"): Promise<ActResult> {
-  const raw = await call("run_steps", {
-    pid: win.pid,
-    window_id: win.window_id,
-    steps: [{ tool, args: { pid: win.pid, window_id: win.window_id, element_token: elementToken } }],
-    // Full read (not a diff): the decision model needs the whole current tree.
-    observe: { since: null, timeout_ms: READ_TIMEOUT_MS, max_elements: MAX_ELEMENTS },
-  });
-  return { ok: raw.ok === true, steps: raw.steps ?? [], state: raw.observation?.state, raw };
+  let raw: any;
+  try {
+    raw = await call("run_steps", {
+      pid: win.pid,
+      window_id: win.window_id,
+      steps: [{ tool, args: { pid: win.pid, window_id: win.window_id, element_token: elementToken } }],
+      // Full read (not a diff): the decision model needs the whole current tree.
+      observe: { since: null, timeout_ms: READ_TIMEOUT_MS, max_elements: MAX_ELEMENTS },
+    });
+  } catch (e) {
+    // A failed step comes back as a tool error; its report (and a fresh read) is in the payload.
+    if (!(e instanceof CuaError)) throw e;
+    raw = e.payload;
+  }
+  return { ok: raw?.ok === true, steps: raw?.steps ?? [], state: raw?.observation?.state, raw };
 }
