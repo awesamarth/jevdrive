@@ -45,10 +45,17 @@ export interface PageLinkRef {
 
 export const NEAR_VIEWPORT = new Set(["in_viewport", "near_viewport"]);
 
+type PageLinkMatch = { kind: "missing" | "ambiguous" } | { kind: "unique"; ref: PageLinkRef };
+
 /** A scoped result is actionable only on an exact, uniquely named, rendered and enabled link. */
-export function findExactPageLink(refs: readonly PageLinkRef[], label: string): PageLinkRef | undefined {
+export function matchPageLink(refs: readonly PageLinkRef[], label: string): PageLinkMatch {
   const want = linkLabelKey(label);
-  const hits = refs.filter((r) => r.role === "link" && !!r.ref && r.name && linkLabelKey(r.name) === want && r.actions?.includes("click") &&
-    !r.states?.disabled && !r.states?.hidden && (NEAR_VIEWPORT.has(r.visibility ?? "") || r.visibility === "offscreen"));
-  return hits.length === 1 ? hits[0] : undefined;
+  let hit: PageLinkRef | undefined;
+  for (const r of refs) {
+    if (r.role !== "link" || !r.ref || !r.name || linkLabelKey(r.name) !== want || !r.actions?.includes("click") ||
+      r.states?.disabled || r.states?.hidden || (!NEAR_VIEWPORT.has(r.visibility ?? "") && r.visibility !== "offscreen")) continue;
+    if (hit) return { kind: "ambiguous" };
+    hit = r;
+  }
+  return hit ? { kind: "unique", ref: hit } : { kind: "missing" };
 }

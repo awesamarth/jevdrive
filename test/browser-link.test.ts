@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { findExactPageLink, linkSearchLabels, type PageLinkRef } from "../src/surface/link-search";
+import { matchPageLink, linkSearchLabels, type PageLinkRef } from "../src/surface/link-search";
 
 const link: PageLinkRef = { ref: "p1:0", name: "abacus", role: "link", actions: ["click"], visibility: "offscreen" };
 
@@ -13,10 +13,10 @@ test("prioritizes explicitly quoted labels, strips command words, and deduplicat
   expect(linkSearchLabels("scroll down to read more")).toEqual([]);
 });
 
-test("finds a unique rendered off-screen link by exact label, not a substring", () => {
-  expect(findExactPageLink([link, { ...link, ref: "p1:1", name: "abacus history" }], "  Abacus ")).toBe(link);
-  expect(findExactPageLink([link], "bacus")).toBeUndefined();
-  expect(findExactPageLink([link, { ...link, ref: "p1:1" }], "Abacus")).toBeUndefined();
+test("distinguishes a unique exact match from zero or multiple matches", () => {
+  expect(matchPageLink([link, { ...link, ref: "p1:1", name: "abacus history" }], "  Abacus ")).toEqual({ kind: "unique", ref: link });
+  expect(matchPageLink([link], "bacus")).toEqual({ kind: "missing" });
+  expect(matchPageLink([link, { ...link, ref: "p1:1" }], "Abacus")).toEqual({ kind: "ambiguous" });
 });
 
 test("never hits hidden, disabled, non-link, non-clickable or unproven refs", () => {
@@ -24,5 +24,5 @@ test("never hits hidden, disabled, non-link, non-clickable or unproven refs", ()
     { ...link, role: "button" }, { ...link, actions: [] }, { ...link, ref: "" },
     { ...link, visibility: "css_hidden" }, { ...link, visibility: "unknown" },
     { ...link, states: { hidden: true } }, { ...link, states: { disabled: true } },
-  ]) expect(findExactPageLink([other], "Abacus")).toBeUndefined();
+  ]) expect(matchPageLink([other], "Abacus")).toEqual({ kind: "missing" });
 });

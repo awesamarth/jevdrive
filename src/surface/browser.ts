@@ -15,7 +15,7 @@ import type { Candidate } from "../candidates/tree";
 import { SCROLL_OPTIONS, type ActOutcome, type BrowserMode, type Observation, type Surface, type SurfaceRef } from "./types";
 import { CHROMIUM_BROWSERS, frontmostRunningBrowser, resolveBrowser, type BrowserApp } from "./browsers";
 import { usableBrowserSnapshot, type BrowserSnapshot } from "./browser-readiness";
-import { findExactPageLink, linkLabelKey, linkSearchLabels, NEAR_VIEWPORT, type PageLinkRef } from "./link-search";
+import { matchPageLink, linkLabelKey, linkSearchLabels, NEAR_VIEWPORT, type PageLinkRef } from "./link-search";
 
 const SCROLL_PX = 600;
 const MAX_TEXT_CHARS = 60_000; // keeps state well under Jev's 32k-token limit
@@ -39,7 +39,7 @@ export class BrowserSurface implements Surface {
   private page: { title?: string; url?: string } = {};
   private goal?: string;
   private lookupLabels: string[] = [];
-  private readonly lookedUp = new Set<string>();
+  private readonly linkLookups = new Map<string, { label: string; missedOutline?: string }>();
   /** Screens scrolled down from the top of the current page (we track it; Cua does not report it). */
   private screensDown = 0;
   private lastBody = "";
@@ -123,7 +123,12 @@ export class BrowserSurface implements Surface {
     if (this.goal === goal) return;
     this.goal = goal;
     this.lookupLabels = process.env.JEVDRIVE_BROWSER_FIND === "0" ? [] : linkSearchLabels(goal);
-    this.lookedUp.clear();
+    this.linkLookups.clear();
+  }
+
+  private canLookUp(key: string, label: string): boolean {
+    const attempt = this.linkLookups.get(key);
+    return !attempt || (attempt.label === label && attempt.missedOutline !== undefined && attempt.missedOutline !== this.lastOutline);
   }
 
   async observe(): Promise<Observation> {
@@ -180,14 +185,15 @@ export class BrowserSurface implements Surface {
       candidates.push({ id, label, role: r.role, kind: "click", index: -1, ref: r.ref });
     }
     const key = pageKey(this.page.url);
-    if (/^https?:\/\//.test(key) && !this.lookedUp.has(key)) {
+    if (/^https?:\/\//.test(key)) {
       const nearby = new Set(candidates.filter((c) => c.role === "link").map((c) => linkLabelKey(c.label)));
       const pageTitle = linkLabelKey((this.page.title ?? "").split(/\s+[-–—|]\s+/u, 1)[0] ?? "");
       for (const label of this.lookupLabels) {
-        if (nearby.has(linkLabelKey(label)) || linkLabelKey(label) === pageTitle) continue;
+        if (!this.canLookUp(key, label) || nearby.has(linkLabelKey(label)) || linkLabelKey(label) === pageTitle) continue;
+        const instruction = this.linkLookups.has(key) ? "The page content changed after the first search; retry once. " : "";
         candidates.push({
           id: `find_link:${label}`, label, role: "link", kind: "find_link", index: -1,
-          description: `Search this page for the exact link label ${JSON.stringify(label)} and click it only if there is one match. This can reach off-screen links without scrolling or entering a URL. Use it before scrolling if this is the link the goal asks for.`,
+          description: `${instruction}Search this page for the exact link label ${JSON.stringify(label)} and click it only if there is one match. This can reach off-screen links without scrolling or entering a URL. Use it before scrolling if this is the link the goal asks for.`,
         });
       }
     }
@@ -248,7 +254,10 @@ export class BrowserSurface implements Surface {
 
   private async findLink(label: string): Promise<ActOutcome> {
     const key = pageKey(this.page.url);
-    this.lookedUp.add(key); // at most one bounded lookup per page; fall back to the normal viewport and scrolling
+    if (!this.canLookUp(key, label)) return { ok: false, message: "that page-wide link lookup is no longer available" };
+    const first = !this.linkLookups.has(key);
+    const attempt: { label: string; missedOutline?: string } = { label };
+    this.linkLookups.set(key, attempt); // consume the attempt before querying; only a first clean miss can reopen it
     const refresh = async (message: string): Promise<ActOutcome> => ({ ok: true, message, obs: await this.observe() });
     let result: BrowserSnapshot;
     try {
@@ -261,9 +270,14 @@ export class BrowserSurface implements Surface {
       return refresh("page-wide link lookup was incomplete; no click sent");
     }
     if (pageKey(result.page?.url) !== key) return refresh("the page changed during link lookup");
-    const hit = findExactPageLink(result.refs ?? [], label);
-    if (!hit) return refresh("no unique exact link found; viewport controls and scrolling are still available");
+    const match = matchPageLink(result.refs ?? [], label);
+    if (match.kind === "missing") {
+      if (first) attempt.missedOutline = this.lastOutline;
+      return refresh("no exact actionable link found; viewport controls and scrolling are still available");
+    }
+    if (match.kind !== "unique") return refresh("multiple exact links found; no click sent");
     // The lookup replaced the previous snapshot. Click only a fresh ref returned by that exact lookup.
+    const hit = match.ref;
     await this.clickRef(hit.ref, hit.visibility === "offscreen");
     await Bun.sleep(300);
     return refresh(`clicked the unique link${hit.visibility === "offscreen" ? " off-screen" : ""}`);
