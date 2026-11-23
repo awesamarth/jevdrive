@@ -28,7 +28,7 @@ Supported task IDs are defined in [`tasks.ts`](tasks.ts). To stop after the acti
 
 ## Task sheet
 
-Calculator is implemented and complete. Verify safe resets and profile targeting before enabling more tasks.
+Calculator is complete. To run the Chrome row, ensure no existing Chrome instance is running and pass `chrome-wikipedia-abacus` as the task ID. The runner launches one signed-out, driver-owned Chrome with a single tab and retains that exact tab for resets and grading. `--preflight` checks the fixture and jevdrive's binding without a scored run. For a real run, the OpenAI arm goes first so a tool access failure is discovered before spending the rest of the batch. The user's Brave is not part of this task.
 
 | Task | Reset/baseline | Independent pass condition | Status |
 |---|---|---|---|
@@ -37,5 +37,5 @@ Calculator is implemented and complete. Verify safe resets and profile targeting
 | System Settings: open Appearance | A fixed non-Appearance pane | Appearance pane visible; no settings changed | Reset/grader to validate |
 | Finder: open `Archive` | Dedicated fixture folder at its root | Same target window is in `Projects/Archive`; don't touch other files | Check for unrelated Desktop content in observations |
 | Spotify: open `gym` | Liked Songs open, playback paused | `gym` playlist heading visible, playback not started | Validate repeatable reset; independent screenshot grading |
-| Dedicated Chrome: Calculator article → Abacus article | Same signed-out test profile and public start page for all arms | Abacus article loaded by following the link | Verify all three arms can use the same profile before timing |
+| Dedicated Chrome: Calculator article → Abacus article | Start at the top of Calculator in the one signed-out fixture tab | Original tab displays the Abacus URL and title; inspect traces for direct-URL shortcuts | Runnable with fixture preflight |
 | Existing-profile Brave | Only an agreed public test tab in the user's running browser | Same task final page; no interaction with personal tabs | Separate results; report unsupported arms instead of switching browsers |

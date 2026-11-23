@@ -1,9 +1,13 @@
 import * as cua from "../src/driver/cua";
+import { chromeAbacus } from "./chrome";
 
 interface ResultCheck { pass: boolean; observed: unknown }
 export interface Task {
   id: string;
   prompt: string;
+  browser?: boolean;
+  jevdriveInstructions?: string;
+  preflight?(): Promise<void>;
   reset(): Promise<cua.WindowRef>;
   grade(state: cua.WindowRef): Promise<ResultCheck>;
 }
@@ -150,4 +154,4 @@ export const retiredNotionTask: Task = {
   },
 };
 
-export const tasks = [calculator];
+export const tasks = [calculator, chromeAbacus];

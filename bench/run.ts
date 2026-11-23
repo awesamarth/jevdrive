@@ -1,4 +1,4 @@
-// Native GUI benchmark. Run only on an idle desktop: the arms share one macOS session.
+// GUI benchmark. Run only on an idle desktop: the arms share one macOS session.
 import { appendFile, mkdir, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import * as cua from "../src/driver/cua";
@@ -20,6 +20,7 @@ const discoveryOnly = new Set(["list_mcp_resources", "list_mcp_resource_template
 // Approve only the native navigation tools needed for this authorized benchmark,
 // and only for these invocations. Keep the shell and other MCP servers off.
 const nativeTools = ["list_apps", "launch_app", "list_windows", "get_window_state", "click", "double_click", "press_key", "hotkey", "scroll", "run_steps", "run_script", "verify_state", "start_session", "end_session", "set_agent_cursor_enabled"];
+const browserTools = ["get_browser_state", "browser_click", "browser_pointer", "type_text"];
 const armArgs = (arm: Arm) => [
   ...COMMON,
   ...(arm === "cua_repl" ? [] : ["--disable", "plugins", "--disable", "computer_use"]),
@@ -67,9 +68,9 @@ async function readJevRuns(path: string) {
   }));
 }
 
-function toolApprovals(arm: Arm) {
+function toolApprovals(arm: Arm, task: Task) {
   if (arm === "cua_repl") return [];
-  const tools = arm === "cua-driver" ? nativeTools : ["run_task", "resume", "status", "stop"];
+  const tools = arm === "cua-driver" ? [...nativeTools, ...(task.browser ? browserTools : [])] : ["run_task", "resume", "status", "stop"];
   return ["-c", `mcp_servers.${arm}.enabled_tools=${JSON.stringify(tools)}`,
     ...tools.flatMap((tool) => ["-c", `mcp_servers.${arm}.tools.${tool}.approval_mode="approve"`])];
 }
@@ -81,9 +82,11 @@ async function sample(task: Task, arm: Arm, repeat: number, root: string, cwd: s
   const jevDir = join(runDir, "jevdrive-runs");
   await mkdir(jevDir, { recursive: true, mode: 0o700 });
   const state = await task.reset();
-  const args = ["codex", "exec", ...armArgs(arm), ...toolApprovals(arm), "--json", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-m", MODEL,
+  const args = ["codex", "exec", ...armArgs(arm), ...toolApprovals(arm, task), "--json", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-m", MODEL,
     "-c", `model_reasoning_effort=${JSON.stringify(EFFORT)}`, "-c", 'approval_policy="never"',
-    ...(arm === "jevdrive" ? ["-c", `mcp_servers.jevdrive.env.JEVDRIVE_RUNS_DIR=${JSON.stringify(jevDir)}`] : []), task.prompt];
+    ...(arm === "jevdrive" ? ["-c", `mcp_servers.jevdrive.env.JEVDRIVE_RUNS_DIR=${JSON.stringify(jevDir)}`] : []),
+    ...(arm === "jevdrive" && task.jevdriveInstructions ? ["-c", `developer_instructions=${JSON.stringify(task.jevdriveInstructions)}`] : []),
+    task.prompt];
   await Bun.write(join(runDir, "invocation.json"), JSON.stringify({ args, model: MODEL, effort: EFFORT }, null, 2));
   const startedAt = new Date().toISOString();
   console.log(`start ${task.id} #${repeat} ${arm}`);
@@ -132,8 +135,8 @@ async function sample(task: Task, arm: Arm, repeat: number, root: string, cwd: s
 async function main() {
   const [path, taskId = "calculator-add", mode] = process.argv.slice(2);
   const task = tasks.find((t) => t.id === taskId);
-  if (!path || !path.startsWith("/") || !task || (mode !== undefined && mode !== "--resume")) {
-    throw new Error(`usage: bun bench/run.ts /absolute/output-directory [${tasks.map((t) => t.id).join("|")}] [--resume]`);
+  if (!path || !path.startsWith("/") || !task || (mode !== undefined && mode !== "--resume" && mode !== "--preflight")) {
+    throw new Error(`usage: bun bench/run.ts /absolute/output-directory [${tasks.map((t) => t.id).join("|")}] [--resume|--preflight]`);
   }
   const cwd = join(path, "sandbox");
   const completed = new Set<string>();
@@ -154,13 +157,15 @@ async function main() {
     await mkdir(cwd, { mode: 0o700 });
   }
   await preflight(cwd);
+  await task.preflight?.();
+  if (mode === "--preflight") return;
   for (let i = 0; i < REPEATS; i++) {
     for (let j = 0; j < ARMS.length; j++) {
       if (await Bun.file(join(path, "STOP")).exists()) {
         console.log("Stopped before next sample.");
         return;
       }
-      const arm = ARMS[(i + j + 1) % ARMS.length]!;
+      const arm = ARMS[(i + j + (task.browser ? 0 : 1)) % ARMS.length]!;
       if (!completed.has(`${i + 1}:${arm}`)) await sample(task, arm, i + 1, path, cwd);
     }
   }
