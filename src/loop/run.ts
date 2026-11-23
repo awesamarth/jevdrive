@@ -278,10 +278,13 @@ async function drive(r: RunRecord, open: () => Promise<Surface>): Promise<RunRec
     live.set(r.run_id, surface);
     r.surface = surface.ref();
     release = await acquireAppLock(locksDir(), surface.pid, r.run_id);
-    // Back-to-back reads give a best-effort volatility sample, without delaying the first action.
-    const before = await surface.observe();
     let obs: Observation = await surface.observe();
-    volatile = volatileShapes(before.text, obs.text);
+    if (surface.kind === "native") {
+      // Only native windows take a second sample to identify self-changing AX rows.
+      const before = obs;
+      obs = await surface.observe();
+      volatile = volatileShapes(before.text, obs.text);
+    }
     r.totals.cua_ms += performance.now() - t;
 
     while (true) {
