@@ -8,6 +8,8 @@ export interface Observation {
   title: string;
   url?: string;
   candidates: Candidate[];
+  /** Text fields the caller could fill on resume (visible name, or "(unnamed)"). */
+  fields?: string[];
 }
 
 /** A screenshot Jev can look at, and the frame its click coordinates live in. */
@@ -40,6 +42,11 @@ export interface Surface {
   /** Optional goal-derived action hints, without observing or acting. */
   setGoal?(goal: string): void;
   observe(): Promise<Observation>;
+  /**
+   * Browser: keep reading while Jev decides on `seen`; report whether the page's actions stayed the
+   * same, only grew (new elements), or changed (URL, or elements Jev saw gone/shifted).
+   */
+  watch?(seen: Observation, until: Promise<unknown>): Promise<"same" | "grew" | "changed">;
   act(c: Candidate): Promise<ActOutcome>;
   /** Type caller-supplied text into `field` (a candidate id or a field's visible name), or the focused field. */
   type(text: string, opts: { field?: string; submit?: boolean }): Promise<string>;

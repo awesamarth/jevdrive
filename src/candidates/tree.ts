@@ -74,6 +74,13 @@ function labelOf(rows: Row[], i: number): string | undefined {
   return undefined;
 }
 
+const FIELD_ROLES = new Set(["AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"]);
+
+/** Enabled text fields, by visible name, for the caller's `type` on resume. */
+export function editableFields(rows: Row[]): string[] {
+  return [...new Set(rows.filter((r) => r.enabled && FIELD_ROLES.has(r.role)).map((r) => r.title ?? r.description ?? "(unnamed)"))];
+}
+
 export function shortRole(role: string): string {
   return role.replace(/^AX/, "").toLowerCase();
 }

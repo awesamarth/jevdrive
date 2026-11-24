@@ -1,6 +1,6 @@
 // Native window surface: Cua's accessibility tree, clicks by element token.
 import * as cua from "../driver/cua";
-import { buildCandidates, parseTree, windowOnly } from "../candidates/tree";
+import { buildCandidates, editableFields, parseTree, windowOnly } from "../candidates/tree";
 import type { ActOutcome, Observation, Surface, SurfaceRef, VisionShot } from "./types";
 
 export class NativeSurface implements Surface {
@@ -34,11 +34,13 @@ export class NativeSurface implements Surface {
   private toObs(state: cua.WindowState): Observation {
     const text = windowOnly(state.tree_markdown ?? "");
     this.win.title = String(state.window_title ?? this.win.title);
+    const rows = parseTree(text);
     return (this.last = {
       snapshotId: state.snapshot_id,
       text,
       title: state.window_title ?? "",
-      candidates: buildCandidates(parseTree(text)),
+      candidates: buildCandidates(rows),
+      fields: editableFields(rows),
     });
   }
 

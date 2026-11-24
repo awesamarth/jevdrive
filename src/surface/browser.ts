@@ -35,9 +35,25 @@ const SKIP_ROLES = new Set(["statictext", "generic", "inlinetextbox"]);
 const clickable = (r: Ref) => r.actions?.includes("click") && !!r.name && !!clean(r.name) && !SKIP_ROLES.has(r.role);
 const pageKey = (url?: string) => url?.split("#", 1)[0] ?? "";
 
+/** How the page's clickable elements moved since `seen` (ids with #n ordinals shift if a duplicate appears or goes). */
+function compareActions(seen: Observation, now: Candidate[], url?: string): "same" | "grew" | "changed" {
+  if (url !== seen.url) return "changed";
+  const count = (cs: Candidate[]) => {
+    const m = new Map<string, number>();
+    for (const c of cs) if (c.kind === "click") m.set(`${c.role}:${c.label}`, (m.get(`${c.role}:${c.label}`) ?? 0) + 1);
+    return m;
+  };
+  const before = count(seen.candidates);
+  const after = count(now);
+  for (const [k, n] of before) if (after.get(k) !== n) return "changed";
+  return after.size > before.size ? "grew" : "same";
+}
+
 export class BrowserSurface implements Surface {
   readonly kind = "browser" as const;
   private refs: Ref[] = [];
+  /** Candidates of the latest snapshot, by id. Older refs are invalid once a newer snapshot exists. */
+  private current = new Map<string, Candidate>();
   private page: { title?: string; url?: string } = {};
   private goal?: string;
   private lookupLabels: string[] = [];
@@ -142,12 +158,44 @@ export class BrowserSurface implements Surface {
 
   /** Read immediately. After a click, briefly retry an unchanged view; an empty loading shell
    * gets the longer readiness budget. A scroll does one read with no retry. */
+  private async snapshot(): Promise<BrowserSnapshot> {
+    const snap = await cua.call<BrowserSnapshot>("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2" });
+    if (snap.status !== "ok") throw new CuaError("get_browser_state", snap);
+    return snap;
+  }
+
+  /**
+   * A freshly served page can show its controls before its scripts make them work (MDN's search
+   * button: a click on the first rendered view was lost, the same click after the page settled
+   * opened the search box). Cua reports no load or hydration state, and a page can sit unchanged
+   * for a while before hydrating, so no fixed quiet period proves readiness. Instead, read the page
+   * while Jev decides and report how its actions moved: "changed" (URL changed, or an element Jev saw
+   * vanished or its duplicates shifted), "grew" (only new elements appeared, e.g. lazy content) or
+   * "same". Reads run at half duty and stop when the decision arrives, so a page that holds still
+   * adds no wait. Unless changed, the newest snapshot becomes current, so the chosen element is
+   * clicked through a valid ref.
+   */
+  async watch(seen: Observation, until: Promise<unknown>): Promise<"same" | "grew" | "changed"> {
+    let decided = false;
+    const arrived = until.then(() => { decided = true; }, () => { decided = true; });
+    let latest: BrowserSnapshot | undefined;
+    let grew = false;
+    while (!decided) {
+      const started = performance.now();
+      let snap: BrowserSnapshot;
+      try { snap = await this.snapshot(); } catch { return "changed"; } // mid-navigation: look again
+      const moved = compareActions(seen, this.clickCandidates(snap.refs ?? []), snap.page?.url);
+      if (moved === "changed") return moved;
+      grew ||= moved === "grew";
+      latest = snap;
+      if (!decided) await Promise.race([Bun.sleep(performance.now() - started), arrived]);
+    }
+    if (latest) this.build(latest);
+    return grew ? "grew" : "same";
+  }
+
   private async read(waitReady: boolean, beforeClick?: BrowserSnapshot): Promise<BrowserSnapshot> {
-    const snapshot = async () => {
-      const snap = await cua.call<BrowserSnapshot>("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2" });
-      if (snap.status !== "ok") throw new CuaError("get_browser_state", snap);
-      return snap;
-    };
+    const snapshot = () => this.snapshot();
     const started = performance.now();
     let snap = await snapshot();
     if (!waitReady) return snap;
@@ -184,19 +232,7 @@ export class BrowserSurface implements Surface {
     this.lastBody = body;
     const text = this.header() + body;
 
-    const candidates: Candidate[] = [];
-    const seen = new Map<string, number>();
-    for (const r of this.refs) {
-      if (!clickable(r) || !NEAR_VIEWPORT.has(r.visibility ?? "")) continue;
-      const label = clean(r.name!);
-      // An unscoped exact-name link is not interchangeable with an explicitly scoped one.
-      if (r.role === "link" && this.scopedLink && linkLabelKey(r.name!) === linkLabelKey(this.scopedLink.label)) continue;
-      let id = `${r.role}:${label}`;
-      const n = seen.get(id) ?? 0;
-      seen.set(id, n + 1);
-      if (n > 0) id = `${id}#${n}`;
-      candidates.push({ id, label, role: r.role, kind: "click", index: -1, ref: r.ref });
-    }
+    const candidates = this.clickCandidates(this.refs);
     const key = pageKey(this.page.url);
     if (/^https?:\/\//.test(key)) {
       const nearby = new Set(candidates.filter((c) => c.role === "link").map((c) => linkLabelKey(c.label)));
@@ -216,7 +252,29 @@ export class BrowserSurface implements Surface {
       if (opt.kind === "scroll_up" && !(this.atBottom && this.screensDown > 0)) continue;
       candidates.push(opt);
     }
-    return { snapshotId: String(snap.snapshot?.id ?? ""), text, title: this.page.title ?? "", url: this.page.url, candidates };
+    this.current = new Map(candidates.map((c) => [c.id, c]));
+    const fields = [...new Set(this.refs
+      .filter((r) => r.actions?.includes("type") && NEAR_VIEWPORT.has(r.visibility ?? ""))
+      .map((r) => clean(r.name ?? "") || "(unnamed)"))];
+    return { snapshotId: String(snap.snapshot?.id ?? ""), text, title: this.page.title ?? "", url: this.page.url, candidates, fields };
+  }
+
+  /** Visible, labelled, clickable elements, with ids that are stable for an unchanged page. */
+  private clickCandidates(refs: Ref[]): Candidate[] {
+    const out: Candidate[] = [];
+    const seen = new Map<string, number>();
+    for (const r of refs) {
+      if (!clickable(r) || !NEAR_VIEWPORT.has(r.visibility ?? "")) continue;
+      const label = clean(r.name!);
+      // An unscoped exact-name link is not interchangeable with an explicitly scoped one.
+      if (r.role === "link" && this.scopedLink && linkLabelKey(r.name!) === linkLabelKey(this.scopedLink.label)) continue;
+      let id = `${r.role}:${label}`;
+      const n = seen.get(id) ?? 0;
+      seen.set(id, n + 1);
+      if (n > 0) id = `${id}#${n}`;
+      out.push({ id, label, role: r.role, kind: "click", index: -1, ref: r.ref });
+    }
+    return out;
   }
 
   /** About one screen, keeping ~20% overlap so nothing falls between two views. */
@@ -247,7 +305,8 @@ export class BrowserSurface implements Surface {
       return { ok: true, obs: this.build(snap) };
     }
     if (c.kind === "find_link") return this.findLink(c.label);
-    await this.clickRef(c.ref!);
+    // The page may have been re-read since this candidate was built (watch); use the current ref.
+    await this.clickRef(this.current.get(c.id)?.ref ?? c.ref!);
     return { ok: true, obs: await this.observeAfterClick() };
   }
 
@@ -331,8 +390,8 @@ export class BrowserSurface implements Surface {
       );
     }
     await cua.call("browser_click", { ...this.tab, ref: target.ref });
+    // No wait here: the next decision is watched, so a page still navigating is seen as changing.
     await cua.call("browser_type", { ...this.tab, ref: target.ref, text: opts.submit ? `${text}\n` : text, replace: true });
-    await Bun.sleep(300);
     return `the field "${clean(target.name ?? "")}"`;
   }
 

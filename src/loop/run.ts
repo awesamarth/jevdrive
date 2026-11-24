@@ -49,6 +49,8 @@ export interface StepLog {
   decision: Omit<Decision, "probabilities"> & { top: [string, number][]; vision?: { box: unknown; box_confidence: number | null } };
   action?: { candidate: string; kind: string; ok: boolean; message?: string; cua_ms: number; at?: [number, number] };
   changed?: boolean;
+  /** The page changed by itself while Jev decided this step (still loading). */
+  page_loading?: true;
 }
 
 export interface TopCandidate {
@@ -83,11 +85,16 @@ export interface RunRecord {
   secret_entry?: true;
   /** What the window shows at the end (native: visible text; browser: page title, URL, headings). */
   final_view?: string[];
+  /** Text fields visible at the end, for `resume` with `type`. Empty: nothing to type into. */
+  editable_fields?: string[];
   totals: { steps: number; jev_ms: number; cua_ms: number; wall_ms: number; input_tokens: number; cost_usd: number };
   created_at: string;
   updated_at: string;
   run_dir: string;
 }
+
+/** Decisions discarded per step because the page changed meanwhile; then act on the latest view. */
+const MAX_STALE_DECISIONS = 2;
 
 export const DEFAULT_OPTIONS: RunOptions = { maxSteps: 12, minConfidence: 0.35, vision: "auto" };
 
@@ -245,6 +252,7 @@ export async function resumeRun(
     r.reason = undefined;
     r.error = undefined;
     r.final_view = undefined;
+    r.editable_fields = undefined;
     r.screenshot = undefined;
     r.snapshot_id = undefined;
     r.top_candidates = [];
@@ -328,6 +336,7 @@ async function drive(
         if (lastObs) {
           r.final_view = finalView(lastObs);
           r.snapshot_id = lastObs.snapshotId;
+          r.editable_fields = lastObs.fields;
         }
         if (!r.screenshot && ((status === "handoff" && reason !== "completion_uncertain") || status === "error") && surface && release) {
           r.screenshot = await surface.screenshot(join(r.run_dir, `step-${r.totals.steps}.png`));
@@ -374,11 +383,38 @@ async function drive(
         obs = res.obs!;
         continue;
       }
+      const ask = (o: Observation) =>
+        decide({ goal: r.goal, app: surface!.appName, title: o.title, url: o.url, expected, tree: o.text, history: r.history, candidates: o.candidates });
+      let d: Decision | undefined;
+      let discarded = 0; // decisions overtaken by the page changing on its own, this step
+      let loading = false; // the page was seen changing by itself during this step's decisions
+      while (!d) {
+        if (!surface.watch || discarded >= MAX_STALE_DECISIONS) { d = await ask(obs); break; }
+        const pending = ask(obs);
+        const moved = await surface.watch(obs, pending);
+        loading ||= moved !== "same";
+        const answer = await pending;
+        // New elements alone don't invalidate pressing one Jev saw. They do invalidate a judgment
+        // about what is missing: stopping, handing off, or scrolling to look further.
+        const chosen = obs.candidates.find((c) => c.id === answer.choice);
+        const aboutAbsence = !chosen || chosen.kind === "scroll_down" || chosen.kind === "scroll_up" || decideNext(answer, r.options.minConfidence) !== "act";
+        if (moved === "same" || (moved === "grew" && !aboutAbsence)) { d = answer; break; }
+        // The page changed while Jev was deciding (loading, hydrating): that answer is about a view
+        // that is gone. Count its cost, look again, decide again. Bounded for pages that never settle.
+        discarded++;
+        r.totals.jev_ms += answer.ms;
+        r.totals.input_tokens += answer.inputTokens;
+        r.totals.cost_usd += answer.costUsd;
+        await log({ discarded: answer.choice, snapshot_id: obs.snapshotId, reason: "the page changed while Jev was deciding" });
+        t = performance.now();
+        obs = lastObs = await surface.observe();
+        r.totals.cua_ms += performance.now() - t;
+        if (successMatches(r.success, obs)) return finish("done", "done");
+      }
       const fp = fingerprint(obs.text, volatile);
       recent.push(fp);
       r.snapshot_id = obs.snapshotId;
       const candidates = obs.candidates;
-      const d = await decide({ goal: r.goal, app: surface.appName, title: obs.title, url: obs.url, expected, tree: obs.text, history: r.history, candidates });
       const step = ++r.totals.steps;
       stepsThisCall++;
       r.totals.jev_ms += d.ms;
@@ -391,7 +427,7 @@ async function drive(
         return c && surface!.kind === "native" ? { id, p, target: { role: c.role.replace(/^AX/, "").toLowerCase(), name: c.label } } : { id, p };
       });
       const { probabilities, ...rest } = d;
-      const entry: StepLog = { step, snapshot_id: obs.snapshotId, candidates: candidates.length, decision: { ...rest, top } };
+      const entry: StepLog = { step, snapshot_id: obs.snapshotId, candidates: candidates.length, decision: { ...rest, top }, ...(loading ? { page_loading: true } : {}) };
       const record = async () => {
         r.steps.push(entry);
         await log(entry);
@@ -411,9 +447,10 @@ async function drive(
       const cuaMs = performance.now() - t;
       r.totals.cua_ms += cuaMs;
       entry.action = { candidate: cand.id, kind: cand.kind, ok: act.ok, message: act.message, cua_ms: Math.round(cuaMs) };
-      const verb = cand.kind === "find_link" ? `looked for link "${cand.label}"${act.message ? `: ${act.message}` : ""}`
+      const label = cand.kind === "find_link" ? `looked for link "${cand.label}"`
         : cand.kind === "click" ? `pressed "${cand.label}"` : cand.kind === "open" ? `opened "${cand.label}"`
         : cand.kind === "scroll_down" ? "scrolled down" : "scrolled up";
+      const verb = `${label}${cand.kind === "find_link" && act.message ? `: ${act.message}` : ""}`;
       if (!act.ok && act.retryable && !retriedStale) {
         retriedStale = true;
         await record();
@@ -430,6 +467,7 @@ async function drive(
       }
 
       const oldTitle = obs.title;
+      const oldUrl = obs.url;
       obs = act.obs;
       lastObs = obs;
       retriedStale = false;
@@ -439,7 +477,13 @@ async function drive(
       const unchanged = cand.kind === "scroll_down" || cand.kind === "scroll_up"
         ? " (nothing changed: already at the end in that direction)" : " (nothing visibly changed)";
       const transition = titleChanged ? ` (window title changed from ${JSON.stringify(oldTitle)} to ${JSON.stringify(obs.title)})` : "";
-      r.history.push(`${verb}${entry.changed ? transition : unchanged}`);
+      // A page still changing by itself (loading, hydrating) can drop a press, and its own changes
+      // then look like the press's effect. Say so, so Jev doesn't count it as done. A navigation
+      // (new URL or title) is its own evidence.
+      const unsure = loading && entry.changed && !titleChanged && obs.url === oldUrl &&
+        cand.kind !== "scroll_down" && cand.kind !== "scroll_up"
+        ? " (the page was still loading and changing by itself, so it is unclear whether this took effect)" : "";
+      r.history.push(`${verb}${entry.changed ? transition + unsure : unchanged}`);
       await record();
 
       // No progress: two no-op actions in a row, or the window returned to a state seen in the last 4 steps.
@@ -590,12 +634,16 @@ const dedupe = (xs: string[]) => [...new Set(xs)];
 
 /** Compact, structured result for the calling agent (MCP tool result / CLI stdout). */
 export function summarize(r: RunRecord) {
+  let next = r.secret_entry ? NEXT.secret_entered : r.status === "done" && !r.success ? NEXT.model_complete : r.reason ? NEXT[r.reason] : "Run in progress; call status again.";
+  if (r.status === "handoff" && !r.secret_entry && r.editable_fields?.length === 0) {
+    next += " No text field is visible now, so `type` would fail; use guidance or act yourself first.";
+  }
   return {
     run_id: r.run_id,
     status: r.status === "done" && !r.success ? "unverified" : r.status,
     reason: r.reason === "done" && !r.success ? "model_complete" : r.reason,
     ...(r.error ? { error: r.error } : {}),
-    next: r.secret_entry ? NEXT.secret_entered : r.status === "done" && !r.success ? NEXT.model_complete : r.reason ? NEXT[r.reason] : "Run in progress; call status again.",
+    next,
     goal: r.goal,
     app: r.app,
     surface: r.surface,
@@ -603,6 +651,7 @@ export function summarize(r: RunRecord) {
     success: r.success,
     completion: r.reason === "model_complete" || r.reason === "completion_uncertain" ? r.steps.at(-1)?.decision.completion : undefined,
     final_view: r.final_view,
+    ...(r.status === "handoff" && r.editable_fields ? { editable_fields: r.editable_fields } : {}),
     steps_taken: r.history,
     top_candidates: r.top_candidates,
     screenshot: r.screenshot,
