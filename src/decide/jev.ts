@@ -23,6 +23,7 @@ export interface Decision {
 export interface DecideInput {
   goal: string;
   app: string;
+  title: string;
   tree: string;
   history: string[];
   candidates: Candidate[];
@@ -37,7 +38,9 @@ const RESERVED: Record<string, string> = {
 
 function optionsFor(cands: Candidate[]): Record<string, string | null> {
   const o: Record<string, string | null> = {};
-  for (const c of cands) o[c.id] = c.description ?? null;
+  for (const c of cands) {
+    o[c.id] = c.description ?? (c.kind === "open" ? `Open the listed item ${JSON.stringify(c.label)}.` : null);
+  }
   return { ...o, ...RESERVED };
 }
 
@@ -48,6 +51,11 @@ async function ask(input: DecideInput, groups: Candidate[][], note?: string) {
     questions[`next_${i}`] = choice(
       "What should happen next toward the goal, given the actions already taken and what the window shows now? " +
         "Pick the single UI element to press (or scroll, when offered), or say the goal is complete." +
+        (input.app === "Finder"
+          ? " In Finder, current_window_title names the folder that is open, not the items listed inside. " +
+            "For a nested destination, open the listed parent named in the goal if the destination is not yet listed. " +
+            "When the destination is listed but not yet open, choose its open action. A listed item alone does not complete a folder-navigation goal."
+          : "") +
         (cands.some((c) => c.kind === "find_link") ? " If a page-wide link lookup names the intended link, prefer it to scrolling to look for that link." : "") +
         (groups.length > 1 ? " Only some of the window's elements are listed as options here; if the right one is not listed, pick none_of_these." : "") +
         (note ? ` ${note}` : ""),
@@ -59,6 +67,7 @@ async function ask(input: DecideInput, groups: Candidate[][], note?: string) {
     state: {
       goal: input.goal,
       app: input.app,
+      current_window_title: input.title,
       actions_taken_so_far: input.history.length ? input.history : ["(none yet)"],
       current_window: input.tree,
     },

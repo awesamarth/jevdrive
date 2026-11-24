@@ -354,7 +354,7 @@ async function drive(
       recent.push(fp);
       r.snapshot_id = obs.snapshotId;
       const candidates = obs.candidates;
-      const d = await decide({ goal: r.goal, app: surface.appName, tree: obs.text, history: r.history, candidates });
+      const d = await decide({ goal: r.goal, app: surface.appName, title: obs.title, tree: obs.text, history: r.history, candidates });
       const step = ++r.totals.steps;
       stepsThisCall++;
       r.totals.jev_ms += d.ms;
