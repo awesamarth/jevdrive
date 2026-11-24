@@ -28,7 +28,7 @@ Pitch: *"Jev is the reflex, your agent is the brain."* Frontier-model computer u
    - runs `cua-driver permissions grant`;
    - writes MCP config and skills for the user's agents.
 5. **Jev-first.** Keep the decision provider behind an interface so other models could plug in later. Don't build that out now.
-6. **Trust Jev's "done" (owner's call, Nov 22).** Completion is a reserved `goal_complete` option in the same Choice as the next element. No separate Noul, no code-side verification of the goal, no extra friction. The safety nets that stay are the confidence gate, no-progress detection and the step budget.
+6. **Separate choosing an action from establishing completion (Nov 24).** Without a caller check, ask Jev two independent questions in the same request. Model-only completion is `unverified`, not terminal success. A caller who sees unfinished work can resume on the original surface with guidance. When the caller knows a decisive exact title or URL, `success` replaces the model completion question and finishes on a matching observation, with no final Jev call or extra UI read.
 7. **Cua transport: `@trycua/cua-driver` SDK** via `CuaDriver.connect()` to the CuaDriver.app daemon (never `create()`, which silently falls back to an in-process runtime that attributes TCC permissions to our process). If the daemon is down, fail with a clear message.
 
 ## Architecture
@@ -37,7 +37,7 @@ Pitch: *"Jev is the reflex, your agent is the brain."* Frontier-model computer u
 calling agent (ChatGPT desktop / Claude Code / Codex / Pi)
    │  MCP stdio tool or CLI (JSON)
    ▼
-jevdrive  ── loop: observe → build candidates → Jev Choice → act
+jevdrive  ── loop: observe → check success → Jev action / completion → act
    │            └─ on low confidence / stall / needs free text → HANDOFF to caller
    ▼
 Cua Driver daemon (via @trycua/cua-driver SDK, connect())
@@ -55,11 +55,11 @@ OS accessibility + background input → apps
 2. **Candidates** (`src/candidates/tree.ts`):
    - Turn tree rows into candidates with stable IDs: `role:label`, plus parent/ordinal on duplicates, not the raw index.
    - Only enabled, labelled, clickable elements: anything with `press`, plus `AXRow`/`AXCell`/`AXLink` (System Settings sidebar rows have no `press` and take their label from a child `AXStaticText`).
-   - Reserved options: `goal_complete` and `none_of_these` (handoff).
+   - The action Choice includes `none_of_these`; completion is not an action candidate.
    - No risk filter (owner, Nov 22): Cua executes what it is told and the calling agent owns the goal. The calling agent does not see each click, so safety lives in how it writes the goal.
-3. **Decide:** one Jev `Choice` over candidates + reserved options, with goal, app, `actions_taken_so_far` and the tree in `state`. Gate on `confidence` (`minConfidence` 0.35, a placeholder until benchmark data exists).
+3. **Decide:** check any supplied `success` against the latest observation. Otherwise a Jev action `Choice` and a separate complete/incomplete/unclear `Choice` share one request and state. Gate actions on `minConfidence` (0.35); strong model completion (0.85 probability) without a competing action is `unverified`. A strong conflict hands off rather than clicking. These thresholds are heuristics, not calibrated guarantees.
 4. **Act:** `run_steps` with one click by `element_token` and `observe: {since: null}` (full tree back in the same call). Only clicks for now; Jev never types.
-5. **Stop** on `goal_complete`, `none_of_these`, low confidence, no progress (two no-op actions in a row, or a cycle back to a state from the last 4 steps), step budget, action failure, or a stop request. Everything except `done` is a **handoff**.
+5. **Stop** on a matched caller check (`done`), model-only completion (`unverified`), uncertainty, no progress (two no-ops or a recent cycle), step budget, action failure, or a stop request. Corrective resume requires the original surface; never recreate it by title or URL.
 
 ### Handoff payload (the differentiator)
 
@@ -80,8 +80,8 @@ The calling agent supplies free text such as form values and messages. Jev never
 
 ### Surfaces
 
-- **MCP stdio server** (`jevdrive mcp`, `src/mcp.ts`): `run_task(goal, app, window?, max_steps?)`, `resume(run_id, guidance?, max_steps?)`, `status(run_id?)`, `stop(run_id)`. ChatGPT desktop supports local stdio MCP (Settings → MCP servers; config shared with Codex in `~/.codex/config.toml`).
-- **CLI** (`src/cli.ts`): `run`, `resume`, `status`, `stop`, `mcp`; JSON on stdout; exit 0 for done and handoff, 1 for errors.
+- **MCP stdio server** (`jevdrive mcp`, `src/mcp.ts`): `run_task(goal, app, window?, success?, max_steps?)`, `resume(run_id, guidance?, max_steps?)`, `status(run_id?)`, `stop(run_id)`. ChatGPT desktop supports local stdio MCP (Settings → MCP servers; config shared with Codex in `~/.codex/config.toml`).
+- **CLI** (`src/cli.ts`): `run`, `resume`, `status`, `stop`, `mcp`; JSON on stdout; inspect `status`, not the exit code, for completion. `--expect-title` / `--expect-url` supply a success condition.
 - **SKILL.md** (`skills/jevdrive/SKILL.md`): when to use jevdrive, run/resume/type, reading results, rules (Jev clicks without asking, so the caller owns risky goals).
 - **`jevdrive setup`** (`src/setup.ts`, built Nov 23): Cua Driver check (or the official installer after showing the command), `cua-driver permissions grant` if needed, daemon running (started via `open -n -g -a CuaDriver --args serve`; `--own-browser` restarts it with `--grant existing-profile` after asking), API key checked with one tiny Jev call and saved to `~/.jevdrive/config.json` (0600; env `TYPESAFE_API_KEY` wins), MCP registered through each agent's own CLI (`claude mcp add --scope user`, `codex mcp add` which ChatGPT desktop shares, `pi mcp add`), skill written to `~/.jevdrive/skills/jevdrive` and symlinked into `~/.agents/skills` (Pi, Codex) and `~/.claude/skills` (same pattern as Cua's skill). Idempotent: re-runs report "already registered"; never overwrites a foreign skill dir. `--dry-run`, `--yes`, `--agents`. Non-interactive without `--yes` changes nothing. MCP launch is absolute `bun` + script path, because Dock-launched apps (ChatGPT desktop) get a minimal PATH where `#!/usr/bin/env bun` would not resolve.
 - Installed on this Mac (Nov 23): `bun link` → `~/.bun/bin/jevdrive`; setup run with all three agents; `claude mcp list`, `codex mcp get`, `pi mcp list` all show jevdrive connected with 4 tools. Config backups from before: `~/.jevdrive/backup-20261123/`.
@@ -168,12 +168,13 @@ Status (Nov 22): 1–3 work on macOS. Calculator tasks finish end to end; System
 - ChatGPT computer use opens all 7 approved apps headlessly (one `codex exec`, ~79k input tokens).
 - Clock: fine (tabs are radio buttons). Notion (Electron): AX tree works, 66 candidates on the home page, but it shows the owner's private page titles.
 - **Spotify (before vision mode): jevdrive could not drive it.** CEF app: AX tree has only the window buttons and menu bar, and Cua's browser route refuses (`browser_route_unavailable`, not a recognized browser). Screenshot-based agents (ChatGPT) can. Fix would be the image/`box` fallback.
-- **Finder:** items and sidebar cells have only an `open` action; single click selects, `double_click` performs AXOpen. Candidates with `open` (and no `press`) now get kind `open` → double click. Finder's tree also contains a top-level `AXScrollArea (desktop)` with every Desktop file: `windowOnly()` drops it from candidates and from what Jev sees. Finder regression Nov 24: Jev first declared done in `Projects` while `Archive` was only listed. The decision request now carries `current_window_title` separately, describes `open` options explicitly, and tells Finder to open a listed parent on the way to a nested target. Same goal verified `Projects` → `Archive` in 4.69 s, two open actions and one done decision; no separate model call or product-side done check.
+- **Finder:** items and sidebar cells have only an `open` action; single click selects, `double_click` performs AXOpen. Candidates with `open` (and no `press`) now get kind `open` → double click. Finder's tree also contains a top-level `AXScrollArea (desktop)` with every Desktop file: `windowOnly()` drops it from candidates and from what Jev sees. Finder regression Nov 24: Jev declared done in `Projects` with `Archive` only listed. An app-specific prompt passed one retest (4.69 s) but failed the later matched spot check (`done` 0.51 vs `open Archive` 0.49). The shared stop policy now replaces the Finder-only prompt; `current_window_title` and explicit `open` descriptions remain.
+- Completion smoke Nov 24 (not a comparison batch): same failed Finder goal, new dedicated windows and independent title + marker check. Plain goal reached Archive in two opens (3.10 s inner, $0.000408), but Jev still abstained at the end. With `window_title_is: "Archive"`: two opens and two Jev requests, verified `done` (2.76 s inner, $0.000261); no final inference. A separate isolated Chrome local fixture verified `url_is`, one link click and one Jev request (11.73 s including launch, $0.000030). Logs in `/tmp` under `jevdrive-completion-{LA6lYB,browser-oVsM5b}`. No live vision or Windows/Linux validation for this change.
 - Fixtures must not contain the owner's file names (`test/fixtures/finder.md` desktop names are replaced with dummies).
 
 ## Vision mode (built Nov 23, `src/decide/vision.ts`, `visionStep` in `src/loop/run.ts`)
 
-- Trigger: a native window whose tree yields 0 candidates (`vision: "auto"`, default). One `jev-preview` request with the screenshot (images opt-in header) and two questions: Choice `click_an_element` / `goal_complete` / `none_of_these`, and Box "the element to click next toward the goal". We click the box centre via Cua `click {x, y, capture_id}` (screenshot pixels; capture-bound so a stale screenshot is refused), wait 700 ms, look again. Gate on the Choice confidence only: box confidence was 0.28–0.5 on correct boxes. No-progress = 3 clicks on the same spot in a row (tree fingerprints don't work: the tree is empty and Spotify's progress bar moves).
+- Trigger: a native window whose tree yields 0 candidates (`vision: "auto"`, default). One `jev-preview` request with the screenshot (images opt-in header): separate action Choice and target Box, plus the same completion Choice used in the AX loop unless the caller already supplied a check. We click the box centre via Cua `click {x, y, capture_id}` (screenshot pixels; capture-bound so a stale screenshot is refused), wait 700 ms, look again. Gate on the Choice confidence only: box confidence was 0.28–0.5 on correct boxes. No-progress = 3 clicks on the same spot in a row (tree fingerprints don't work: the tree is empty and Spotify's progress bar moves).
 - No `cua-perception` extension needed (that one is frozen, AGPL OmniParser, catalog not available here).
 - Spotify, Nov 23, checked by looking at the screenshot after each run: "open Search" done, 1 click, 6.7 s; "open Liked Songs without playing" done, 1 click, 12.5 s; "go Home, then open gym from the shortcuts" done but 4 clicks for 2 needed (it reopened Home after gym was already open), 20.5 s, ~17k tokens. Nothing played.
 - Per vision call: 1.4–6.2 s, ~3.35k input tokens. jev-preview pricing not verified; cost assumes jev-1.14.0's rate.
@@ -187,7 +188,7 @@ Status (Nov 22): 1–3 work on macOS. Calculator tasks finish end to end; System
 - Owner made a test page "Jevdrive Testing" with subpages "Scientists reveal", "smoove off", "Is it really over".
 - Cua's 800-node walk stopped before the subpage links. The full read showed another open tab's AX subtree, even with the sidebar collapsed. `MAX_ELEMENTS` is now 2000; for benchmarking, use a single fixture tab with the sidebar collapsed and check that the AX tree doesn't include other tabs before sending it to any model.
 - Initial probe: five runs reported `done` with the target title and two reported `done` while still on the parent (confidence 0.45 and 0.48). These weren't independently graded, so don't report them as a pass rate. The subsequent run was confounded by the owner reopening Notion; it doesn't verify same-window navigation or retry recovery.
-- Controlled smoke `2026-11-23T18-29-01-276Z-mtp1`: single fixture tab, sidebar collapsed, same Notion PID and window ID immediately before and after. Parent shown initially; Jev clicked `smoove off` once and chose `goal_complete`; an independent read and local final screenshot confirmed the child heading. Not a benchmark sample. Runtime `done` behavior remains unchanged.
+- Controlled smoke `2026-11-23T18-29-01-276Z-mtp1`: single fixture tab, sidebar collapsed, same Notion PID and window ID immediately before and after. Parent shown initially; Jev clicked `smoove off` once and chose `goal_complete`; an independent read and local final screenshot confirmed the child heading. Not a benchmark sample. This predates the shared stop policy.
 - Native retry is limited to Cua's explicit action-phase `element_token is stale` refusal. Cua sometimes refinds an invalidated token inside `run_steps`; deliberately invalidating a fixture breadcrumb token still opened the parent in the live check, so that did not exercise the refusal branch. The refusal matcher has unit coverage.
 
 ## Benchmark plan (agreed Nov 22)

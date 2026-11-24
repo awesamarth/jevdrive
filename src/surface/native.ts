@@ -20,7 +20,7 @@ export class NativeSurface implements Surface {
   static async reopen(ref: Extract<SurfaceRef, { kind: "native" }>, windowTitle?: string, requireOriginal = false): Promise<NativeSurface> {
     const win: cua.WindowRef = { pid: ref.pid, window_id: ref.window_id, app_name: ref.app, title: ref.title };
     if (await cua.windowExists(win)) return new NativeSurface(ref.app, win);
-    if (requireOriginal) throw new Error("the original window is gone; refusing to type into a replacement");
+    if (requireOriginal) throw new Error("the original window is gone; refusing to resume on a replacement");
     return NativeSurface.open(ref.app, windowTitle);
   }
 
@@ -37,7 +37,7 @@ export class NativeSurface implements Surface {
     return (this.last = {
       snapshotId: state.snapshot_id,
       text,
-      title: this.win.title,
+      title: state.window_title ?? "",
       candidates: buildCandidates(parseTree(text)),
     });
   }

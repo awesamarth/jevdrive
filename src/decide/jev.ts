@@ -1,19 +1,18 @@
 import { choice } from "@typesafe-ai/sdk";
 import { createTypeSafeClient } from "./client";
 import type { Candidate } from "../candidates/tree";
+import { completionQuestion, HANDOFF, readCompletion, type CompletionJudgment } from "./completion";
 
 export const JEV_MODEL = "jev-1.14.0";
-// Reserved options, always present alongside the UI candidates.
-export const DONE = "goal_complete";
-export const HANDOFF = "none_of_these";
 const PRICE_PER_INPUT_TOKEN = 0.042 / 1_000_000; // USD, per AGENTS.md; output tokens are free
-// Jev's Choice takes at most 255 options; two are reserved.
+// Jev's Choice takes at most 255 options.
 const MAX_CANDIDATES_PER_QUESTION = 250;
 
 export interface Decision {
-  choice: string; // candidate id, DONE or HANDOFF
+  choice: string; // candidate id or HANDOFF
   confidence: number;
   probabilities: Record<string, number>;
+  completion?: CompletionJudgment;
   inputTokens: number;
   costUsd: number;
   ms: number;
@@ -24,6 +23,9 @@ export interface DecideInput {
   goal: string;
   app: string;
   title: string;
+  url?: string;
+  /** When supplied, the loop (not the model) checks completion. */
+  expected?: string;
   tree: string;
   history: string[];
   candidates: Candidate[];
@@ -31,31 +33,25 @@ export interface DecideInput {
 
 let client: ReturnType<typeof createTypeSafeClient> | undefined;
 
-const RESERVED: Record<string, string> = {
-  [DONE]: "The goal is already fully complete, as shown by the current window. Nothing more to press.",
-  [HANDOFF]: "None of the listed elements is the right next action, or the next action needs typed text.",
-};
-
 function optionsFor(cands: Candidate[]): Record<string, string | null> {
   const o: Record<string, string | null> = {};
   for (const c of cands) {
     o[c.id] = c.description ?? (c.kind === "open" ? `Open the listed item ${JSON.stringify(c.label)}.` : null);
   }
-  return { ...o, ...RESERVED };
+  o[HANDOFF] = "No listed action clearly makes further progress, or the next step needs typed text.";
+  return o;
 }
 
 async function ask(input: DecideInput, groups: Candidate[][], note?: string) {
   client ??= createTypeSafeClient();
   const questions: Record<string, ReturnType<typeof choice>> = {};
+  if (!input.expected && !note) questions.completion = completionQuestion();
   groups.forEach((cands, i) => {
+    if (!cands.length) return;
     questions[`next_${i}`] = choice(
-      "What should happen next toward the goal, given the actions already taken and what the window shows now? " +
-        "Pick the single UI element to press (or scroll, when offered), or say the goal is complete." +
-        (input.app === "Finder"
-          ? " In Finder, current_window_title names the folder that is open, not the items listed inside. " +
-            "For a nested destination, open the listed parent named in the goal if the destination is not yet listed. " +
-            "When the destination is listed but not yet open, choose its open action. A listed item alone does not complete a folder-navigation goal."
-          : "") +
+      "Assuming work remains, choose the single action that would make further progress from the current UI. " +
+        "If the goal requires opening an item, seeing its listing is not the same as being inside it; open the relevant parent if needed. " +
+        "Do not choose an unrelated or already completed action. If no option advances the goal or the next step needs typing, choose none_of_these." +
         (cands.some((c) => c.kind === "find_link") ? " If a page-wide link lookup names the intended link, prefer it to scrolling to look for that link." : "") +
         (groups.length > 1 ? " Only some of the window's elements are listed as options here; if the right one is not listed, pick none_of_these." : "") +
         (note ? ` ${note}` : ""),
@@ -68,12 +64,18 @@ async function ask(input: DecideInput, groups: Candidate[][], note?: string) {
       goal: input.goal,
       app: input.app,
       current_window_title: input.title,
+      ...(input.url !== undefined ? { current_page_url: input.url } : {}),
+      ...(input.expected ? { required_end_state: input.expected } : {}),
       actions_taken_so_far: input.history.length ? input.history : ["(none yet)"],
       current_window: input.tree,
     },
     questions,
   });
-  return { answers: groups.map((_, i) => res.answers[`next_${i}`]!), inputTokens: res.usage?.input_tokens ?? 0 };
+  return {
+    answers: groups.map((_, i) => res.answers[`next_${i}`] ?? { choice: HANDOFF, confidence: 1, probabilities: { [HANDOFF]: 1 } }),
+    completion: readCompletion(res.answers.completion),
+    inputTokens: res.usage?.input_tokens ?? 0,
+  };
 }
 
 export async function decide(input: DecideInput): Promise<Decision> {
@@ -85,6 +87,9 @@ export async function decide(input: DecideInput): Promise<Decision> {
   }
   const byId = new Map(all.map((c) => [c.id, c] as const));
 
+  if (all.length === 0 && input.expected) {
+    return { choice: HANDOFF, confidence: 1, probabilities: { [HANDOFF]: 1 }, inputTokens: 0, costUsd: 0, ms: 0, calls: 0 };
+  }
   const first = await ask(input, groups);
   let inputTokens = first.inputTokens;
   let calls = 1;
@@ -92,23 +97,21 @@ export async function decide(input: DecideInput): Promise<Decision> {
 
   if (groups.length > 1) {
     // Each group answered independently. Collect real picks; settle disagreements with a small second call.
-    const picks = first.answers.filter((a) => a.choice !== DONE && a.choice !== HANDOFF);
+    const picks = first.answers.filter((a) => byId.has(a.choice));
     if (picks.length === 1) final = picks[0]!;
     else if (picks.length > 1) {
       const second = await ask(input, [picks.map((a) => byId.get(a.choice)!)], "These are the most likely elements in the window.");
       inputTokens += second.inputTokens;
       calls++;
       final = second.answers[0]!;
-    } else {
-      // No group found an element: done if any group was sure of it, else hand off.
-      final = first.answers.find((a) => a.choice === DONE) ?? first.answers[0]!;
     }
   }
 
   return {
-    choice: final.choice,
+    choice: byId.has(final.choice) ? final.choice : HANDOFF,
     confidence: final.confidence ?? 0,
     probabilities: final.probabilities ?? {},
+    completion: first.completion,
     inputTokens,
     costUsd: inputTokens * PRICE_PER_INPUT_TOKEN,
     ms: Math.round(performance.now() - t0),

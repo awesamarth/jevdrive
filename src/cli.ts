@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// jevdrive CLI. Results are JSON on stdout. Exit 0 for done and handoff (both are normal outcomes), 1 for errors.
+// jevdrive CLI. Results are JSON on stdout. Exit 1 on errors, 0 on normal outcomes.
 import { parseArgs } from "node:util";
 import { cleanRuns, listRuns, loadRun, requestStop, resumeRun, startRun, summarize } from "./loop/run";
 import { shutdown } from "./driver/cua";
@@ -21,7 +21,8 @@ Usage:
   jevdrive clean [--older-than 7d]   delete finished runs (default: older than 7 days)
   jevdrive mcp                  start the MCP stdio server
 
-Step limit: 12 by default, 1–50 per call. Use resume to continue a handoff.
+Step limit: 12 by default, 1–50 per call. Use resume to continue a handoff or correct an unverified stop.
+Run accepts --expect-title <exact title> or --expect-url <exact browser URL> to verify completion.
 --secret types and hands off without a follow-up model read. CLI arguments can still appear
 in shell history or process listings; for actual passwords, type them yourself.
 
@@ -34,6 +35,8 @@ const { values, positionals } = parseArgs({
     window: { type: "string" },
     "older-than": { type: "string" },
     "max-steps": { type: "string" },
+    "expect-title": { type: "string" },
+    "expect-url": { type: "string" },
     guidance: { type: "string" },
     url: { type: "string" },
     browser: { type: "string" },
@@ -68,12 +71,15 @@ async function main(): Promise<number> {
     case "run": {
       if (!arg || !(values.app || values.url || values.browser)) throw new Error("usage: jevdrive run <goal> --app <name> | --url <url> | --browser isolated|mine");
       if (values.browser && values.browser !== "isolated" && values.browser !== "mine") throw new Error("--browser must be isolated or mine");
+      const title = values["expect-title"], url = values["expect-url"];
+      if (title !== undefined && url !== undefined) throw new Error("supply only one of --expect-title and --expect-url");
       const r = await startRun({
         goal: arg,
         app: values.app,
         window: values.window,
         url: values.url,
         browser: values.browser as "isolated" | "mine" | undefined,
+        success: title !== undefined ? { window_title_is: title } : url !== undefined ? { url_is: url } : undefined,
         options: { maxSteps },
       });
       out(summarize(r));

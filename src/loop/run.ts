@@ -1,4 +1,4 @@
-// The loop: observe → candidates → Jev → act. Stops with "done", or hands off to the calling agent.
+// The loop: observe → check success → ask Jev → act. Model-only completion is resumable.
 //
 // A run's whole state lives in its run folder (run.json + steps.jsonl + screenshots), so a run can be
 // resumed or stopped from a different process than the one that started it (CLI and MCP alike).
@@ -8,9 +8,11 @@ import { appendFile, mkdir, readdir, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { decide, DONE, HANDOFF, JEV_MODEL, type Decision } from "../decide/jev";
+import { decide, JEV_MODEL, type Decision } from "../decide/jev";
+import { decideNext } from "../decide/completion";
 import { CLICK, decideVision, VISION_MODEL } from "../decide/vision";
 import { fingerprint, volatileShapes } from "./progress";
+import { describeSuccess, normalizeSuccess, successMatches, type SuccessCondition } from "./success";
 import { acquireAppLock, acquireRunLock } from "./lock";
 import { NativeSurface } from "../surface/native";
 import { BrowserSurface } from "../surface/browser";
@@ -19,7 +21,9 @@ import { resolveBrowser } from "../surface/browsers";
 import { visibleText } from "../candidates/tree";
 
 export type StopReason =
-  | "done"
+  | "done" // caller's condition matched the current observation
+  | "model_complete" // model thinks it is done, but no condition was verified
+  | "completion_uncertain" // Jev cannot confidently stop or gives conflicting signals
   | "low_confidence" // Jev's top pick is below minConfidence
   | "model_abstained" // Jev picked "none of these" (often: the next step needs typed text)
   | "no_progress" // actions stopped changing the window, or it cycled back to an earlier state
@@ -29,7 +33,7 @@ export type StopReason =
   | "stopped" // the caller asked to stop
   | "error";
 
-export type RunStatus = "running" | "done" | "handoff" | "stopped" | "error";
+export type RunStatus = "running" | "done" | "unverified" | "handoff" | "stopped" | "error";
 
 export interface RunOptions {
   maxSteps: number; // per run_task / resume call
@@ -63,6 +67,9 @@ export interface RunRecord {
   /** Optional window title substring the caller asked for; otherwise the app's frontmost window. */
   window_hint?: string;
   surface?: SurfaceRef;
+  success?: SuccessCondition;
+  /** A corrective resume must stay on the original surface, including after an error. */
+  require_original?: true;
   status: RunStatus;
   reason?: StopReason;
   error?: string;
@@ -165,6 +172,7 @@ export interface StartInput {
   url?: string;
   /** Browser runs: "isolated" (fresh profile, default with a url) or "mine" (your browser with its logins). */
   browser?: BrowserMode;
+  success?: SuccessCondition;
   options?: Partial<RunOptions>;
 }
 
@@ -173,6 +181,7 @@ export async function startRun(input: StartInput): Promise<RunRecord> {
     input.browser ?? (input.url ? "isolated" : resolveBrowser(input.app) ? "mine" : undefined);
   if (!browserMode && !input.app) throw new Error("give an app (native runs) or a url / browser mode (browser runs)");
   const options = resolveRunOptions(input.options);
+  const success = input.success && normalizeSuccess(input.success, browserMode !== undefined);
 
   const runId = `${new Date().toISOString().replace(/[:.]/g, "-")}-${Math.random().toString(36).slice(2, 6)}`;
   const runDir = runDirOf(runId);
@@ -184,6 +193,7 @@ export async function startRun(input: StartInput): Promise<RunRecord> {
     goal: input.goal,
     app: browserMode ? (resolveBrowser(input.app)?.name ?? input.app ?? "browser") : input.app!,
     window_hint: input.window,
+    success,
     status: "running",
     options,
     history: [],
@@ -226,11 +236,18 @@ export async function resumeRun(
     const r = await loadRun(runId);
     if (r.secret_entry) throw new Error("this run attempted secret input; clear any sensitive content from the UI before starting a new run");
     if (r.status === "running") throw new Error(`run ${runId} is still running`);
-    if (r.status === "done") throw new Error(`run ${runId} is already done; start a new run_task for a new goal`);
+    if (r.status === "done" && r.success) throw new Error(`run ${runId} already met its success condition; start a new run_task for a new goal`);
+    const corrective = r.status === "done" || r.status === "unverified";
+    if (corrective && !opts.guidance?.trim()) throw new Error("this run reported completion; supply guidance describing what's still missing");
+    if (corrective || r.reason === "completion_uncertain") r.require_original = true;
     r.options = resolveRunOptions(options, r.options);
     r.status = "running";
     r.reason = undefined;
     r.error = undefined;
+    r.final_view = undefined;
+    r.screenshot = undefined;
+    r.snapshot_id = undefined;
+    r.top_candidates = [];
     await Bun.file(join(r.run_dir, "STOP")).delete().catch(() => {});
     await save(r);
 
@@ -239,7 +256,8 @@ export async function resumeRun(
       if (s && !(await s.alive())) s = undefined;
       if (s) return s;
       if (!r.surface) throw new Error("this run never opened a window; start a new run_task");
-      if (r.surface.kind === "native") return NativeSurface.reopen(r.surface, r.window_hint, !!opts.type);
+      if (r.surface.kind === "native") return NativeSurface.reopen(r.surface, r.window_hint, !!opts.type || !!r.require_original);
+      if (r.require_original) throw new Error("the original tab is unavailable; refusing to resume on a replacement");
       if (opts.type && r.surface.mode === "isolated") throw new Error("the original tab is gone; refusing to type into a fresh isolated tab");
       const re = await BrowserSurface.reopen(r.surface, claim);
       if (re.note) r.history.push(`(${re.note})`);
@@ -299,6 +317,7 @@ async function drive(
     try {
       r.status = status;
       r.reason = reason;
+      if (status === "done") r.top_candidates = [];
       r.error = r.secret_entry && error ? "secret entry failed; check the field yourself before starting a new run" : error;
       r.totals.wall_ms = Math.round(r.totals.wall_ms + performance.now() - started);
       r.totals.jev_ms = Math.round(r.totals.jev_ms);
@@ -306,8 +325,11 @@ async function drive(
       if (surface && release) r.surface = surface.ref();
       if (r.secret_entry) live.delete(r.run_id);
       else {
-        if (lastObs) r.final_view = finalView(lastObs);
-        if ((status === "handoff" || status === "error") && surface && release) {
+        if (lastObs) {
+          r.final_view = finalView(lastObs);
+          r.snapshot_id = lastObs.snapshotId;
+        }
+        if (!r.screenshot && ((status === "handoff" && reason !== "completion_uncertain") || status === "error") && surface && release) {
           r.screenshot = await surface.screenshot(join(r.run_dir, `step-${r.totals.steps}.png`));
         }
       }
@@ -329,8 +351,9 @@ async function drive(
       r.totals.cua_ms += performance.now() - t;
       return prepared === "stopped" ? finish("stopped", "stopped") : finish("handoff", "secret_entered");
     }
+    const expected = describeSuccess(r.success);
     let obs: Observation = await surface.observe();
-    if (surface.kind === "native") {
+    if (surface.kind === "native" && !successMatches(r.success, obs)) {
       // Only native windows take a second sample to identify self-changing AX rows.
       const before = obs;
       obs = await surface.observe();
@@ -340,11 +363,12 @@ async function drive(
 
     while (true) {
       if (existsSync(join(r.run_dir, "STOP"))) return finish("stopped", "stopped");
+      lastObs = obs;
+      if (successMatches(r.success, obs)) return finish("done", "done");
       if (stepsThisCall >= r.options.maxSteps) return finish("handoff", "step_budget");
 
-      lastObs = obs;
       if (obs.candidates.length === 0 && r.options.vision !== "off" && surface.visionShot && surface.clickAt) {
-        const res = await visionStep(r, surface, log, visionClicks, visionPrev);
+        const res = await visionStep(r, surface, log, visionClicks, visionPrev, expected);
         stepsThisCall++;
         if (res.stop) return finish(res.stop.status, res.stop.reason);
         obs = res.obs!;
@@ -354,7 +378,7 @@ async function drive(
       recent.push(fp);
       r.snapshot_id = obs.snapshotId;
       const candidates = obs.candidates;
-      const d = await decide({ goal: r.goal, app: surface.appName, title: obs.title, tree: obs.text, history: r.history, candidates });
+      const d = await decide({ goal: r.goal, app: surface.appName, title: obs.title, url: obs.url, expected, tree: obs.text, history: r.history, candidates });
       const step = ++r.totals.steps;
       stepsThisCall++;
       r.totals.jev_ms += d.ms;
@@ -375,9 +399,11 @@ async function drive(
         await save(r);
       };
 
-      if (d.choice === DONE) { await record(); return finish("done", "done"); }
-      if (d.choice === HANDOFF) { await record(); return finish("handoff", "model_abstained"); }
-      if (d.confidence < r.options.minConfidence) { await record(); return finish("handoff", "low_confidence"); }
+      const outcome = decideNext(d, r.options.minConfidence);
+      if (outcome !== "act") {
+        await record();
+        return finish(outcome === "model_complete" ? "unverified" : "handoff", outcome);
+      }
 
       const cand = byId.get(d.choice)!;
       t = performance.now();
@@ -403,19 +429,24 @@ async function drive(
         return finish("handoff", "action_failed");
       }
 
+      const oldTitle = obs.title;
       obs = act.obs;
       lastObs = obs;
       retriedStale = false;
       const next = fingerprint(obs.text, volatile);
-      entry.changed = next !== fp;
+      const titleChanged = !!obs.title && obs.title !== oldTitle;
+      entry.changed = titleChanged || next !== fp;
       const unchanged = cand.kind === "scroll_down" || cand.kind === "scroll_up"
         ? " (nothing changed: already at the end in that direction)" : " (nothing visibly changed)";
-      r.history.push(`${verb}${entry.changed ? "" : unchanged}`);
+      const transition = titleChanged ? ` (window title changed from ${JSON.stringify(oldTitle)} to ${JSON.stringify(obs.title)})` : "";
+      r.history.push(`${verb}${entry.changed ? transition : unchanged}`);
       await record();
 
       // No progress: two no-op actions in a row, or the window returned to a state seen in the last 4 steps.
       const noops = r.steps.slice(-2).filter((s) => s.changed === false).length;
-      if (noops >= 2 || (entry.changed && recent.slice(-4, -1).includes(next))) return finish("handoff", "no_progress");
+      if ((noops >= 2 || (entry.changed && recent.slice(-4, -1).includes(next))) && !successMatches(r.success, obs)) {
+        return finish("handoff", "no_progress");
+      }
     }
   } catch (e) {
     return finish("error", "error", e instanceof Error ? e.message : String(e));
@@ -435,6 +466,7 @@ async function visionStep(
   log: (o: unknown) => Promise<void>,
   clicks: [number, number][],
   prev: { png?: Uint8Array; retried?: boolean },
+  expected?: string,
 ): Promise<{ obs?: Observation; stop?: { status: RunStatus; reason: StopReason } }> {
   let t = performance.now();
   const shot = await surface.visionShot!();
@@ -445,13 +477,15 @@ async function visionStep(
     goal: r.goal,
     app: surface.appName,
     title: surface.ref().title,
+    expected,
     history: r.history,
     png: shot.png,
     previousPng: usePrev ? prev.png : undefined,
   });
   const step = ++r.totals.steps;
   // Keep what Jev looked at, for replay and debugging (local run folder only).
-  await Bun.write(join(r.run_dir, `vision-step-${step}.png`), shot.png);
+  const screenshot = join(r.run_dir, `vision-step-${step}.png`);
+  await Bun.write(screenshot, shot.png);
   r.totals.jev_ms += d.ms;
   r.totals.input_tokens += d.inputTokens;
   r.totals.cost_usd += d.costUsd;
@@ -472,9 +506,12 @@ async function visionStep(
     await save(r);
   };
 
-  if (d.choice === DONE) { await record(); return { stop: { status: "done", reason: "done" } }; }
-  if (d.choice !== CLICK) { await record(); return { stop: { status: "handoff", reason: "model_abstained" } }; }
-  if (d.confidence < r.options.minConfidence) { await record(); return { stop: { status: "handoff", reason: "low_confidence" } }; }
+  const next = decideNext(d, r.options.minConfidence);
+  if (next !== "act") {
+    r.screenshot = screenshot;
+    await record();
+    return { stop: { status: next === "model_complete" ? "unverified" : "handoff", reason: next } };
+  }
 
   const fx = (box.left + box.right) / 2;
   const fy = (box.top + box.bottom) / 2;
@@ -506,7 +543,7 @@ async function visionStep(
   clicks.push([fx, fy]);
   const same = (a: [number, number], b: [number, number]) => Math.abs(a[0] - b[0]) < 0.03 && Math.abs(a[1] - b[1]) < 0.03;
   const last3 = clicks.slice(-3);
-  if (last3.length === 3 && same(last3[0]!, last3[1]!) && same(last3[1]!, last3[2]!)) {
+  if (!successMatches(r.success, act.obs) && last3.length === 3 && same(last3[0]!, last3[1]!) && same(last3[1]!, last3[2]!)) {
     return { stop: { status: "handoff", reason: "no_progress" } };
   }
   return { obs: act.obs };
@@ -525,7 +562,9 @@ const ACT_YOURSELF =
   "For native apps you can also act with your own cua-driver (run_steps on surface.pid/window_id, targeting role+name), then resume.";
 
 const NEXT: Record<StopReason, string> = {
-  done: "Jev chose goal_complete. final_view shows what the window displays now; no need to look again.",
+  done: "The current UI matched the supplied success condition.",
+  model_complete: "Jev stopped because the goal looks complete; no success condition was verified. Use final_view or the screenshot. If anything is missing, resume this run_id with guidance.",
+  completion_uncertain: `Jev could not confidently choose between stopping and continuing. Use final_view and top_candidates. ${ACT_YOURSELF}`,
   low_confidence: `Jev was unsure; see top_candidates and the screenshot. ${ACT_YOURSELF}`,
   model_abstained: `Jev found no suitable element; the next step may need typed text. ${ACT_YOURSELF}`,
   no_progress: `Actions stopped changing the window or it went in a cycle. ${ACT_YOURSELF}`,
@@ -553,13 +592,16 @@ const dedupe = (xs: string[]) => [...new Set(xs)];
 export function summarize(r: RunRecord) {
   return {
     run_id: r.run_id,
-    status: r.status,
-    reason: r.reason,
+    status: r.status === "done" && !r.success ? "unverified" : r.status,
+    reason: r.reason === "done" && !r.success ? "model_complete" : r.reason,
     ...(r.error ? { error: r.error } : {}),
-    next: r.secret_entry ? NEXT.secret_entered : r.reason ? NEXT[r.reason] : "Run in progress; call status again.",
+    next: r.secret_entry ? NEXT.secret_entered : r.status === "done" && !r.success ? NEXT.model_complete : r.reason ? NEXT[r.reason] : "Run in progress; call status again.",
     goal: r.goal,
     app: r.app,
     surface: r.surface,
+    snapshot_id: r.snapshot_id,
+    success: r.success,
+    completion: r.reason === "model_complete" || r.reason === "completion_uncertain" ? r.steps.at(-1)?.decision.completion : undefined,
     final_view: r.final_view,
     steps_taken: r.history,
     top_candidates: r.top_candidates,

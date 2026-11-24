@@ -25,7 +25,8 @@ export async function serveMcp(): Promise<void> {
         "Operate a native app or a browser tab (Chrome, Brave, Edge, ...) toward a goal using cheap, fast step-by-step decisions (TypeSafe Jev) and Cua Driver. " +
         "Use for click-heavy work: navigating settings, buttons, lists, links, pages. Jev never types text: when a step needs " +
         "text, or Jev is unsure, the run returns status 'handoff' with the steps so far, the top candidates and a screenshot. " +
-        "Then call resume, with `type` to have jevdrive type your text into a field, or with `guidance`. " +
+        "Model-only completion returns 'unverified' with the final view. Supply `success` if you know the exact UI condition that proves completion; a match returns 'done'. " +
+        "Call resume when needed, with `type` to enter text or `guidance` to clarify what's missing. " +
         "Native app: pass `app`. Browser: pass `url` (and optionally `browser`).",
       inputSchema: {
         goal: z
@@ -43,21 +44,25 @@ export async function serveMcp(): Promise<void> {
           .optional()
           .describe("Browser runs: 'isolated' = a fresh profile with no logins (default with url); 'mine' = your running browser with its logins (url opens in a new tab)."),
         window: z.string().optional().describe("Part of the window title, when there are several windows. Default: the frontmost one."),
+        success: z.union([
+          z.object({ window_title_is: z.string().min(1) }).strict(),
+          z.object({ url_is: z.string().url() }).strict(),
+        ]).optional().describe("Optional final-state check, not an action or destination to open directly. Supply an exact title or browser URL only if it proves the goal."),
         max_steps: z.number().int().min(1).max(50).optional().describe("Step budget for this call. Default 12."),
       },
     },
-    safe(async ({ goal, app, url, browser, window, max_steps }) =>
-      summarize(await startRun({ goal, app, url, browser, window, options: { maxSteps: max_steps } })),
+    safe(async ({ goal, app, url, browser, window, success, max_steps }) =>
+      summarize(await startRun({ goal, app, url, browser, window, success, options: { maxSteps: max_steps } })),
     ),
   );
 
   server.registerTool(
     "resume",
     {
-      title: "Resume a handed-off run",
+      title: "Resume a run",
       description:
-        "Continue a run after a handoff. Optionally have jevdrive type your text first (`type`), and/or give Jev a short " +
-        "note (`guidance`). For native apps you may instead act yourself with cua-driver, then call this.",
+        "Continue a handoff, or correct unverified completion by giving `guidance` about what is still missing. " +
+        "Optionally supply `type` to enter exact text. For native apps you may instead act yourself with cua-driver, then resume.",
       inputSchema: {
         run_id: z.string().min(1),
         type: z

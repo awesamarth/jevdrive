@@ -17,15 +17,17 @@ Use the MCP tools (`run_task`, `resume`, `status`, `stop`) when the jevdrive MCP
 | Web page, fresh browser profile (no logins) | `{goal, url}` | `jevdrive run "<goal>" --url https://...` |
 | Web page in the user's own browser (logins) | `{goal, app: "Brave", browser: "mine", url?}` | `jevdrive run "<goal>" --app Brave --browser mine [--url ...]` |
 
-Optional: `window` (part of a window title when there are several), `max_steps` (default 12 per call).
+Optional: `window` (initial window title substring), `max_steps` (default 12), and `success` (`{window_title_is: "…"}` or `{url_is: "https://…"}`; CLI: `--expect-title` / `--expect-url`). Give a success condition only if matching it is enough to prove the goal. An expected URL is checked, not opened directly.
 
-Write the goal as the end state, in plain words, not as a list of clicks: "The Bluetooth page is open in System Settings", "Calculator shows the result of 6 + 9". Not "Click Bluetooth" or "Press 6, +, 9, =": Jev decides each step itself and judges "done" by comparing the screen with the end state. With `browser: "mine"` a `url` opens in a new tab; the user's other tabs are left alone.
+Describe the end state, not a list of clicks: "The Bluetooth page is open in System Settings", "Calculator shows the completed result of 6 + 9". Distinguish opening an item from seeing it listed. Jev decides each step. With `browser: "mine"` a `url` opens in a new tab; the user's other tabs are left alone.
 
 ## Read the result
 
-- `status: "done"`: Jev chose "goal complete". `final_view` is what the window shows now (native: title and visible text; browser: page title, URL, headings). Answer from it; you don't need to read the screen again.
-- `status: "handoff"`: Jev stopped. `reason` says why, `next` says what to do, `steps_taken` lists what happened, `top_candidates` shows what Jev was considering, and `screenshot` is the current window.
-  - `model_abstained`: usually the next step needs text, or the element is not clickable.
+- `status: "done"`: The observed UI matched the supplied `success` condition.
+- `status: "unverified"`: Jev thinks the goal is complete. Use `final_view` (title and visible text, plus URL for browser runs) or the screenshot as evidence. If it shows completion, no extra read is needed. If the goal isn't met, `resume` the same run with `guidance` about what's missing.
+- `status: "handoff"`: Jev stopped. Use `reason`, `steps_taken`, `final_view`, `top_candidates` and `screenshot` when available.
+  - `model_abstained`: the next step may need text or the element may not be clickable.
+  - `completion_uncertain`: Jev couldn't confidently stop or proceed. Check `final_view` first; if incomplete, resume with guidance.
   - `low_confidence`, `no_progress`, `step_budget`, `action_failed`: give guidance, act yourself, or narrow the goal.
 - `status: "error"`: read `error`; it says how to fix setup problems.
 
