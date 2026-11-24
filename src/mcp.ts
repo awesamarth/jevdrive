@@ -26,6 +26,7 @@ export async function serveMcp(): Promise<void> {
         "Use for click-heavy work: navigating settings, buttons, lists, links, pages. Jev never types text: when a step needs " +
         "text, or Jev is unsure, the run returns status 'handoff' with the steps so far, the top candidates and a screenshot. " +
         "Model-only completion returns 'unverified' with the final view. Supply `success` if you know the exact UI condition that proves completion; a match returns 'done'. " +
+        "If the task needs text you already know (a search term, form values), pass it in `inputs`: Jev types it when the right field appears, with no handoff. " +
         "Call resume when needed, with `type` to enter text or `guidance` to clarify what's missing. " +
         "Native app: pass `app`. Browser: pass `url` (and optionally `browser`).",
       inputSchema: {
@@ -48,11 +49,19 @@ export async function serveMcp(): Promise<void> {
           z.object({ window_title_is: z.string().min(1) }).strict(),
           z.object({ url_is: z.string().url() }).strict(),
         ]).optional().describe("Optional final-state check, not an action or destination to open directly. Supply an exact title or browser URL only if it proves the goal."),
+        inputs: z.array(z.object({
+          text: z.string().min(1).describe("Exact text to type, e.g. the search term from the user's request."),
+          field: z.string().optional().describe("Field name as shown on screen, if you know it. Omit to let Jev pick the visible field."),
+          submit: z.boolean().optional().describe("Press Enter after typing. Omit to let Jev decide."),
+        })).max(10).optional().describe(
+          "Text the task needs, typed once each when a matching field is visible. Jev never invents text; this is how you give it. " +
+            "Not for passwords or secrets: inputs are sent to Jev and saved in the run log.",
+        ),
         max_steps: z.number().int().min(1).max(50).optional().describe("Step budget for this call. Default 12."),
       },
     },
-    safe(async ({ goal, app, url, browser, window, success, max_steps }) =>
-      summarize(await startRun({ goal, app, url, browser, window, success, options: { maxSteps: max_steps } })),
+    safe(async ({ goal, app, url, browser, window, success, inputs, max_steps }) =>
+      summarize(await startRun({ goal, app, url, browser, window, success, inputs, options: { maxSteps: max_steps } })),
     ),
   );
 

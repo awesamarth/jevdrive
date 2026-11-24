@@ -19,6 +19,8 @@ Use the MCP tools (`run_task`, `resume`, `status`, `stop`) when the jevdrive MCP
 
 Optional: `window` (initial window title substring), `max_steps` (default 12), and `success` (`{window_title_is: "…"}` or `{url_is: "https://…"}`; CLI: `--expect-title` / `--expect-url`). Give a success condition only if matching it is enough to prove the goal. An expected URL is checked, not opened directly.
 
+**Text the task needs:** if you already know it (a search term, form values), pass it up front in `inputs`, e.g. `[{"text": "AbortController"}]` (optional `field`, `submit`; CLI: `--input`). Jev types each one once, into the right field when it appears, so there is no handoff for it. Not for passwords: inputs go to Jev and the run log.
+
 Describe the end state, not a list of clicks: "The Bluetooth page is open in System Settings", "Calculator shows the completed result of 6 + 9". Distinguish opening an item from seeing it listed. Jev decides each step. With `browser: "mine"` a `url` opens in a new tab; the user's other tabs are left alone.
 
 ## Read the result

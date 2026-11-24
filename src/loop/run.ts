@@ -17,6 +17,7 @@ import { acquireAppLock, acquireRunLock } from "./lock";
 import { NativeSurface } from "../surface/native";
 import { BrowserSurface } from "../surface/browser";
 import type { BrowserMode, Observation, Surface, SurfaceRef } from "../surface/types";
+import type { Candidate } from "../candidates/tree";
 import { resolveBrowser } from "../surface/browsers";
 import { visibleText } from "../candidates/tree";
 
@@ -70,6 +71,9 @@ export interface RunRecord {
   window_hint?: string;
   surface?: SurfaceRef;
   success?: SuccessCondition;
+  inputs?: RunInput[];
+  /** Indexes into `inputs` already typed (each is typed at most once). */
+  inputs_used?: number[];
   /** A corrective resume must stay on the original surface, including after an error. */
   require_original?: true;
   status: RunStatus;
@@ -180,7 +184,43 @@ export interface StartInput {
   /** Browser runs: "isolated" (fresh profile, default with a url) or "mine" (your browser with its logins). */
   browser?: BrowserMode;
   success?: SuccessCondition;
+  /** Text the task needs (search terms, form values). Offered to Jev as "type this into that field" once a field is visible. */
+  inputs?: RunInput[];
   options?: Partial<RunOptions>;
+}
+
+export interface RunInput {
+  text: string;
+  /** Visible field name; omit to let Jev pick among the visible fields. */
+  field?: string;
+  /** Press Enter after typing. Omit to let Jev choose. */
+  submit?: boolean;
+}
+
+const MAX_INPUTS = 10;
+
+/**
+ * Typing options from the caller's unused inputs, for the fields visible now. Jev only chooses
+ * where (and whether to press Enter); the text is always the caller's, typed at most once.
+ */
+function inputOptions(r: RunRecord, obs: Observation): Candidate[] {
+  const out: Candidate[] = [];
+  const fields = obs.fields ?? [];
+  (r.inputs ?? []).forEach((input, slot) => {
+    if (r.inputs_used?.includes(slot)) return;
+    const want = input.field?.trim().toLowerCase();
+    for (const field of fields) {
+      if (want && field.toLowerCase() !== want) continue;
+      for (const submit of input.submit === undefined ? [true, false] : [input.submit]) {
+        out.push({
+          id: `type:${slot}:${field}${submit ? ":enter" : ""}`, label: field, role: "textfield", kind: "type", index: -1,
+          input: { slot, text: input.text, submit },
+          description: `Type the caller-supplied text ${JSON.stringify(input.text)} into the text field ${JSON.stringify(field)}${submit ? " and press Enter" : ""}.`,
+        });
+      }
+    }
+  });
+  return out;
 }
 
 export async function startRun(input: StartInput): Promise<RunRecord> {
@@ -189,6 +229,8 @@ export async function startRun(input: StartInput): Promise<RunRecord> {
   if (!browserMode && !input.app) throw new Error("give an app (native runs) or a url / browser mode (browser runs)");
   const options = resolveRunOptions(input.options);
   const success = input.success && normalizeSuccess(input.success, browserMode !== undefined);
+  const inputs = input.inputs?.length ? input.inputs : undefined;
+  if (inputs && (inputs.length > MAX_INPUTS || inputs.some((i) => !i.text))) throw new Error(`inputs: 1 to ${MAX_INPUTS} entries, each with non-empty text`);
 
   const runId = `${new Date().toISOString().replace(/[:.]/g, "-")}-${Math.random().toString(36).slice(2, 6)}`;
   const runDir = runDirOf(runId);
@@ -201,6 +243,7 @@ export async function startRun(input: StartInput): Promise<RunRecord> {
     app: browserMode ? (resolveBrowser(input.app)?.name ?? input.app ?? "browser") : input.app!,
     window_hint: input.window,
     success,
+    ...(inputs ? { inputs, inputs_used: [] } : {}),
     status: "running",
     options,
     history: [],
@@ -388,15 +431,16 @@ async function drive(
       let d: Decision | undefined;
       let discarded = 0; // decisions overtaken by the page changing on its own, this step
       let loading = false; // the page was seen changing by itself during this step's decisions
+      let view = { ...obs, candidates: [...obs.candidates, ...inputOptions(r, obs)] };
       while (!d) {
-        if (!surface.watch || discarded >= MAX_STALE_DECISIONS) { d = await ask(obs); break; }
-        const pending = ask(obs);
-        const moved = await surface.watch(obs, pending);
+        if (!surface.watch || discarded >= MAX_STALE_DECISIONS) { d = await ask(view); break; }
+        const pending = ask(view);
+        const moved = await surface.watch(view, pending);
         loading ||= moved !== "same";
         const answer = await pending;
         // New elements alone don't invalidate pressing one Jev saw. They do invalidate a judgment
         // about what is missing: stopping, handing off, or scrolling to look further.
-        const chosen = obs.candidates.find((c) => c.id === answer.choice);
+        const chosen = view.candidates.find((c) => c.id === answer.choice);
         const aboutAbsence = !chosen || chosen.kind === "scroll_down" || chosen.kind === "scroll_up" || decideNext(answer, r.options.minConfidence) !== "act";
         if (moved === "same" || (moved === "grew" && !aboutAbsence)) { d = answer; break; }
         // The page changed while Jev was deciding (loading, hydrating): that answer is about a view
@@ -410,11 +454,12 @@ async function drive(
         obs = lastObs = await surface.observe();
         r.totals.cua_ms += performance.now() - t;
         if (successMatches(r.success, obs)) return finish("done", "done");
+        view = { ...obs, candidates: [...obs.candidates, ...inputOptions(r, obs)] };
       }
       const fp = fingerprint(obs.text, volatile);
       recent.push(fp);
       r.snapshot_id = obs.snapshotId;
-      const candidates = obs.candidates;
+      const candidates = view.candidates;
       const step = ++r.totals.steps;
       stepsThisCall++;
       r.totals.jev_ms += d.ms;
@@ -447,7 +492,9 @@ async function drive(
       const cuaMs = performance.now() - t;
       r.totals.cua_ms += cuaMs;
       entry.action = { candidate: cand.id, kind: cand.kind, ok: act.ok, message: act.message, cua_ms: Math.round(cuaMs) };
-      const label = cand.kind === "find_link" ? `looked for link "${cand.label}"`
+      if (act.ok && cand.input) r.inputs_used = [...(r.inputs_used ?? []), cand.input.slot];
+      const label = cand.input ? `typed the caller's text ${JSON.stringify(cand.input.text)} into the field "${cand.label}"${cand.input.submit ? " and pressed Enter" : ""}`
+        : cand.kind === "find_link" ? `looked for link "${cand.label}"`
         : cand.kind === "click" ? `pressed "${cand.label}"` : cand.kind === "open" ? `opened "${cand.label}"`
         : cand.kind === "scroll_down" ? "scrolled down" : "scrolled up";
       const verb = `${label}${cand.kind === "find_link" && act.message ? `: ${act.message}` : ""}`;
@@ -635,8 +682,10 @@ const dedupe = (xs: string[]) => [...new Set(xs)];
 /** Compact, structured result for the calling agent (MCP tool result / CLI stdout). */
 export function summarize(r: RunRecord) {
   let next = r.secret_entry ? NEXT.secret_entered : r.status === "done" && !r.success ? NEXT.model_complete : r.reason ? NEXT[r.reason] : "Run in progress; call status again.";
-  if (r.status === "handoff" && !r.secret_entry && r.editable_fields?.length === 0) {
-    next += " No text field is visible now, so `type` would fail; use guidance or act yourself first.";
+  if (r.status === "handoff" && !r.secret_entry && r.editable_fields) {
+    next += r.editable_fields.length === 0
+      ? " No text field is visible now, so `type` would fail; use guidance or act yourself first."
+      : " When a task needs text you already know, pass it in run_task `inputs` up front to skip this handoff.";
   }
   return {
     run_id: r.run_id,

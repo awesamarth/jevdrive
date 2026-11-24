@@ -305,6 +305,7 @@ export class BrowserSurface implements Surface {
       return { ok: true, obs: this.build(snap) };
     }
     if (c.kind === "find_link") return this.findLink(c.label);
+    if (c.kind === "type" && c.input) return this.fill(c.label, c.input.text, c.input.submit);
     // The page may have been re-read since this candidate was built (watch); use the current ref.
     await this.clickRef(this.current.get(c.id)?.ref ?? c.ref!);
     return { ok: true, obs: await this.observeAfterClick() };
@@ -368,6 +369,19 @@ export class BrowserSurface implements Surface {
       message: `clicked the unique link${section ? ` in section ${JSON.stringify(section)}` : ""}${hit.visibility === "offscreen" ? " off-screen" : ""}`,
       obs: await this.observeAfterClick(),
     };
+  }
+
+  /** Type caller-supplied text into the one visible field with this name (as listed in `fields`). */
+  private async fill(field: string, text: string, submit: boolean): Promise<ActOutcome> {
+    const matches = this.refs.filter((r) => r.actions?.includes("type") && NEAR_VIEWPORT.has(r.visibility ?? "") &&
+      (clean(r.name ?? "") || "(unnamed)") === field);
+    if (matches.length !== 1) {
+      return { ok: false, message: matches.length ? `several visible text fields are named "${field}"` : `the text field "${field}" is no longer on the page` };
+    }
+    const ref = matches[0]!.ref;
+    await cua.call("browser_click", { ...this.tab, ref });
+    await cua.call("browser_type", { ...this.tab, ref, text: submit ? `${text}\n` : text, replace: true });
+    return { ok: true, obs: await this.observeAfterClick() };
   }
 
   async type(text: string, opts: { field?: string; submit?: boolean }): Promise<string> {

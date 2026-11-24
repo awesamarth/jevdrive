@@ -1,6 +1,6 @@
 // Native window surface: Cua's accessibility tree, clicks by element token.
 import * as cua from "../driver/cua";
-import { buildCandidates, editableFields, parseTree, windowOnly } from "../candidates/tree";
+import { buildCandidates, editableFields, parseTree, windowOnly, type Candidate } from "../candidates/tree";
 import type { ActOutcome, Observation, Surface, SurfaceRef, VisionShot } from "./types";
 
 export class NativeSurface implements Surface {
@@ -48,7 +48,15 @@ export class NativeSurface implements Surface {
     return this.toObs(await cua.observe(this.win));
   }
 
-  async act(c: { index: number; kind: string }): Promise<ActOutcome> {
+  async act(c: Candidate): Promise<ActOutcome> {
+    if (c.kind === "type" && c.input) {
+      try {
+        await this.type(c.input.text, { field: c.label === "(unnamed)" ? undefined : c.label, submit: c.input.submit });
+      } catch (e) {
+        return { ok: false, message: e instanceof Error ? e.message.slice(0, 300) : String(e) };
+      }
+      return { ok: true, obs: await this.observe() };
+    }
     if ((c.kind !== "click" && c.kind !== "open") || !this.last) return { ok: false, message: `unsupported action ${c.kind}` };
     const act = await cua.clickAndObserve(this.win, `${this.last.snapshotId}:${c.index}`, c.kind === "open" ? "double_click" : "click");
     if (!act.ok || !act.state?.tree_markdown) {
