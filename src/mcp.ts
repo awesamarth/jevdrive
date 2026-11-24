@@ -65,7 +65,7 @@ export async function serveMcp(): Promise<void> {
             text: z.string().describe("The exact text to type. Jev never invents text; it comes from you."),
             field: z.string().optional().describe("Field name as shown on screen (e.g. 'Search Wikipedia'). Default: the only / focused field."),
             submit: z.boolean().optional().describe("Press Enter after typing."),
-            secret: z.boolean().optional().describe("Passwords, codes: keep the text out of logs and out of what Jev sees."),
+            secret: z.boolean().optional().describe("Type only, then hand off permanently without sending the result screen to Jev or capturing it. Clear sensitive content before starting a new run."),
           })
           .optional(),
         guidance: z.string().optional().describe("Short note for Jev, e.g. 'the search results are open; pick the official site'."),

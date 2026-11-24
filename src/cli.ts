@@ -21,6 +21,10 @@ Usage:
   jevdrive clean [--older-than 7d]   delete finished runs (default: older than 7 days)
   jevdrive mcp                  start the MCP stdio server
 
+Step limit: 12 by default, 1–50 per call. Use resume to continue a handoff.
+--secret types and hands off without a follow-up model read. CLI arguments can still appear
+in shell history or process listings; for actual passwords, type them yourself.
+
 Run \`jevdrive setup\` once first.`;
 
 const { values, positionals } = parseArgs({
@@ -46,7 +50,7 @@ const { values, positionals } = parseArgs({
 });
 
 const [cmd, arg] = positionals;
-const maxSteps = values["max-steps"] ? Number(values["max-steps"]) : undefined;
+const maxSteps = values["max-steps"] === undefined ? undefined : Number(values["max-steps"]);
 const out = (v: unknown) => console.log(JSON.stringify(v, null, 2));
 
 function parseDuration(s: string): number {

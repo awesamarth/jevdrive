@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { decide, DONE, HANDOFF, JEV_MODEL, type Decision } from "../decide/jev";
 import { CLICK, decideVision, VISION_MODEL } from "../decide/vision";
 import { fingerprint, volatileShapes } from "./progress";
-import { acquireAppLock } from "./lock";
+import { acquireAppLock, acquireRunLock } from "./lock";
 import { NativeSurface } from "../surface/native";
 import { BrowserSurface } from "../surface/browser";
 import type { BrowserMode, Observation, Surface, SurfaceRef } from "../surface/types";
@@ -25,6 +25,7 @@ export type StopReason =
   | "no_progress" // actions stopped changing the window, or it cycled back to an earlier state
   | "step_budget"
   | "action_failed"
+  | "secret_entered" // caller-only continuation; do not read the current UI into a model
   | "stopped" // the caller asked to stop
   | "error";
 
@@ -71,6 +72,8 @@ export interface RunRecord {
   snapshot_id?: string;
   top_candidates: TopCandidate[];
   screenshot?: string;
+  /** Secret input was attempted. This run cannot resume through the model. */
+  secret_entry?: true;
   /** What the window shows at the end (native: visible text; browser: page title, URL, headings). */
   final_view?: string[];
   totals: { steps: number; jev_ms: number; cua_ms: number; wall_ms: number; input_tokens: number; cost_usd: number };
@@ -81,11 +84,22 @@ export interface RunRecord {
 
 export const DEFAULT_OPTIONS: RunOptions = { maxSteps: 12, minConfidence: 0.35, vision: "auto" };
 
+export function resolveRunOptions(overrides?: Partial<RunOptions>, previous?: Partial<RunOptions>): RunOptions {
+  const maxSteps = overrides?.maxSteps ?? previous?.maxSteps ?? DEFAULT_OPTIONS.maxSteps;
+  if (!Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > 50) throw new Error("max steps must be an integer from 1 to 50");
+  return {
+    maxSteps,
+    minConfidence: overrides?.minConfidence ?? previous?.minConfidence ?? DEFAULT_OPTIONS.minConfidence,
+    vision: overrides?.vision ?? previous?.vision ?? DEFAULT_OPTIONS.vision,
+  };
+}
+
 export function runsDir(): string {
   return process.env.JEVDRIVE_RUNS_DIR ?? join(homedir(), ".jevdrive", "runs");
 }
 
-const locksDir = () => join(runsDir(), "..", "locks");
+// Different log directories still drive the same desktop and must see the same locks.
+const locksDir = () => join(homedir(), ".jevdrive", "locks");
 
 /** Delete finished runs older than `olderThanMs`. Running runs are kept. */
 export async function cleanRuns(olderThanMs: number): Promise<{ removed: string[]; kept: number }> {
@@ -158,6 +172,7 @@ export async function startRun(input: StartInput): Promise<RunRecord> {
   const browserMode: BrowserMode | undefined =
     input.browser ?? (input.url ? "isolated" : resolveBrowser(input.app) ? "mine" : undefined);
   if (!browserMode && !input.app) throw new Error("give an app (native runs) or a url / browser mode (browser runs)");
+  const options = resolveRunOptions(input.options);
 
   const runId = `${new Date().toISOString().replace(/[:.]/g, "-")}-${Math.random().toString(36).slice(2, 6)}`;
   const runDir = runDirOf(runId);
@@ -170,7 +185,7 @@ export async function startRun(input: StartInput): Promise<RunRecord> {
     app: browserMode ? (resolveBrowser(input.app)?.name ?? input.app ?? "browser") : input.app!,
     window_hint: input.window,
     status: "running",
-    options: { ...DEFAULT_OPTIONS, ...input.options },
+    options,
     history: [],
     steps: [],
     top_candidates: [],
@@ -179,12 +194,15 @@ export async function startRun(input: StartInput): Promise<RunRecord> {
     updated_at: now,
     run_dir: runDir,
   };
-  await save(r);
-  return drive(r, async () =>
-    browserMode
-      ? BrowserSurface.open(browserMode, { url: input.url, windowTitle: input.window, browser: input.app })
-      : NativeSurface.open(input.app!, input.window),
-  );
+  const releaseRun = await acquireRunLock(locksDir(), runId);
+  try {
+    await save(r);
+    return await drive(r, async (claim) =>
+      browserMode
+        ? BrowserSurface.open(browserMode, { url: input.url, windowTitle: input.window, browser: input.app, claim })
+        : NativeSurface.open(input.app!, input.window),
+    );
+  } finally { await releaseRun(); }
 }
 
 export interface TypeInput {
@@ -193,7 +211,7 @@ export interface TypeInput {
   field?: string;
   /** Press Enter after typing. */
   submit?: boolean;
-  /** Keep the text out of run logs and out of what Jev sees (passwords, codes). */
+  /** Type only, then hand off permanently without a model read or screenshot of the result. */
   secret?: boolean;
 }
 
@@ -202,46 +220,60 @@ export async function resumeRun(
   opts: { guidance?: string; type?: TypeInput } = {},
   options?: Partial<RunOptions>,
 ): Promise<RunRecord> {
-  const r = await loadRun(runId);
-  if (r.status === "running") throw new Error(`run ${runId} is still running`);
-  if (r.status === "done") throw new Error(`run ${runId} is already done; start a new run_task for a new goal`);
-  r.status = "running";
-  r.reason = undefined;
-  r.error = undefined;
-  r.options = { ...r.options, ...options };
-  await Bun.file(join(r.run_dir, "STOP")).delete().catch(() => {});
-  await save(r);
+  runDirOf(runId); // validate before using the ID in a lock name
+  const releaseRun = await acquireRunLock(locksDir(), runId);
+  try {
+    const r = await loadRun(runId);
+    if (r.secret_entry) throw new Error("this run attempted secret input; clear any sensitive content from the UI before starting a new run");
+    if (r.status === "running") throw new Error(`run ${runId} is still running`);
+    if (r.status === "done") throw new Error(`run ${runId} is already done; start a new run_task for a new goal`);
+    r.options = resolveRunOptions(options, r.options);
+    r.status = "running";
+    r.reason = undefined;
+    r.error = undefined;
+    await Bun.file(join(r.run_dir, "STOP")).delete().catch(() => {});
+    await save(r);
 
-  return drive(r, async () => {
-    let s = live.get(r.run_id);
-    if (s && !(await s.alive())) s = undefined;
-    if (!s) {
+    return await drive(r, async (claim) => {
+      let s = live.get(r.run_id);
+      if (s && !(await s.alive())) s = undefined;
+      if (s) return s;
       if (!r.surface) throw new Error("this run never opened a window; start a new run_task");
-      if (r.surface.kind === "native") s = await NativeSurface.reopen(r.surface, r.window_hint);
-      else {
-        const re = await BrowserSurface.reopen(r.surface);
-        s = re.surface;
-        if (re.note) r.history.push(`(${re.note})`);
+      if (r.surface.kind === "native") return NativeSurface.reopen(r.surface, r.window_hint, !!opts.type);
+      if (opts.type && r.surface.mode === "isolated") throw new Error("the original tab is gone; refusing to type into a fresh isolated tab");
+      const re = await BrowserSurface.reopen(r.surface, claim);
+      if (re.note) r.history.push(`(${re.note})`);
+      return re.surface;
+    }, async (s) => {
+      if (opts.type) {
+        if (opts.type.secret) {
+          // Mark before even reading the field. A failed/partial type must not expose the result.
+          r.secret_entry = true;
+          r.final_view = undefined;
+          r.top_candidates = [];
+          r.screenshot = undefined;
+          await save(r);
+        }
+        await s.observe(); // fresh field refs, under the app lock, not sent to Jev here
+        if (existsSync(join(r.run_dir, "STOP"))) return "stopped";
+        if (opts.type.secret) {
+          await s.type(opts.type.text, opts.type);
+          r.history.push(`the calling agent entered hidden text${opts.type.submit ? " and requested Enter" : ""}`);
+          return "secret_entered";
+        }
+        const where = await s.type(opts.type.text, opts.type);
+        r.history.push(`the calling agent typed ${JSON.stringify(opts.type.text)} into ${where}${opts.type.submit ? " and pressed Enter" : ""}`);
       }
-    }
-    if (opts.type) {
-      await s.observe(); // fresh refs for the field lookup
-      const where = await s.type(opts.type.text, opts.type);
-      const what = opts.type.secret ? "hidden text" : JSON.stringify(opts.type.text);
-      r.history.push(`the calling agent typed ${what} into ${where}${opts.type.submit ? " and pressed Enter" : ""}`);
-    }
-    r.history.push(
-      opts.guidance
-        ? `the calling agent says: ${opts.guidance}`
-        : opts.type
-          ? "the calling agent handed control back"
-          : "the calling agent took over, then handed control back",
-    );
-    return s;
-  });
+      r.history.push(opts.guidance ? `the calling agent says: ${opts.guidance}` : "the calling agent handed control back");
+    });
+  } finally { await releaseRun(); }
 }
 
-async function drive(r: RunRecord, open: () => Promise<Surface>): Promise<RunRecord> {
+async function drive(
+  r: RunRecord,
+  open: (claim: (pid: number) => Promise<void>) => Promise<Surface>,
+  prepare?: (surface: Surface) => Promise<"stopped" | "secret_entered" | void>,
+): Promise<RunRecord> {
   const started = performance.now();
   const log = (obj: unknown) => appendFile(join(r.run_dir, "steps.jsonl"), JSON.stringify(obj) + "\n");
   const recent: string[] = []; // fingerprints seen in this drive, for cycle detection
@@ -254,30 +286,49 @@ async function drive(r: RunRecord, open: () => Promise<Surface>): Promise<RunRec
   const visionPrev: { png?: Uint8Array; retried?: boolean } = {}; // screenshot before the last vision click
   let retriedStale = false; // one fresh read + new decision per click when the element token went stale
 
+  let claimedPid: number | undefined;
+  const claim = async (pid: number) => {
+    if (!Number.isSafeInteger(pid) || pid < 1) throw new Error("could not prove the target app process");
+    if (claimedPid === pid) return;
+    if (claimedPid !== undefined) throw new Error("target app process changed during setup");
+    release = await acquireAppLock(locksDir(), pid, r.run_id);
+    claimedPid = pid;
+  };
+
   const finish = async (status: RunStatus, reason: StopReason, error?: string): Promise<RunRecord> => {
-    r.status = status;
-    r.reason = reason;
-    r.error = error;
-    r.totals.wall_ms = Math.round(r.totals.wall_ms + performance.now() - started);
-    r.totals.jev_ms = Math.round(r.totals.jev_ms);
-    r.totals.cua_ms = Math.round(r.totals.cua_ms);
-    if (surface) r.surface = surface.ref();
-    if (lastObs) r.final_view = finalView(lastObs);
-    if ((status === "handoff" || status === "error") && surface) {
-      r.screenshot = await surface.screenshot(join(r.run_dir, `step-${r.totals.steps}.png`));
-    }
-    await save(r);
-    await release?.();
-    return r;
+    try {
+      r.status = status;
+      r.reason = reason;
+      r.error = r.secret_entry && error ? "secret entry failed; check the field yourself before starting a new run" : error;
+      r.totals.wall_ms = Math.round(r.totals.wall_ms + performance.now() - started);
+      r.totals.jev_ms = Math.round(r.totals.jev_ms);
+      r.totals.cua_ms = Math.round(r.totals.cua_ms);
+      if (surface && release) r.surface = surface.ref();
+      if (r.secret_entry) live.delete(r.run_id);
+      else {
+        if (lastObs) r.final_view = finalView(lastObs);
+        if ((status === "handoff" || status === "error") && surface && release) {
+          r.screenshot = await surface.screenshot(join(r.run_dir, `step-${r.totals.steps}.png`));
+        }
+      }
+      await save(r);
+      return r;
+    } finally { await release?.(); }
   };
 
   try {
     let t = performance.now();
-    surface = await open();
+    surface = await open(claim);
+    await claim(surface.pid);
     surface.setGoal?.(r.goal);
     live.set(r.run_id, surface);
     r.surface = surface.ref();
-    release = await acquireAppLock(locksDir(), surface.pid, r.run_id);
+    if (existsSync(join(r.run_dir, "STOP"))) return finish("stopped", "stopped");
+    const prepared = await prepare?.(surface);
+    if (prepared) {
+      r.totals.cua_ms += performance.now() - t;
+      return prepared === "stopped" ? finish("stopped", "stopped") : finish("handoff", "secret_entered");
+    }
     let obs: Observation = await surface.observe();
     if (surface.kind === "native") {
       // Only native windows take a second sample to identify self-changing AX rows.
@@ -480,6 +531,7 @@ const NEXT: Record<StopReason, string> = {
   no_progress: `Actions stopped changing the window or it went in a cycle. ${ACT_YOURSELF}`,
   step_budget: "The step budget ran out. Call resume to continue, or narrow the goal.",
   action_failed: `Cua Driver could not perform the chosen action. ${ACT_YOURSELF}`,
+  secret_entered: "Automation stopped for secret input. Check the field yourself and clear any sensitive content from the UI before starting a new run. This run cannot resume.",
   stopped: "The run was stopped on request. Call resume to continue.",
   error: "Something failed (see error). Fix it, then call resume.",
 };
@@ -504,7 +556,7 @@ export function summarize(r: RunRecord) {
     status: r.status,
     reason: r.reason,
     ...(r.error ? { error: r.error } : {}),
-    next: r.reason ? NEXT[r.reason] : "Run in progress; call status again.",
+    next: r.secret_entry ? NEXT.secret_entered : r.reason ? NEXT[r.reason] : "Run in progress; call status again.",
     goal: r.goal,
     app: r.app,
     surface: r.surface,

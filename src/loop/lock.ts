@@ -1,6 +1,5 @@
-// One run per target app at a time: two runs clicking in the same app would clobber each other.
-// Lock files live next to the runs, keyed by the app's pid, so CLI and MCP processes see each other.
-import { mkdir, unlink } from "node:fs/promises";
+// Exclusive locks for target apps and run records, shared across CLI and MCP processes.
+import { mkdir, open, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
 interface LockInfo {
@@ -8,28 +7,49 @@ interface LockInfo {
   owner_pid: number;
 }
 
-const alive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
+const errorCode = (e: unknown) => (e as NodeJS.ErrnoException | undefined)?.code;
+const ownerExited = (pid: number) => {
+  if (!Number.isSafeInteger(pid) || pid < 1) return false;
+  try { process.kill(pid, 0); return false; }
+  catch (e) { return errorCode(e) === "ESRCH"; }
 };
 
-export async function acquireAppLock(locksDir: string, appPid: number, runId: string): Promise<() => Promise<void>> {
-  await mkdir(locksDir, { recursive: true });
-  const path = join(locksDir, `app-${appPid}.json`);
-  const file = Bun.file(path);
-  if (await file.exists()) {
-    const held: LockInfo = await file.json().catch(() => ({ run_id: "?", owner_pid: 0 }));
-    if (held.run_id !== runId && alive(held.owner_pid)) {
-      throw new Error(`this app is busy with run ${held.run_id}; wait for it, or call stop on it first`);
+async function acquire(locksDir: string, key: string, runId: string, subject: string): Promise<() => Promise<void>> {
+  await mkdir(locksDir, { recursive: true, mode: 0o700 });
+  const path = join(locksDir, `${key}.json`);
+  let handle;
+  try {
+    // O_EXCL claims the file atomically, even across processes. Busy includes a same-run contender.
+    handle = await open(path, "wx", 0o600);
+  } catch (e) {
+    if (errorCode(e) !== "EEXIST") throw e;
+    const held: LockInfo | undefined = await Bun.file(path).json().catch(() => undefined);
+    // Do not unlink on contention: another process could have claimed the name since we read it.
+    if (held && ownerExited(held.owner_pid)) {
+      throw new Error(`${subject} has a stale lock from an exited process. With all jevdrive controllers stopped, remove ${path} and try again.`);
     }
+    throw new Error(`${subject} is busy${held?.run_id ? ` with run ${held.run_id}` : ""}; wait for it, or call stop on it first`);
   }
-  await Bun.write(path, JSON.stringify({ run_id: runId, owner_pid: process.pid } satisfies LockInfo));
+  try {
+    await handle.writeFile(JSON.stringify({ run_id: runId, owner_pid: process.pid } satisfies LockInfo));
+  } catch (e) {
+    await unlink(path).catch(() => {});
+    throw e;
+  } finally {
+    await handle.close().catch(() => {});
+  }
+  let released = false;
   return async () => {
-    const now: LockInfo | undefined = await Bun.file(path).json().catch(() => undefined);
-    if (now?.run_id === runId) await unlink(path).catch(() => {});
+    if (released) return;
+    released = true;
+    await unlink(path).catch(() => {});
   };
+}
+
+export function acquireAppLock(dir: string, appPid: number, runId: string) {
+  return acquire(dir, `app-${appPid}`, runId, "this app");
+}
+
+export function acquireRunLock(dir: string, runId: string) {
+  return acquire(dir, `run-${runId}`, runId, "this run");
 }

@@ -66,7 +66,7 @@ export class BrowserSurface implements Surface {
   /** Open (or attach to) a browser and optionally go to `url`. */
   static async open(
     mode: BrowserMode,
-    opts: { url?: string; windowTitle?: string; browser?: string } = {},
+    opts: { url?: string; windowTitle?: string; browser?: string; claim?: (pid: number) => Promise<void> } = {},
   ): Promise<BrowserSurface> {
     const named = resolveBrowser(opts.browser);
     if (opts.browser && !named) {
@@ -86,32 +86,32 @@ export class BrowserSurface implements Surface {
         ...(running ? { pid: running } : {}),
       });
       pid = prep.prepared_pid;
+      await opts.claim?.(pid);
       app = named ?? (await appOfPid(pid)) ?? CHROMIUM_BROWSERS[0]!;
     } else {
       app = named ?? (await frontmostRunningBrowser()) ?? CHROMIUM_BROWSERS[0]!;
-      // With a url: open it in a new tab of the user's browser (macOS `open` behaviour), so the
-      // tab they were on is left alone; the new tab becomes the active one we bind.
-      const launched = await cua.call("launch_app", { bundle_id: app.bundleId, ...(opts.url ? { urls: [opts.url] } : {}) });
+      // Identify and claim the process before opening a new tab in it.
+      const launchArgs = { bundle_id: app.bundleId };
+      const launched = await cua.call("launch_app", launchArgs);
       pid = launched.pid;
+      await opts.claim?.(pid);
+      if (opts.url) {
+        const opened = await cua.call("launch_app", { ...launchArgs, urls: [opts.url] });
+        if (opened.pid !== pid) throw new Error("the browser process changed while opening the requested tab; start again");
+      }
     }
-    const { win, tab } = await attach(pid, mode, opts.windowTitle, undefined, app.name, mode === "mine" ? opts.url : undefined);
+    const { win, tab } = await attach(pid, mode, opts.windowTitle, app.name, mode === "mine" ? opts.url : undefined);
     const s = new BrowserSurface(app, mode, pid, win.window_id, tab, { width: win.bounds?.width ?? 1200, height: win.bounds?.height ?? 800 });
     if (opts.url && mode === "isolated") await s.navigate(opts.url);
     return s;
   }
 
-  /** From another process: reattach to the user's browser, or start a fresh isolated one at the last URL. */
-  static async reopen(ref: Extract<SurfaceRef, { kind: "browser" }>): Promise<{ surface: BrowserSurface; note?: string }> {
-    const app = resolveBrowser(ref.browser) ?? CHROMIUM_BROWSERS[0]!;
+  /** Browser capabilities are session-scoped. Never replace an existing-profile tab by guessing. */
+  static async reopen(ref: Extract<SurfaceRef, { kind: "browser" }>, claim?: (pid: number) => Promise<void>): Promise<{ surface: BrowserSurface; note?: string }> {
     if (ref.mode === "mine") {
-      try {
-        const { win, tab } = await attach(ref.pid, "mine", undefined, ref.window_id, app.name);
-        return { surface: new BrowserSurface(app, "mine", ref.pid, win.window_id, tab, win.bounds ?? { width: 1200, height: 800 }) };
-      } catch {
-        return { surface: await BrowserSurface.open("mine", { url: ref.url, browser: app.bundleId }), note: "the browser tab was reopened" };
-      }
+      throw new Error("the original browser tab binding expired or belongs to another process; select the intended tab and start a new run");
     }
-    const surface = await BrowserSurface.open("isolated", { url: ref.url, browser: ref.browser });
+    const surface = await BrowserSurface.open("isolated", { url: ref.url, browser: ref.browser, claim });
     return {
       surface,
       note: `the isolated browser had closed, so a fresh one was opened at ${ref.url ?? "a blank page"}; anything typed earlier is gone`,
@@ -353,8 +353,8 @@ export class BrowserSurface implements Surface {
 
   async alive(): Promise<boolean> {
     try {
-      await cua.call("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2", query: "__jevdrive_ping__" });
-      return true;
+      const snap = await cua.call<BrowserSnapshot>("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2", query: "__jevdrive_ping__" });
+      return snap.status === "ok";
     } catch {
       return false;
     }
@@ -373,10 +373,10 @@ export class BrowserSurface implements Surface {
   }
 }
 
-async function waitForWindow(pid: number, title?: string, windowId?: number): Promise<any> {
+async function waitForWindow(pid: number, title?: string): Promise<any> {
   for (let i = 0; i < 30; i++) {
     const { windows } = await cua.call<{ windows: any[] }>("list_windows", { pid });
-    const w = windowId ? windows.find((x) => x.window_id === windowId) : cua.pickWindow(windows, title?.toLowerCase());
+    const w = cua.pickWindow(windows, title?.toLowerCase());
     if (w) return w;
     await Bun.sleep(250);
   }
@@ -392,23 +392,24 @@ async function attach(
   pid: number,
   mode: BrowserMode,
   title?: string,
-  windowId?: number,
   browserName = "browser",
   /** Bind the tab showing this URL (a tab we just opened), not whatever tab was active before. */
   wantUrl?: string,
 ): Promise<{ win: any; tab: Tab }> {
   let prepared = false;
   for (let i = 0; ; i++) {
-    const win = await waitForWindow(pid, title, windowId);
+    const win = await waitForWindow(pid, title);
     try {
-      const b = await cua.call("get_browser_state", { pid, window_id: win.window_id });
+      const b = await cua.call<{
+        status: string;
+        mutation_allowed?: boolean;
+        target_id?: string;
+        tabs?: { tab_id: string; url?: string; active?: boolean | null }[];
+      }>("get_browser_state", { pid, window_id: win.window_id });
       if (b.status !== "ok" || !b.mutation_allowed) throw new CuaError("get_browser_state", b);
-      const tabs: any[] = b.tabs ?? [];
-      const tab = wantUrl
-        ? tabs.find((t) => sameUrl(t.url, wantUrl))
-        : (tabs.find((t) => t.active === true) ?? tabs[0]);
-      if (!tab) {
-        throw new Error(wantUrl ? `no tab showing ${wantUrl} yet (tabs: ${tabs.map((t) => t.url).join(", ")})` : `the ${browserName} window has no tab`);
+      const tab = selectBrowserTab(b.tabs ?? [], wantUrl);
+      if (!b.target_id || !tab?.tab_id) {
+        throw new Error(wantUrl ? "the requested URL does not identify a unique tab" : `could not prove which ${browserName} tab is selected`);
       }
       return { win, tab: { target_id: b.target_id, tab_id: tab.tab_id } };
     } catch (e) {
@@ -467,8 +468,15 @@ async function appOfPid(pid: number): Promise<BrowserApp | undefined> {
   return CHROMIUM_BROWSERS.find((b) => b.name === name);
 }
 
-/** Same page, ignoring scheme, "www.", a trailing slash and the fragment (redirects like http→https). */
-function sameUrl(a: string | undefined, b: string): boolean {
-  const norm = (u: string) => u.trim().replace(/#.*$/, "").replace(/^https?:\/\//, "").replace(/^www\./, "").replace(/\/$/, "").toLowerCase();
-  return !!a && (norm(a) === norm(b) || norm(a).startsWith(norm(b)));
+const canonicalUrl = (url?: string) => {
+  if (!url) return undefined;
+  try { return new URL(url).href; }
+  catch { return undefined; }
+};
+
+/** No first-tab fallback when the driver cannot prove selection, and no URL prefix matches. */
+export function selectBrowserTab<T extends { url?: string; active?: boolean | null }>(tabs: readonly T[], wantUrl?: string): T | undefined {
+  const want = canonicalUrl(wantUrl);
+  const matches = wantUrl ? (want ? tabs.filter((t) => canonicalUrl(t.url) === want) : []) : tabs.filter((t) => t.active === true);
+  return matches.length === 1 ? matches[0] : undefined;
 }

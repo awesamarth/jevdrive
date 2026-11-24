@@ -39,7 +39,7 @@ resume {"run_id": "...", "type": {"text": "Ada Lovelace", "field": "Search Wikip
 
 - `field`: the field's name as shown on screen; omit it when there is one field or the right one is focused.
 - `submit: true` presses Enter after typing.
-- `secret: true` for passwords and codes: the text stays out of logs and out of what Jev sees. Ask the user for secrets; never guess them.
+- Prefer asking the user to enter passwords directly. `secret: true` types then hands off permanently: jevdrive does not send the result to Jev or save a screenshot of it. Clear the sensitive UI before starting a new run. CLI arguments can still appear in shell history or process listings.
 - `guidance`: a short note for Jev ("the results are open; pick the official site").
 
 CLI: `jevdrive resume <run_id> --type "Ada Lovelace" --field "Search Wikipedia" --submit`.

@@ -17,9 +17,10 @@ export class NativeSurface implements Surface {
   }
 
   /** Reattach to a persisted window, or reopen the app if that window is gone. */
-  static async reopen(ref: Extract<SurfaceRef, { kind: "native" }>, windowTitle?: string): Promise<NativeSurface> {
+  static async reopen(ref: Extract<SurfaceRef, { kind: "native" }>, windowTitle?: string, requireOriginal = false): Promise<NativeSurface> {
     const win: cua.WindowRef = { pid: ref.pid, window_id: ref.window_id, app_name: ref.app, title: ref.title };
     if (await cua.windowExists(win)) return new NativeSurface(ref.app, win);
+    if (requireOriginal) throw new Error("the original window is gone; refusing to type into a replacement");
     return NativeSurface.open(ref.app, windowTitle);
   }
 
