@@ -1,7 +1,9 @@
 import { NEAR_VIEWPORT, type PageLinkRef } from "./link-search";
 
 interface ContentRef {
+  ref?: string;
   role: string;
+  name?: string | null;
   visibility?: string;
 }
 

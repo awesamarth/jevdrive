@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { matchPageLink, linkSearchLabels, type PageLinkRef } from "../src/surface/link-search";
+import { matchPageLink, matchPageSection, linkSearchLabels, scopedLinkGoal, type PageLinkRef } from "../src/surface/link-search";
 
 const link: PageLinkRef = { ref: "p1:0", name: "abacus", role: "link", actions: ["click"], visibility: "offscreen" };
 
@@ -11,6 +11,20 @@ test("prioritizes explicitly quoted labels, strips command words, and deduplicat
   expect(linkSearchLabels(`Open Account Settings, then follow ‘billing history’ and "BILLING HISTORY".`)).toEqual(["billing history", "Account Settings"]);
   expect(linkSearchLabels("Follow 'user guide' without loading https://example.com/Foo.")).toEqual(["user guide"]);
   expect(linkSearchLabels("scroll down to read more")).toEqual([]);
+});
+
+test("scope comes from one explicit link-and-section instruction, not from incidental text", () => {
+  expect(scopedLinkGoal('Start on Wikipedia. Follow the “Abacus” link in the section “Precursors to the electronic calculator”.')).toEqual({ label: "Abacus", section: "Precursors to the electronic calculator" });
+  expect(scopedLinkGoal('Follow "Abacus". The section is called "History".')).toBeUndefined();
+  expect(scopedLinkGoal('Do not click "Abacus" in section "History".')).toBeUndefined();
+  expect(scopedLinkGoal('Open "Abacus" in section "History". Open "Calculator" in section "Tools".')).toBeUndefined();
+});
+
+test("matches only rendered section containers by exact name and preserves ambiguity", () => {
+  const section = { role: "region", name: "History", visibility: "offscreen", ref: "p1:r0" };
+  expect(matchPageSection([section, { ...section, role: "heading" }, { ...section, name: "Recent History" }], " history ")).toEqual(["p1:r0"]);
+  expect(matchPageSection([section, { ...section, ref: "p1:r1" }], "History")).toEqual(["p1:r0", "p1:r1"]);
+  expect(matchPageSection([{ ...section, visibility: "css_hidden" }], "History")).toEqual([]);
 });
 
 test("distinguishes a unique exact match from zero or multiple matches", () => {

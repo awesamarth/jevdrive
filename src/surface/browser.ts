@@ -15,7 +15,7 @@ import type { Candidate } from "../candidates/tree";
 import { SCROLL_OPTIONS, type ActOutcome, type BrowserMode, type Observation, type Surface, type SurfaceRef } from "./types";
 import { CHROMIUM_BROWSERS, frontmostRunningBrowser, resolveBrowser, type BrowserApp } from "./browsers";
 import { clickViewChanged, usableBrowserSnapshot, type BrowserSnapshot } from "./browser-readiness";
-import { matchPageLink, linkLabelKey, linkSearchLabels, NEAR_VIEWPORT, type PageLinkRef } from "./link-search";
+import { matchPageLink, matchPageSection, linkLabelKey, linkSearchLabels, scopedLinkGoal, NEAR_VIEWPORT, type PageLinkRef } from "./link-search";
 
 const SCROLL_PX = 600;
 const MAX_TEXT_CHARS = 60_000; // keeps state well under Jev's 32k-token limit
@@ -41,6 +41,7 @@ export class BrowserSurface implements Surface {
   private page: { title?: string; url?: string } = {};
   private goal?: string;
   private lookupLabels: string[] = [];
+  private scopedLink?: ReturnType<typeof scopedLinkGoal>;
   private readonly linkLookups = new Map<string, { label: string; missedOutline?: string }>();
   /** Screens scrolled down from the top of the current page (we track it; Cua does not report it). */
   private screensDown = 0;
@@ -124,7 +125,9 @@ export class BrowserSurface implements Surface {
   setGoal(goal: string): void {
     if (this.goal === goal) return;
     this.goal = goal;
-    this.lookupLabels = process.env.JEVDRIVE_BROWSER_FIND === "0" ? [] : linkSearchLabels(goal);
+    const lookupEnabled = process.env.JEVDRIVE_BROWSER_FIND !== "0";
+    this.scopedLink = lookupEnabled ? scopedLinkGoal(goal) : undefined;
+    this.lookupLabels = this.scopedLink ? [this.scopedLink.label] : lookupEnabled ? linkSearchLabels(goal) : [];
     this.linkLookups.clear();
   }
 
@@ -186,6 +189,8 @@ export class BrowserSurface implements Surface {
     for (const r of this.refs) {
       if (!clickable(r) || !NEAR_VIEWPORT.has(r.visibility ?? "")) continue;
       const label = clean(r.name!);
+      // An unscoped exact-name link is not interchangeable with an explicitly scoped one.
+      if (r.role === "link" && this.scopedLink && linkLabelKey(r.name!) === linkLabelKey(this.scopedLink.label)) continue;
       let id = `${r.role}:${label}`;
       const n = seen.get(id) ?? 0;
       seen.set(id, n + 1);
@@ -199,9 +204,10 @@ export class BrowserSurface implements Surface {
       for (const label of this.lookupLabels) {
         if (!this.canLookUp(key, label) || nearby.has(linkLabelKey(label)) || linkLabelKey(label) === pageTitle) continue;
         const instruction = this.linkLookups.has(key) ? "The page content changed after the first search; retry once. " : "";
+        const where = this.scopedLink ? ` inside the named section ${JSON.stringify(this.scopedLink.section)}` : " on this page";
         candidates.push({
           id: `find_link:${label}`, label, role: "link", kind: "find_link", index: -1,
-          description: `${instruction}Search this page for the exact link label ${JSON.stringify(label)} and click it only if there is one match. This can reach off-screen links without scrolling or entering a URL. Use it before scrolling if this is the link the goal asks for.`,
+          description: `${instruction}Find the exact link ${JSON.stringify(label)}${where} and click it only if there is one match. This can reach off-screen links without scrolling or entering a URL. Use it before scrolling if this is the link the goal asks for.`,
         });
       }
     }
@@ -266,29 +272,41 @@ export class BrowserSurface implements Surface {
     const attempt: { label: string; missedOutline?: string } = { label };
     this.linkLookups.set(key, attempt); // consume the attempt before querying; only a first clean miss can reopen it
     const refresh = async (message: string): Promise<ActOutcome> => ({ ok: true, message, obs: await this.observe() });
+    const missing = (message: string) => {
+      if (first) attempt.missedOutline = this.lastOutline;
+      return refresh(message);
+    };
+    const readScope = (scope: { query: string } | { scope_ref: string }) =>
+      cua.call<BrowserSnapshot>("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2", ...scope });
+    const complete = (s: BrowserSnapshot, scope: string) => s.status === "ok" && s.snapshot?.scope === scope && s.snapshot.complete === true;
+    const section = this.scopedLink?.section;
     let result: BrowserSnapshot;
     try {
-      result = await cua.call<BrowserSnapshot>("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2", query: label });
+      result = await readScope({ query: section ?? label });
+      if (!complete(result, "query")) return refresh("link lookup was incomplete; no click sent");
+      if (pageKey(result.page?.url) !== key) return refresh("the page changed during link lookup");
+      if (section) {
+        const sections = matchPageSection(result.content_refs ?? [], section);
+        if (!sections.length) return missing("the named section was not found; no click sent");
+        if (sections.length !== 1) return refresh("multiple matching sections found; no click sent");
+        const sectionUrl = result.page?.url;
+        result = await readScope({ scope_ref: sections[0]! });
+        if (!complete(result, "subtree")) return refresh("the section read was incomplete; no click sent");
+        if (result.page?.url !== sectionUrl) return refresh("the page changed during section lookup");
+      }
     } catch (e) {
       if (!(e instanceof CuaError)) throw e;
-      return refresh("page-wide link lookup unavailable");
+      return refresh("link lookup unavailable");
     }
-    if (result.status !== "ok" || result.snapshot?.scope !== "query" || result.snapshot.complete !== true) {
-      return refresh("page-wide link lookup was incomplete; no click sent");
-    }
-    if (pageKey(result.page?.url) !== key) return refresh("the page changed during link lookup");
     const match = matchPageLink(result.refs ?? [], label);
-    if (match.kind === "missing") {
-      if (first) attempt.missedOutline = this.lastOutline;
-      return refresh("no exact actionable link found; viewport controls and scrolling are still available");
-    }
+    if (match.kind === "missing") return missing("no exact actionable link found; viewport controls and scrolling are still available");
     if (match.kind !== "unique") return refresh("multiple exact links found; no click sent");
     // The lookup replaced the previous snapshot. Click only a fresh ref returned by that exact lookup.
     const hit = match.ref;
     await this.clickRef(hit.ref, hit.visibility === "offscreen");
     return {
       ok: true,
-      message: `clicked the unique link${hit.visibility === "offscreen" ? " off-screen" : ""}`,
+      message: `clicked the unique link${section ? ` in section ${JSON.stringify(section)}` : ""}${hit.visibility === "offscreen" ? " off-screen" : ""}`,
       obs: await this.observeAfterClick(),
     };
   }

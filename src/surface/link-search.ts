@@ -7,6 +7,7 @@ const LEADING = new Set([
   "never", "no", "not", "now", "on", "only", "open", "press", "same", "scroll", "search", "select", "show", "start", "the", "then", "url", "use", "verify",
 ]);
 const MAX_HINTS = 4;
+const IN_SECTION = /(?:^|[.!?;\n])\s*(?:please\s+)?(?:follow|click|open)\s+(?:the\s+)?["“]([^"”\n]+)["”](?:\s+(?:hyper)?link)?\s+(?:in|within|under)\s+(?:the\s+)?section\s+["“]([^"”\n]+)["”]/giu;
 
 export const linkLabelKey = (s: string) => s.normalize("NFC").replace(/\s+/gu, " ").trim().toLowerCase();
 
@@ -32,6 +33,22 @@ export function linkSearchLabels(goal: string): string[] {
     add(words.join(" "));
   }
   return [...labels.values()].slice(0, MAX_HINTS);
+}
+
+/** Section scope must come from the caller, not be inferred from the page or from duplicate labels. */
+export function scopedLinkGoal(goal: string): { label: string; section: string } | undefined {
+  const scopes = [...goal.slice(0, 4_000).matchAll(IN_SECTION)];
+  if (scopes.length !== 1) return undefined;
+  const label = scopes[0]![1]!.replace(/\s+/gu, " ").trim();
+  const section = scopes[0]![2]!.replace(/\s+/gu, " ").trim();
+  if (!label || label.length > 80 || !section || section.length > 140 || /:\/\//.test(label + section)) return undefined;
+  return { label, section };
+}
+
+export function matchPageSection(refs: readonly { ref?: string; role: string; name?: string | null; visibility?: string }[], label: string): string[] {
+  const want = linkLabelKey(label);
+  return refs.flatMap((r) => r.ref && (r.role === "region" || r.role === "article" || r.role === "section") &&
+    !!r.name && linkLabelKey(r.name) === want && (NEAR_VIEWPORT.has(r.visibility ?? "") || r.visibility === "offscreen") ? [r.ref] : []);
 }
 
 export interface PageLinkRef {
