@@ -23,3 +23,15 @@ export function usableBrowserSnapshot(snap: BrowserSnapshot): boolean {
   return !!snap.refs?.some(rendered) ||
     (!!snap.outline?.trim() && !!snap.content_refs?.some((r) => r.role !== "rootwebarea" && rendered(r)));
 }
+
+const withoutFocus = (outline = "") => outline.replace(/ \[([^\]\n]+)\]$/gm, (_suffix, attributes: string) => {
+  const kept = attributes.split(",").filter((attr) => !/^focused=(true|false)$/.test(attr.trim()));
+  return kept.length ? ` [${kept.join(",")}]` : "";
+});
+
+/** A click can focus its target before its handler updates the page. Don't end the settle read
+ * on that signal alone. Preserve the actual outline returned to Jev, including focus. */
+export function clickViewChanged(before: BrowserSnapshot, after: BrowserSnapshot): boolean {
+  return before.page?.url !== after.page?.url || before.page?.title !== after.page?.title ||
+    (before.outline !== after.outline && withoutFocus(before.outline) !== withoutFocus(after.outline));
+}

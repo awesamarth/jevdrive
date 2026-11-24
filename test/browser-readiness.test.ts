@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { usableBrowserSnapshot, type BrowserSnapshot } from "../src/surface/browser-readiness";
+import { clickViewChanged, usableBrowserSnapshot, type BrowserSnapshot } from "../src/surface/browser-readiness";
 
 const shell: BrowserSnapshot = {
   status: "ok",
@@ -35,4 +35,18 @@ test("about:blank is a valid empty page, but a refusal is not", () => {
   const blank = { ...shell, page: { url: "about:blank" } };
   expect(usableBrowserSnapshot(blank)).toBe(true);
   expect(usableBrowserSnapshot({ ...blank, status: "refused" })).toBe(false);
+});
+
+test("moving focus alone is not a reason to stop waiting for a click result", () => {
+  const before = { ...shell, outline: '- button "Next" [focusable=true]\n- textbox "Name" [focused=true]' };
+  const after = { ...shell, outline: '- button "Next" [focusable=true,focused=true]\n- textbox "Name"' };
+  expect(clickViewChanged(before, after)).toBe(false);
+});
+
+test("navigation, rendered text and non-focus control state count as visible changes", () => {
+  const before = { ...shell, outline: '- checkbox "Accepted" [checked=false]' };
+  expect(clickViewChanged(before, { ...before, page: { ...shell.page, url: "https://example.com/next" } })).toBe(true);
+  expect(clickViewChanged(before, { ...before, outline: `${before.outline}\n- heading "Receipt confirmed"` })).toBe(true);
+  expect(clickViewChanged(before, { ...before, outline: '- checkbox "Accepted" [checked=true,focused=true]' })).toBe(true);
+  expect(clickViewChanged(before, { ...before, snapshot: { id: "p2" } })).toBe(false);
 });

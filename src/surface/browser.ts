@@ -14,11 +14,13 @@ import { CuaError } from "../driver/cua";
 import type { Candidate } from "../candidates/tree";
 import { SCROLL_OPTIONS, type ActOutcome, type BrowserMode, type Observation, type Surface, type SurfaceRef } from "./types";
 import { CHROMIUM_BROWSERS, frontmostRunningBrowser, resolveBrowser, type BrowserApp } from "./browsers";
-import { usableBrowserSnapshot, type BrowserSnapshot } from "./browser-readiness";
+import { clickViewChanged, usableBrowserSnapshot, type BrowserSnapshot } from "./browser-readiness";
 import { matchPageLink, linkLabelKey, linkSearchLabels, NEAR_VIEWPORT, type PageLinkRef } from "./link-search";
 
 const SCROLL_PX = 600;
 const MAX_TEXT_CHARS = 60_000; // keeps state well under Jev's 32k-token limit
+const EMPTY_PAGE_RETRY_MS = 3_600;
+const UNCHANGED_CLICK_RETRY_MS = 300;
 
 interface Tab {
   target_id: string;
@@ -135,26 +137,32 @@ export class BrowserSurface implements Surface {
     return this.build(await this.read(true));
   }
 
-  /** Read immediately. Retry only if no rendered content has arrived, never just because there
-   * are no clickable controls. After a scroll, do one read with no readiness wait. */
-  private async read(waitReady: boolean): Promise<BrowserSnapshot> {
+  /** Read immediately. After a click, briefly retry an unchanged view; an empty loading shell
+   * gets the longer readiness budget. A scroll does one read with no retry. */
+  private async read(waitReady: boolean, beforeClick?: BrowserSnapshot): Promise<BrowserSnapshot> {
     const snapshot = async () => {
       const snap = await cua.call<BrowserSnapshot>("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2" });
       if (snap.status !== "ok") throw new CuaError("get_browser_state", snap);
       return snap;
     };
-    const deadline = performance.now() + 3_600; // blank/streaming pages must not block indefinitely
+    const started = performance.now();
     let snap = await snapshot();
     if (!waitReady) return snap;
-    let backoff = 100;
-    while (!usableBrowserSnapshot(snap)) {
-      const remaining = deadline - performance.now();
-      if (remaining <= 0) break;
+    let backoff = beforeClick ? 50 : 100;
+    while (true) {
+      const usable = usableBrowserSnapshot(snap);
+      if (usable && (!beforeClick || clickViewChanged(beforeClick, snap))) return snap;
+      const budget = usable ? UNCHANGED_CLICK_RETRY_MS : EMPTY_PAGE_RETRY_MS;
+      const remaining = started + budget - performance.now();
+      if (remaining <= 0) return snap;
       await Bun.sleep(Math.min(backoff, remaining));
       snap = await snapshot();
       backoff = Math.min(backoff * 2, 400);
     }
-    return snap;
+  }
+
+  private async observeAfterClick(): Promise<Observation> {
+    return this.build(await this.read(true, { page: this.page, outline: this.lastOutline }));
   }
 
   /** Turn a snapshot into what Jev sees. Uses the current scroll position / end-of-page state. */
@@ -234,8 +242,7 @@ export class BrowserSurface implements Surface {
     }
     if (c.kind === "find_link") return this.findLink(c.label);
     await this.clickRef(c.ref!);
-    await Bun.sleep(300);
-    return { ok: true, obs: await this.observe() };
+    return { ok: true, obs: await this.observeAfterClick() };
   }
 
   private async clickRef(ref: string, offscreen = false): Promise<void> {
@@ -279,8 +286,11 @@ export class BrowserSurface implements Surface {
     // The lookup replaced the previous snapshot. Click only a fresh ref returned by that exact lookup.
     const hit = match.ref;
     await this.clickRef(hit.ref, hit.visibility === "offscreen");
-    await Bun.sleep(300);
-    return refresh(`clicked the unique link${hit.visibility === "offscreen" ? " off-screen" : ""}`);
+    return {
+      ok: true,
+      message: `clicked the unique link${hit.visibility === "offscreen" ? " off-screen" : ""}`,
+      obs: await this.observeAfterClick(),
+    };
   }
 
   async type(text: string, opts: { field?: string; submit?: boolean }): Promise<string> {
