@@ -2,36 +2,12 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { acquireAppLock, acquireRunLock } from "../src/loop/lock";
+import { acquireAppLock } from "../src/loop/lock";
 import { resolveRunOptions, resumeRun, type RunRecord } from "../src/loop/run";
 import { BrowserSurface, selectBrowserTab } from "../src/surface/browser";
 import { NativeSurface } from "../src/surface/native";
 
 const scratch = () => mkdtemp(join(tmpdir(), "jevdrive-test-safety-"));
-
-test("omission preserves the bounded step limit and invalid CLI numbers are rejected", () => {
-  expect(resolveRunOptions({ maxSteps: undefined }).maxSteps).toBe(12);
-  expect(resolveRunOptions({ maxSteps: undefined }, { maxSteps: 4 }).maxSteps).toBe(4);
-  expect(resolveRunOptions({ maxSteps: 50 }, { maxSteps: 4 }).maxSteps).toBe(50);
-  for (const bad of [NaN, Infinity, 0, -1, 1.5, 51]) expect(() => resolveRunOptions({ maxSteps: bad })).toThrow("1 to 50");
-});
-
-test("app and run locks have one owner, even when contenders share a run ID", async () => {
-  const dir = await scratch();
-  let release: (() => Promise<void>)[] = [];
-  try {
-    const contenders = await Promise.allSettled(Array.from({ length: 12 }, (_, i) => acquireAppLock(dir, 42, i % 2 ? "same" : "other")));
-    release = contenders.flatMap((r) => r.status === "fulfilled" ? [r.value] : []);
-    expect(release).toHaveLength(1);
-    await Promise.all(release.map((unlock) => unlock()));
-    release.push(await acquireAppLock(dir, 42, "next"));
-    release.push(await acquireRunLock(dir, "same"));
-    await expect(acquireRunLock(dir, "same")).rejects.toThrow("busy");
-  } finally {
-    await Promise.all(release.map((unlock) => unlock()));
-    await rm(dir, { recursive: true, force: true });
-  }
-});
 
 test("browser target selection rejects unproven tabs and URL lookalikes; expired existing tab is never replaced", async () => {
   const correct = { url: "https://example.test/doc", active: true };

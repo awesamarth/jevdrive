@@ -4,7 +4,7 @@ import { choice } from "@typesafe-ai/sdk";
 import { createTypeSafeClient } from "../src/decide/client";
 import { buildCandidates, parseTree } from "../src/candidates/tree";
 
-const tree = await Bun.file(new URL("../test/fixtures/calculator.md", import.meta.url)).text(); // display shows "2"
+const tree = await Bun.file(new URL("./fixtures/calculator.md", import.meta.url)).text(); // display shows "2"
 const cands = buildCandidates(parseTree(tree));
 const options: Record<string, string | null> = {};
 for (const c of cands) options[c.id] = null;

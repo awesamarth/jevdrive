@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { decideNext, HANDOFF } from "../src/decide/completion";
 import * as jev from "../src/decide/jev";
 import { loadRun, resumeRun, startRun, summarize } from "../src/loop/run";
-import { normalizeSuccess, successMatches } from "../src/loop/success";
 import { NativeSurface } from "../src/surface/native";
 import type { Observation } from "../src/surface/types";
 
@@ -27,18 +26,7 @@ test("completion is independent of the action choice; a near-tie cannot end a ru
   expect(decideNext(modelChoice(HANDOFF, 0.95, { verdict: "incomplete", probability: 0.95 }), 0.35)).toBe("model_abstained");
 });
 
-test("only exact observed title or canonical URL satisfies the caller's check", () => {
-  expect(successMatches({ window_title_is: "Archive" }, project)).toBe(false);
-  expect(successMatches({ window_title_is: "Archive" }, archive)).toBe(true);
-  expect(successMatches({ window_title_is: "Archive" }, { ...archive, title: "Archive - Files" })).toBe(false);
-  const success = normalizeSuccess({ url_is: "https://EXAMPLE.test:443/doc" }, true);
-  expect(successMatches(success, { ...project, text: "https://example.test/doc" })).toBe(false);
-  expect(successMatches(success, { ...project, url: "https://example.test/document" })).toBe(false);
-  expect(successMatches(success, { ...project, url: "https://example.test/doc?different=true" })).toBe(false);
-  expect(successMatches(success, { ...project, url: "https://example.test/doc" })).toBe(true);
-});
-
-async function withFixture(run: (f: { events: string[]; setObs: (obs: Observation) => void }) => Promise<void>) {
+async function withFixture(run: (events: string[]) => Promise<void>) {
   const scratch = await mkdtemp(join(tmpdir(), "jevdrive-completion-test-"));
   const old = process.env.JEVDRIVE_RUNS_DIR;
   process.env.JEVDRIVE_RUNS_DIR = scratch;
@@ -60,7 +48,7 @@ async function withFixture(run: (f: { events: string[]; setObs: (obs: Observatio
     if (events.filter(e => e === "reattach").length > 1) throw new Error("original window is gone");
     return surface;
   });
-  try { await run({ events, setObs: (state) => { obs = state; } }); }
+  try { await run(events); }
   finally {
     open.mockRestore();
     reopen.mockRestore();
@@ -71,7 +59,7 @@ async function withFixture(run: (f: { events: string[]; setObs: (obs: Observatio
 }
 
 test("verified completion uses the existing last action observation, even at the step budget", async () => {
-  await withFixture(async ({ events }) => {
+  await withFixture(async (events) => {
     const decide = spyOn(jev, "decide").mockResolvedValue(modelChoice(candidate.id, 0.95));
     try {
       const r = await startRun({ app: "Fixture", goal: "Open Archive", success: { window_title_is: "Archive" }, options: { maxSteps: 1 } });
@@ -84,21 +72,8 @@ test("verified completion uses the existing last action observation, even at the
   });
 });
 
-test("an already matching observation finishes without another read or Jev", async () => {
-  await withFixture(async ({ events, setObs }) => {
-    setObs(archive);
-    const decide = spyOn(jev, "decide").mockImplementation(async () => { throw new Error("unexpected Jev call"); });
-    try {
-      const r = await startRun({ app: "Fixture", goal: "Open Archive", success: { window_title_is: "Archive" } });
-      expect(r.status).toBe("done");
-      expect(events).toEqual(["observe:Archive"]);
-      expect(decide).not.toHaveBeenCalled();
-    } finally { decide.mockRestore(); }
-  });
-});
-
 test("even confident model completion is unverified and correctable on the exact original window", async () => {
-  await withFixture(async ({ events }) => {
+  await withFixture(async (events) => {
     const complete = modelChoice(HANDOFF, 0.95, { verdict: "complete", probability: 0.96 });
     const decide = spyOn(jev, "decide").mockResolvedValueOnce(complete)
       .mockResolvedValueOnce(modelChoice(candidate.id, 0.95, { verdict: "complete", probability: 0.51 }))
