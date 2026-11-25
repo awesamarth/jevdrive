@@ -17,7 +17,7 @@ export interface Candidate {
   id: string; // stable across snapshots: role + label (+ ancestor / ordinal when needed)
   label: string;
   role: string;
-  kind: "click" | "open" | "find_link" | "scroll_down" | "scroll_up" | "type"; // open = double-click (Finder items: AXOpen)
+  kind: "click" | "open" | "find_link" | "scroll_down" | "scroll_up" | "type" | "wait"; // open = double-click (Finder items: AXOpen)
   /** kind "type": caller-supplied text (never Jev's), index into the run's inputs, and whether to press Enter. */
   input?: { slot: number; text: string; submit: boolean };
   index: number; // native: row index in the snapshot it was built from (-1 otherwise)

@@ -58,6 +58,13 @@ export interface Surface {
   ref(): SurfaceRef;
 }
 
+/**
+ * How long a page may keep loading (changing by itself) before we act on it anyway: bounds both a
+ * wait Jev chooses and re-deciding while the page changes. A ceiling, not a delay: both end as soon
+ * as the page is seen holding still (a wait ends on the first change).
+ */
+export const PAGE_LOAD_BUDGET_MS = 6_000;
+
 export const SCROLL_OPTIONS: Candidate[] = [
   {
     id: "scroll_down",

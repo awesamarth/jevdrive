@@ -16,10 +16,10 @@ import { describeSuccess, normalizeSuccess, successMatches, type SuccessConditio
 import { acquireAppLock, acquireRunLock } from "./lock";
 import { NativeSurface } from "../surface/native";
 import { BrowserSurface } from "../surface/browser";
-import type { BrowserMode, Observation, Surface, SurfaceRef } from "../surface/types";
+import { PAGE_LOAD_BUDGET_MS, type BrowserMode, type Observation, type Surface, type SurfaceRef } from "../surface/types";
 import type { Candidate } from "../candidates/tree";
 import { resolveBrowser } from "../surface/browsers";
-import { visibleText } from "../candidates/tree";
+import { shortRole, visibleText } from "../candidates/tree";
 
 export type StopReason =
   | "done" // caller's condition matched the current observation
@@ -97,8 +97,6 @@ export interface RunRecord {
   run_dir: string;
 }
 
-/** Decisions discarded per step because the page changed meanwhile; then act on the latest view. */
-const MAX_STALE_DECISIONS = 2;
 
 export const DEFAULT_OPTIONS: RunOptions = { maxSteps: 12, minConfidence: 0.35, vision: "auto" };
 
@@ -430,10 +428,13 @@ async function drive(
         decide({ goal: r.goal, app: surface!.appName, title: o.title, url: o.url, expected, tree: o.text, history: r.history, candidates: o.candidates });
       let d: Decision | undefined;
       let discarded = 0; // decisions overtaken by the page changing on its own, this step
+      const settleBy = performance.now() + PAGE_LOAD_BUDGET_MS;
       let loading = false; // the page was seen changing by itself during this step's decisions
       let view = { ...obs, candidates: [...obs.candidates, ...inputOptions(r, obs)] };
       while (!d) {
-        if (!surface.watch || discarded >= MAX_STALE_DECISIONS) { d = await ask(view); break; }
+        // Re-decide while the page keeps changing, until a decision lands on a view that held still;
+        // past the load budget, act on the latest view (a page that never stops changing).
+        if (!surface.watch || performance.now() >= settleBy) { d = await ask(view); break; }
         const pending = ask(view);
         const moved = await surface.watch(view, pending);
         loading ||= moved !== "same";
@@ -441,7 +442,8 @@ async function drive(
         // New elements alone don't invalidate pressing one Jev saw. They do invalidate a judgment
         // about what is missing: stopping, handing off, or scrolling to look further.
         const chosen = view.candidates.find((c) => c.id === answer.choice);
-        const aboutAbsence = !chosen || chosen.kind === "scroll_down" || chosen.kind === "scroll_up" || decideNext(answer, r.options.minConfidence) !== "act";
+        const aboutAbsence = !chosen || chosen.kind === "scroll_down" || chosen.kind === "scroll_up" || chosen.kind === "wait" ||
+          decideNext(answer, r.options.minConfidence) !== "act";
         if (moved === "same" || (moved === "grew" && !aboutAbsence)) { d = answer; break; }
         // The page changed while Jev was deciding (loading, hydrating): that answer is about a view
         // that is gone. Count its cost, look again, decide again. Bounded for pages that never settle.
@@ -496,6 +498,7 @@ async function drive(
       const label = cand.input ? `typed the caller's text ${JSON.stringify(cand.input.text)} into the field "${cand.label}"${cand.input.submit ? " and pressed Enter" : ""}`
         : cand.kind === "find_link" ? `looked for link "${cand.label}"`
         : cand.kind === "click" ? `pressed "${cand.label}"` : cand.kind === "open" ? `opened "${cand.label}"`
+        : cand.kind === "wait" ? "waited for the page to finish loading"
         : cand.kind === "scroll_down" ? "scrolled down" : "scrolled up";
       const verb = `${label}${cand.kind === "find_link" && act.message ? `: ${act.message}` : ""}`;
       if (!act.ok && act.retryable && !retriedStale) {
@@ -515,6 +518,7 @@ async function drive(
 
       const oldTitle = obs.title;
       const oldUrl = obs.url;
+      const before = obs;
       obs = act.obs;
       lastObs = obs;
       retriedStale = false;
@@ -522,13 +526,18 @@ async function drive(
       const titleChanged = !!obs.title && obs.title !== oldTitle;
       entry.changed = titleChanged || next !== fp;
       const unchanged = cand.kind === "scroll_down" || cand.kind === "scroll_up"
-        ? " (nothing changed: already at the end in that direction)" : " (nothing visibly changed)";
-      const transition = titleChanged ? ` (window title changed from ${JSON.stringify(oldTitle)} to ${JSON.stringify(obs.title)})` : "";
+        ? " (nothing changed: already at the end in that direction)"
+        : cand.kind === "wait" ? " (the page did not change; waiting here is no longer offered)" : " (nothing visibly changed)";
+      // Without a navigation, say what actually changed. A press that a not-yet-ready page ignored can
+      // still be followed by the page's own changes, so "something changed" proves nothing; the elements
+      // that came and went let Jev judge whether this action did what it should.
+      const transition = titleChanged ? ` (window title changed from ${JSON.stringify(oldTitle)} to ${JSON.stringify(obs.title)})`
+        : surface.kind === "browser" && obs.url === oldUrl && cand.kind !== "scroll_down" && cand.kind !== "scroll_up" ? describeChange(before, obs) : "";
       // A page still changing by itself (loading, hydrating) can drop a press, and its own changes
       // then look like the press's effect. Say so, so Jev doesn't count it as done. A navigation
       // (new URL or title) is its own evidence.
       const unsure = loading && entry.changed && !titleChanged && obs.url === oldUrl &&
-        cand.kind !== "scroll_down" && cand.kind !== "scroll_up"
+        cand.kind !== "scroll_down" && cand.kind !== "scroll_up" && cand.kind !== "wait"
         ? " (the page was still loading and changing by itself, so it is unclear whether this took effect)" : "";
       r.history.push(`${verb}${entry.changed ? transition + unsure : unchanged}`);
       await record();
@@ -542,6 +551,24 @@ async function drive(
   } catch (e) {
     return finish("error", "error", e instanceof Error ? e.message : String(e));
   }
+}
+
+/** Elements and text fields that appeared / disappeared between two views of the same page, briefly. */
+export function describeChange(before: Observation, after: Observation, show = 3): string {
+  const names = (o: Observation) => {
+    const m = new Map<string, number>();
+    const add = (k: string) => m.set(k, (m.get(k) ?? 0) + 1);
+    for (const c of o.candidates) if (c.kind === "click" || c.kind === "open") add(`${shortRole(c.role)} ${JSON.stringify(c.label)}`);
+    for (const f of o.fields ?? []) add(`text field ${JSON.stringify(f)}`);
+    return m;
+  };
+  const a = names(before), b = names(after);
+  const diff = (x: Map<string, number>, y: Map<string, number>) =>
+    [...x].flatMap(([k, n]) => Array<string>(Math.max(0, n - (y.get(k) ?? 0))).fill(k));
+  const list = (xs: string[]) => xs.slice(0, show).join(", ") + (xs.length > show ? ` and ${xs.length - show} more` : "");
+  const added = diff(b, a), gone = diff(a, b);
+  if (!added.length && !gone.length) return " (the page changed, but no element appeared or disappeared)";
+  return ` (${added.length ? `appeared: ${list(added)}` : "nothing new appeared"}; ${gone.length ? `gone: ${list(gone)}` : "nothing disappeared"})`;
 }
 
 /**

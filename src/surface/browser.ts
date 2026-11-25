@@ -12,7 +12,7 @@
 import * as cua from "../driver/cua";
 import { CuaError } from "../driver/cua";
 import type { Candidate } from "../candidates/tree";
-import { SCROLL_OPTIONS, type ActOutcome, type BrowserMode, type Observation, type Surface, type SurfaceRef } from "./types";
+import { PAGE_LOAD_BUDGET_MS, SCROLL_OPTIONS, type ActOutcome, type BrowserMode, type Observation, type Surface, type SurfaceRef } from "./types";
 import { CHROMIUM_BROWSERS, frontmostRunningBrowser, resolveBrowser, type BrowserApp } from "./browsers";
 import { clickViewChanged, usableBrowserSnapshot, type BrowserSnapshot } from "./browser-readiness";
 import { matchPageLink, matchPageSection, linkLabelKey, linkSearchLabels, scopedLinkGoal, NEAR_VIEWPORT, type PageLinkRef } from "./link-search";
@@ -21,6 +21,21 @@ const SCROLL_PX = 600;
 const MAX_TEXT_CHARS = 60_000; // keeps state well under Jev's 32k-token limit
 const EMPTY_PAGE_RETRY_MS = 3_600;
 const UNCHANGED_CLICK_RETRY_MS = 300;
+
+/**
+ * A page can look ready while the content the goal needs is still being fetched (MDN's search: the
+ * header and search box render at once, the results ~2 s later, with no loading indicator and no
+ * load state from Cua). Only Jev can tell that something expected is missing, so waiting is an
+ * option it chooses, not a delay we add to every read.
+ */
+const WAIT_OPTION: Candidate = {
+  id: "wait_for_page",
+  label: "wait for the page",
+  role: "wait",
+  kind: "wait",
+  index: -1,
+  description: "Wait for this page to finish loading. Use it when content this page should show for the goal (for example search results) has not appeared yet. Ends as soon as the page changes.",
+};
 
 interface Tab {
   target_id: string;
@@ -65,6 +80,8 @@ export class BrowserSurface implements Surface {
   private lastOutline = "";
   /** A scroll down stopped moving the page: only then is scrolling up offered (search downward first). */
   private atBottom = false;
+  /** Pages (URL without #fragment) where a wait ended with no change: not offered there again. */
+  private waitedInVain = new Set<string>();
 
   private constructor(
     readonly app: BrowserApp,
@@ -252,6 +269,7 @@ export class BrowserSurface implements Surface {
       if (opt.kind === "scroll_up" && !(this.atBottom && this.screensDown > 0)) continue;
       candidates.push(opt);
     }
+    if (/^https?:\/\//.test(key) && !this.waitedInVain.has(key)) candidates.push(WAIT_OPTION);
     this.current = new Map(candidates.map((c) => [c.id, c]));
     const fields = [...new Set(this.refs
       .filter((r) => r.actions?.includes("type") && NEAR_VIEWPORT.has(r.visibility ?? ""))
@@ -287,7 +305,26 @@ export class BrowserSurface implements Surface {
     return `Page: ${this.page.title ?? ""} (${this.page.url ?? ""})\nScroll position: ${pos}${this.atBottom ? " (reached the end of the page)" : ""}\n`;
   }
 
+  /** Re-read with backoff until the page's URL, title or content changes (focus alone doesn't count). */
+  private async waitForPage(): Promise<ActOutcome> {
+    const before: BrowserSnapshot = { page: this.page, outline: this.lastOutline };
+    const key = pageKey(this.page.url);
+    const started = performance.now();
+    let backoff = 100;
+    for (;;) {
+      await Bun.sleep(Math.min(backoff, Math.max(0, started + PAGE_LOAD_BUDGET_MS - performance.now())));
+      const snap = await this.snapshot();
+      if (clickViewChanged(before, snap)) return { ok: true, obs: this.build(snap) };
+      if (performance.now() - started >= PAGE_LOAD_BUDGET_MS) {
+        this.waitedInVain.add(key);
+        return { ok: true, message: "the page did not change", obs: this.build(snap) };
+      }
+      backoff = Math.min(backoff * 2, 400);
+    }
+  }
+
   async act(c: Candidate): Promise<ActOutcome> {
+    if (c.kind === "wait") return this.waitForPage();
     if (c.kind === "scroll_down" || c.kind === "scroll_up") {
       await cua.call("browser_pointer", {
         ...this.tab,
