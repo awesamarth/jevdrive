@@ -7,7 +7,7 @@ import { completionQuestion, HANDOFF, readCompletion, type CompletionJudgment } 
 
 export const VISION_MODEL = "jev-preview";
 export const CLICK = "click_an_element";
-// Price per input token assumed equal to jev-1.14.0 (AGENTS.md); jev-preview pricing not verified.
+// Price per input token assumed equal to jev-1.14.0; jev-preview pricing not verified.
 const PRICE_PER_INPUT_TOKEN = 0.042 / 1_000_000;
 
 export interface VisionDecision {

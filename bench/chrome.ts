@@ -1,4 +1,5 @@
 import * as cua from "../src/driver/cua";
+import { parseTree } from "../src/candidates/tree";
 import { BrowserSurface } from "../src/surface/browser";
 import type { Task } from "./tasks";
 
@@ -40,21 +41,22 @@ async function chromeWindows() {
   return windows.filter((w) => w.app_name === CHROME && w.layer === 0);
 }
 
+// Ignore only observed auxiliary/zero-size startup surfaces in the isolated PID.
+// Any other process or document-sized window still fails the guard.
+const isAuxiliary = (x: WindowEntry, pid: number) => x.pid === pid && (
+  (x.title === "Window" && x.bounds?.width === 66 && x.bounds.height === 20) ||
+  (!x.is_on_screen && x.z_index == null && x.bounds?.width === 0 && x.bounds.height === 0)
+);
+const windowMetadata = (wins: WindowEntry[]) => JSON.stringify(wins.map((x) => ({
+  pid: x.pid, id: x.window_id, onScreen: x.is_on_screen, z: x.z_index,
+  size: x.bounds && [x.bounds.width, x.bounds.height], titleKind: !x.title ? "empty" : x.title === "Window" ? "Window" : "other",
+})));
+
 async function assertChromeOnly(w: cua.WindowRef) {
-  const wins = await chromeWindows();
-  const pinned = wins.find((x) => x.pid === w.pid && x.window_id === w.window_id);
-  // OpenAI CUA can cause a 66×20 AppKit surface titled “Window” to appear,
-  // including on-screen. Ignore only that observed shape in the isolated PID.
-  // Never ignore another Chrome PID or a document-sized window.
-  const extra = wins.filter((x) => x !== pinned && !(
-    x.pid === w.pid && x.title === "Window" && x.bounds?.width === 66 && x.bounds.height === 20
-  ));
-  if (!pinned?.is_on_screen || extra.length) {
-    const metadata = wins.map((x) => ({
-      pid: x.pid, id: x.window_id, onScreen: x.is_on_screen, z: x.z_index,
-      size: x.bounds && [x.bounds.width, x.bounds.height], titleKind: !x.title ? "empty" : x.title === "Window" ? "Window" : "other",
-    }));
-    throw new Error(`Chrome fixture guard: expected only the pinned test window; window metadata: ${JSON.stringify(metadata)}. No other window content was read.`);
+  const wins = (await chromeWindows()).filter((x) => !isAuxiliary(x, w.pid));
+  const pinned = wins[0];
+  if (wins.length !== 1 || !pinned?.is_on_screen || pinned.pid !== w.pid || pinned.window_id !== w.window_id) {
+    throw new Error(`Chrome fixture guard: expected only the pinned test window; window metadata: ${windowMetadata(wins)}. No other window content was read.`);
   }
 }
 
@@ -82,9 +84,11 @@ async function startChrome() {
   const p = await cua.call<{ prepared_pid?: number }>("browser_prepare", { allow_launch: true, profile: { mode: "isolated_new" } });
   if (!p.prepared_pid) throw new Error("Driver did not return a dedicated Chrome PID.");
   for (let n = 0; n < 30; n++) {
-    const wins = await chromeWindows();
+    const wins = (await chromeWindows()).filter((x) => !isAuxiliary(x, p.prepared_pid!));
     const w = wins[0];
-    if (wins.length > 0 && (wins.length !== 1 || w?.pid !== p.prepared_pid)) throw new Error("Unexpected additional Chrome window; refusing to continue.");
+    if (wins.length > 0 && (wins.length !== 1 || w?.pid !== p.prepared_pid)) {
+      throw new Error(`Unexpected additional Chrome window; metadata: ${windowMetadata(wins)}. Refusing to continue.`);
+    }
     if (w?.is_on_screen) {
       const tab = uniqueTab(await browser(w));
       if (!tab) throw new Error("The dedicated browser did not open with one active tab.");
@@ -96,6 +100,19 @@ async function startChrome() {
 }
 
 const readPage = (tab: Tab) => cua.call<PageRead>("get_browser_state", { ...tab, snapshot_format: "semantic_v2" });
+
+/** Check the native tab strip without asking Cua to mint another mutable browser binding. */
+async function oneNativeTab(w: cua.WindowRef) {
+  await assertChromeOnly(w);
+  const s = await cua.observe(w);
+  const rows = parseTree(s.tree_markdown ?? "");
+  if (!rows.some((r) => r.role === "AXPopUpButton" && r.title === "Tab search") ||
+    !rows.some((r) => r.role === "AXButton" && r.title === "New tab")) {
+    throw new Error("Dedicated Chrome tab strip was not observed.");
+  }
+  return rows.filter((r) => r.role === "AXRadioButton" && r.ancestors.includes("Tab search")).length === 1;
+}
+
 const leadIs = (s: PageRead, title: string) => !!s.content_refs?.some((r) =>
   r.role === "heading" && r.name === title && r.visibility === "in_viewport",
 );
@@ -128,8 +145,8 @@ export const chromeAbacus: Task = {
   async reset() {
     fixture ??= await startChrome();
     const { w, tab } = fixture;
-    if (!uniqueTab(await browser(w))) throw new Error("Expected only one active tab in dedicated Chrome.");
-    // Rebinding mints new IDs even for the same tab. Keep using the original capability.
+    if (!(await oneNativeTab(w))) throw new Error("Expected only one tab in dedicated Chrome.");
+    // The retained tab capability must still be readable; don't silently bind a replacement.
     await readPage(tab);
     // An intermediate document avoids restoring the former scroll position by reloading the same URL.
     await cua.call("browser_navigate", { ...tab, url: "about:blank" });
@@ -138,7 +155,7 @@ export const chromeAbacus: Task = {
     return w;
   },
   async grade(w) {
-    if (!fixture || !uniqueTab(await browser(w))) {
+    if (!fixture || !(await oneNativeTab(w))) {
       return { pass: false, observed: { originalTab: false } };
     }
     const s = await readPage(fixture.tab);
