@@ -11,6 +11,8 @@ export interface Row {
   enabled: boolean;
   actions: string[];
   ancestors: string[]; // labels of labelled ancestors, outermost first
+  /** First text of an un-indexed child line (e.g. `- AXStaticText = "Recents"` under a sidebar cell). */
+  text?: string;
 }
 
 export interface Candidate {
@@ -26,16 +28,23 @@ export interface Candidate {
 }
 
 const ROW = /^(\s*)- \[(\d+)\] (\S+)(?: "([^"]*)")?(?: \(([^)]*)\))?(?: = "([^"]*)")?(?: \[(.*)\])?/;
+// A row Cua lists without an index (not actionable), e.g. `- AXStaticText = "Recents"`: its text still names its parent.
+const TEXT_ROW = /^\s*- \S+(?: "([^"]*)")?(?: \([^)]*\))?(?: = "([^"]*)")?/;
 
 export function parseTree(markdown: string): Row[] {
   const rows: Row[] = [];
-  const stack: { depth: number; label?: string }[] = [];
+  const stack: { depth: number; label?: string; row?: Row }[] = [];
   for (const line of markdown.split("\n")) {
     const m = ROW.exec(line);
     const depth = (line.length - line.trimStart().length) / 2;
     while (stack.length && stack[stack.length - 1]!.depth >= depth) stack.pop();
     if (!m) {
-      if (line.trim()) stack.push({ depth });
+      if (!line.trim()) continue;
+      const t = TEXT_ROW.exec(line);
+      const text = (t?.[1] || t?.[2])?.replace(/[\u200e\u200f]/g, "").trim();
+      const parent = stack[stack.length - 1]?.row;
+      if (text && parent && parent.text === undefined) parent.text = text;
+      stack.push({ depth });
       continue;
     }
     const [, , idx, role, title, description, value, attrs = ""] = m;
@@ -54,7 +63,7 @@ export function parseTree(markdown: string): Row[] {
       ancestors: stack.map((s) => s.label).filter((l): l is string => !!l),
     };
     rows.push(row);
-    stack.push({ depth, label: row.title ?? row.description });
+    stack.push({ depth, label: row.title ?? row.description, row });
   }
   return rows;
 }
@@ -63,14 +72,15 @@ const SKIP_ROLES = new Set(["AXMenuBar", "AXMenuBarItem", "AXWindow", "AXApplica
 // Clickable even without an AXPress action (e.g. sidebar / list rows that select on click).
 const CLICKABLE_ROLES = new Set(["AXRow", "AXCell", "AXLink"]);
 
-/** A row's own label, or for containers like AXRow, the first label/value among its descendants. */
+/** A row's own label, or for containers like AXRow, its own child text or the first label/value among its descendants. */
 function labelOf(rows: Row[], i: number): string | undefined {
   const r = rows[i]!;
   const own = r.title ?? r.description;
   if (own || !CLICKABLE_ROLES.has(r.role)) return own;
+  if (r.text) return r.text;
   for (let j = i + 1; j < rows.length && rows[j]!.depth > r.depth; j++) {
     const d = rows[j]!;
-    const l = d.title ?? d.description ?? d.value;
+    const l = d.title ?? d.description ?? d.value ?? d.text;
     if (l) return l.replace(/[\u200e\u200f]/g, "");
   }
   return undefined;
@@ -90,13 +100,18 @@ export function shortRole(role: string): string {
 export function buildCandidates(rows: Row[]): Candidate[] {
   const out: Candidate[] = [];
   const seen = new Map<string, number>();
+  // A container (AXRow) and the cell inside it that it takes its label from are one item: offer it once.
+  const within: { depth: number; label: string }[] = [];
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i]!;
+    while (within.length && within[within.length - 1]!.depth >= r.depth) within.pop();
     if (!r.enabled || SKIP_ROLES.has(r.role)) continue;
     const opens = r.actions.includes("open") && !r.actions.includes("press");
     if (!r.actions.includes("press") && !opens && !CLICKABLE_ROLES.has(r.role)) continue;
     const label = labelOf(rows, i);
     if (!label) continue;
+    if (within.some((w) => w.label === label)) continue;
+    within.push({ depth: r.depth, label });
     let id = `${shortRole(r.role)}:${label}`;
     const n = seen.get(id) ?? 0;
     seen.set(id, n + 1);

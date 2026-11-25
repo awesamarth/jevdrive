@@ -38,7 +38,7 @@ function optionsFor(cands: Candidate[]): Record<string, string | null> {
   for (const c of cands) {
     o[c.id] = c.description ?? (c.kind === "open" ? `Open the listed item ${JSON.stringify(c.label)}.` : null);
   }
-  o[HANDOFF] = "No listed action clearly makes further progress, or the next step needs typed text.";
+  o[HANDOFF] = "None of the listed options is a step toward the goal (for example the goal is already reached, or the next step needs typed text).";
   return o;
 }
 
@@ -49,9 +49,11 @@ async function ask(input: DecideInput, groups: Candidate[][], note?: string) {
   groups.forEach((cands, i) => {
     if (!cands.length) return;
     questions[`next_${i}`] = choice(
-      "Assuming work remains, choose the single action that would make further progress from the current UI. " +
-        "If the goal requires opening an item, seeing its listing is not the same as being inside it; open the relevant parent if needed. " +
-        "Do not choose an unrelated or already completed action. If no option advances the goal or the next step needs typing, choose none_of_these." +
+      // Wording chosen by offline A/B on captured states (Finder deep path, Calculator, MDN; Nov 25):
+      // the earlier "assuming work remains / don't repeat" wording put up to 0.54 on none_of_these at
+      // the first folder of a nested path, this one 0.15, with no loss elsewhere.
+      "Which listed option is the next step toward the goal, given the actions already taken and what the window shows now? " +
+        "An item that is only listed has not been opened yet." +
         (cands.some((c) => c.kind === "find_link") ? " If a page-wide link lookup names the intended link, prefer it to scrolling to look for that link." : "") +
         (groups.length > 1 ? " Only some of the window's elements are listed as options here; if the right one is not listed, pick none_of_these." : "") +
         (note ? ` ${note}` : ""),
