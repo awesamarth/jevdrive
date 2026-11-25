@@ -105,8 +105,18 @@ export interface WindowState {
  */
 export async function openApp(app: string, windowTitle?: string): Promise<WindowRef> {
   const isBundleId = /^[\w-]+(\.[\w-]+)+$/.test(app);
-  const launched = await call<{ pid: number; name: string }>("launch_app", isBundleId ? { bundle_id: app } : { name: app });
   const want = windowTitle?.toLowerCase();
+  // launch_app takes ~540 ms even for an app that is already running (list_apps: ~40 ms). If the app is
+  // running and already has the wanted window, use it; otherwise launch as before (which also reopens a
+  // window for a running app that has none).
+  const { apps } = await call<{ apps: { bundle_id?: string; name?: string; pid?: number; running?: boolean }[] }>("list_apps");
+  const running = apps.find((a) => a.running && (a.pid ?? 0) > 0 &&
+    (isBundleId ? a.bundle_id === app : a.name?.toLowerCase() === app.toLowerCase()));
+  if (running) {
+    const w = pickWindow((await call<{ windows: any[] }>("list_windows", { pid: running.pid })).windows, want);
+    if (w) return { pid: w.pid, window_id: w.window_id, app_name: w.app_name, title: w.title };
+  }
+  const launched = await call<{ pid: number; name: string }>("launch_app", isBundleId ? { bundle_id: app } : { name: app });
   for (let i = 0; i < 20; i++) {
     const { windows } = await call<{ windows: any[] }>("list_windows", { pid: launched.pid });
     const w = pickWindow(windows, want);

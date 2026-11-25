@@ -50,9 +50,13 @@ const task = {
     .max(10)
     .optional()
     .describe("Text the task needs. Jev types each one once, into the right field when it appears, so there is no handoff for it. Not for passwords."),
-  max_steps: z.number().int().min(1).max(50).optional().describe("Step budget for this call. Default 12."),
+  max_steps: z.number().int().min(1).optional().describe("Step budget for this call. Default 12, at most 50 (larger values use 50)."),
 };
 type TaskArgs = z.infer<z.ZodObject<typeof task>>;
+
+// A rejected call costs the caller a whole model turn to retry (Codex sent max_steps 55, measured ~5 s).
+// The budget stays bounded: larger values use the cap.
+const capSteps = (n?: number) => (n === undefined ? undefined : Math.min(n, 50));
 
 function successOf(s: TaskArgs["success"]): SuccessCondition | undefined {
   if (!s) return undefined;
@@ -62,7 +66,7 @@ function successOf(s: TaskArgs["success"]): SuccessCondition | undefined {
 }
 
 const runOne = async ({ goal, app, url, browser, window, success, inputs, max_steps }: TaskArgs) =>
-  summarize(await startRun({ goal, app, url, browser, window, success: successOf(success), inputs, options: { maxSteps: max_steps } }));
+  summarize(await startRun({ goal, app, url, browser, window, success: successOf(success), inputs, options: { maxSteps: capSteps(max_steps) } }));
 
 export async function serveMcp(): Promise<void> {
   const server = new McpServer({ name: "jevdrive", version: "0.0.0" }, { instructions: INSTRUCTIONS });
@@ -114,11 +118,11 @@ export async function serveMcp(): Promise<void> {
           })
           .optional(),
         guidance: z.string().optional().describe("Short note for Jev, e.g. 'the search results are open; pick the official site'."),
-        max_steps: z.number().int().min(1).max(50).optional(),
+        max_steps: z.number().int().min(1).optional().describe("Default: the run's budget; at most 50."),
       },
     },
     safe(async ({ run_id, type, guidance, max_steps }) =>
-      summarize(await resumeRun(run_id, { guidance, type }, { maxSteps: max_steps })),
+      summarize(await resumeRun(run_id, { guidance, type }, { maxSteps: capSteps(max_steps) })),
     ),
   );
 
