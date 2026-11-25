@@ -146,6 +146,19 @@ export async function serveMcp(): Promise<void> {
   );
 
   const transport = new StdioServerTransport();
-  transport.onclose = () => void shutdown();
+  // End the Cua session before exiting: that is what closes isolated browsers this server opened.
+  // Measured Nov 25: without it, every run's isolated Chrome (~10 processes) outlived the server
+  // on stdin close and on SIGTERM. (A SIGKILL can't be handled here.)
+  let closing = false;
+  const close = async () => {
+    if (closing) return;
+    closing = true;
+    await shutdown().catch(() => {});
+    process.exit(0);
+  };
+  transport.onclose = () => void close();
+  process.stdin.on("end", () => void close());
+  process.stdin.on("close", () => void close());
+  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(signal, () => void close());
   await server.connect(transport);
 }
