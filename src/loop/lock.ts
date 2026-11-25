@@ -1,5 +1,6 @@
 // Exclusive locks for target apps and run records, shared across CLI and MCP processes.
 import { mkdir, open, unlink } from "node:fs/promises";
+import { readJson } from "../util/rt";
 import { join } from "node:path";
 
 interface LockInfo {
@@ -23,7 +24,7 @@ async function acquire(locksDir: string, key: string, runId: string, subject: st
     handle = await open(path, "wx", 0o600);
   } catch (e) {
     if (errorCode(e) !== "EEXIST") throw e;
-    const held: LockInfo | undefined = await Bun.file(path).json().catch(() => undefined);
+    const held: LockInfo | undefined = await readJson(path).catch(() => undefined);
     // Do not unlink on contention: another process could have claimed the name since we read it.
     if (held && ownerExited(held.owner_pid)) {
       throw new Error(`${subject} has a stale lock from an exited process. With all jevdrive controllers stopped, remove ${path} and try again.`);

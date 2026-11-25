@@ -10,6 +10,7 @@
 //    `cua-driver serve --grant existing-profile`, and the browser asks "Allow remote debugging?"
 //    (it comes to the front for that). A given url opens in a NEW tab; the user's tabs are not touched.
 import * as cua from "../driver/cua";
+import { sleep, write } from "../util/rt";
 import { CuaError } from "../driver/cua";
 import type { Candidate } from "../candidates/tree";
 import { PAGE_LOAD_BUDGET_MS, SCROLL_OPTIONS, type ActOutcome, type BrowserMode, type Observation, type Surface, type SurfaceRef } from "./types";
@@ -205,7 +206,7 @@ export class BrowserSurface implements Surface {
       if (moved === "changed") return moved;
       grew ||= moved === "grew";
       latest = snap;
-      if (!decided) await Promise.race([Bun.sleep(performance.now() - started), arrived]);
+      if (!decided) await Promise.race([sleep(performance.now() - started), arrived]);
     }
     if (latest) this.build(latest);
     return grew ? "grew" : "same";
@@ -223,7 +224,7 @@ export class BrowserSurface implements Surface {
       const budget = usable ? UNCHANGED_CLICK_RETRY_MS : EMPTY_PAGE_RETRY_MS;
       const remaining = started + budget - performance.now();
       if (remaining <= 0) return snap;
-      await Bun.sleep(Math.min(backoff, remaining));
+      await sleep(Math.min(backoff, remaining));
       snap = await snapshot();
       backoff = Math.min(backoff * 2, 400);
     }
@@ -316,7 +317,7 @@ export class BrowserSurface implements Surface {
     const started = performance.now();
     let backoff = 100;
     for (;;) {
-      await Bun.sleep(Math.min(backoff, Math.max(0, started + PAGE_LOAD_BUDGET_MS - performance.now())));
+      await sleep(Math.min(backoff, Math.max(0, started + PAGE_LOAD_BUDGET_MS - performance.now())));
       const snap = await this.snapshot();
       if (clickViewChanged(before, snap)) return { ok: true, obs: this.build(snap) };
       if (performance.now() - started >= PAGE_LOAD_BUDGET_MS) {
@@ -458,7 +459,7 @@ export class BrowserSurface implements Surface {
         include_screenshot: true,
       });
       if (!images[0]?.dataBase64) return undefined;
-      await Bun.write(path, Buffer.from(images[0].dataBase64, "base64"));
+      await write(path, Buffer.from(images[0].dataBase64, "base64"));
       return path;
     } catch {
       return undefined;
@@ -492,7 +493,7 @@ async function waitForWindow(pid: number, title?: string): Promise<any> {
     const { windows } = await cua.call<{ windows: any[] }>("list_windows", { pid });
     const w = cua.pickWindow(windows, title?.toLowerCase());
     if (w) return w;
-    await Bun.sleep(250);
+    await sleep(250);
   }
   throw new Error(`no Chrome window found (pid ${pid}${title ? `, title like "${title}"` : ""})`);
 }
@@ -552,7 +553,7 @@ async function attach(
       if (i >= 12) {
         throw new Error(`could not bind the ${browserName} window after retries: ${(e instanceof Error ? e.message : String(e)).slice(0, 600)}`);
       }
-      await Bun.sleep(500);
+      await sleep(500);
     }
   }
 }

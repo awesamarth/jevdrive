@@ -9,11 +9,13 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { spawn, spawnSync } from "node:child_process";
 import { createInterface } from "node:readline/promises";
 import { choice } from "@typesafe-ai/sdk";
 import { configPath, jevdriveHome, readConfig, writeConfig } from "./config";
 import { createTypeSafeClient } from "./decide/client";
 import { JEV_MODEL } from "./decide/jev";
+import { sleep, which } from "./util/rt";
 
 const MIN_CUA = [0, 62, 1]; // the daemon version tested with the pinned @trycua/cua-driver SDK
 const INSTALL_CMD =
@@ -40,12 +42,11 @@ const say = (s = "") => process.stderr.write(s + "\n");
 const mark: Record<Status, string> = { ok: "✓", changed: "✓", skipped: "·", failed: "✗", "would-change": "→" };
 
 function run(cmd: string[], opts: { inherit?: boolean } = {}) {
-  const p = Bun.spawnSync(cmd, {
-    stdin: opts.inherit ? "inherit" : "ignore",
-    stdout: opts.inherit ? "inherit" : "pipe",
-    stderr: opts.inherit ? "inherit" : "pipe",
+  const p = spawnSync(cmd[0]!, cmd.slice(1), {
+    stdio: opts.inherit ? "inherit" : ["ignore", "pipe", "pipe"],
+    encoding: "utf8",
   });
-  return { code: p.exitCode, out: p.stdout?.toString() ?? "", err: p.stderr?.toString() ?? "" };
+  return { code: p.status ?? (p.error ? 1 : 0), out: p.stdout ?? "", err: p.stderr ?? (p.error ? String(p.error) : "") };
 }
 
 export async function setup(o: SetupOptions): Promise<StepResult[]> {
@@ -107,9 +108,9 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
       if (process.platform === "darwin" && existsSync("/Applications/CuaDriver.app")) {
         run(["open", "-n", "-g", "-a", "CuaDriver", "--args", ...startArgs]);
       } else {
-        Bun.spawn([c, ...startArgs], { stdio: ["ignore", "ignore", "ignore"] }).unref();
+        spawn(c, startArgs, { stdio: "ignore", detached: true }).unref();
       }
-      for (let i = 0; i < 60 && !running(); i++) await Bun.sleep(250);
+      for (let i = 0; i < 60 && !running(); i++) await sleep(250);
       return running();
     };
     if (running() && !o.ownBrowser) {
@@ -119,7 +120,7 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
       if (o.dryRun) record("Cua daemon", "would-change", "would restart it with --grant existing-profile");
       else if (await ask("Restart the Cua daemon with --grant existing-profile (lets jevdrive use your own browser and its logins)? Other agents using Cua lose their session.", false)) {
         run([c, "stop"]);
-        for (let i = 0; i < 40 && running(); i++) await Bun.sleep(250);
+        for (let i = 0; i < 40 && running(); i++) await sleep(250);
         record("Cua daemon", (await start()) ? "changed" : "failed", "restarted with --grant existing-profile");
       } else record("Cua daemon", "skipped", "running without the browser grant");
     } else if (o.dryRun) {
@@ -154,7 +155,7 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
     say(`\njevdrive MCP server command: ${[launch.command, ...launch.args].join(" ")}`);
     const want = (name: string) => !o.agents || o.agents.includes(name);
     for (const agent of AGENTS.filter((a) => want(a.name))) {
-      const bin = Bun.which(agent.bin);
+      const bin = which(agent.bin);
       if (!bin) {
         record(`${agent.label} MCP`, "skipped", `${agent.bin} not found`);
         continue;
@@ -178,7 +179,7 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
     const skillDir = join(jevdriveHome(), "skills", "jevdrive");
     if (!o.dryRun) {
       mkdirSync(skillDir, { recursive: true });
-      writeFileSync(join(skillDir, "SKILL.md"), await Bun.file(skillSrc).text());
+      writeFileSync(join(skillDir, "SKILL.md"), readFileSync(skillSrc, "utf8"));
     }
     const links = [
       { label: "skill for Pi / Codex (~/.agents/skills)", path: join(home, ".agents", "skills", "jevdrive"), needs: undefined as string | undefined },
@@ -217,7 +218,7 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
 
 function findCua(): string | undefined {
   const candidates = [
-    Bun.which("cua-driver"),
+    which("cua-driver"),
     join(home, ".local", "bin", "cua-driver"),
     "/Applications/CuaDriver.app/Contents/MacOS/cua-driver",
   ];
@@ -239,7 +240,7 @@ export function atLeast(v: string, min: number[]): boolean {
  * (ChatGPT desktop) get a minimal PATH where `#!/usr/bin/env bun` would not resolve.
  */
 export function mcpLaunch(): { command: string; args: string[] } {
-  const bin = Bun.which("jevdrive");
+  const bin = which("jevdrive");
   const script = bin ?? resolve(new URL("./cli.ts", import.meta.url).pathname);
   return { command: process.execPath, args: [script, "mcp"] };
 }

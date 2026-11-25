@@ -5,6 +5,7 @@
 // Live surfaces (open windows, browser tabs) are also cached in-process, so an MCP server resumes
 // exactly where it stopped; a new process reattaches or reopens from the persisted SurfaceRef.
 import { appendFile, mkdir, readdir, rm } from "node:fs/promises";
+import { readJson, remove, sleep, write } from "../util/rt";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -124,7 +125,7 @@ export async function cleanRuns(olderThanMs: number): Promise<{ removed: string[
   if (!existsSync(runsDir())) return { removed, kept };
   const cutoff = Date.now() - olderThanMs;
   for (const id of await readdir(runsDir())) {
-    const r: RunRecord | undefined = await Bun.file(join(runsDir(), id, "run.json")).json().catch(() => undefined);
+    const r: RunRecord | undefined = await readJson(join(runsDir(), id, "run.json")).catch(() => undefined);
     const updated = r ? Date.parse(r.updated_at) : 0;
     if (r?.status === "running" || updated > cutoff) {
       kept++;
@@ -143,13 +144,13 @@ const runDirOf = (runId: string) => {
 
 async function save(r: RunRecord): Promise<void> {
   r.updated_at = new Date().toISOString();
-  await Bun.write(join(r.run_dir, "run.json"), JSON.stringify(r, null, 2));
+  await write(join(r.run_dir, "run.json"), JSON.stringify(r, null, 2));
 }
 
 export async function loadRun(runId: string): Promise<RunRecord> {
-  const file = Bun.file(join(runDirOf(runId), "run.json"));
-  if (!(await file.exists())) throw new Error(`unknown run_id: ${runId}`);
-  return file.json();
+  const path = join(runDirOf(runId), "run.json");
+  if (!existsSync(path)) throw new Error(`unknown run_id: ${runId}`);
+  return readJson(path);
 }
 
 export async function listRuns(limit = 10): Promise<string[]> {
@@ -160,7 +161,7 @@ export async function listRuns(limit = 10): Promise<string[]> {
 /** Ask a running run to stop; it checks for this before each step. */
 export async function requestStop(runId: string): Promise<void> {
   await loadRun(runId);
-  await Bun.write(join(runDirOf(runId), "STOP"), new Date().toISOString());
+  await write(join(runDirOf(runId), "STOP"), new Date().toISOString());
 }
 
 // Top picks with non-trivial probability (always at least the first).
@@ -297,7 +298,7 @@ export async function resumeRun(
     r.screenshot = undefined;
     r.snapshot_id = undefined;
     r.top_candidates = [];
-    await Bun.file(join(r.run_dir, "STOP")).delete().catch(() => {});
+    await remove(join(r.run_dir, "STOP")).catch(() => {});
     await save(r);
 
     return await drive(r, async (claim) => {
@@ -603,7 +604,7 @@ async function visionStep(
   const step = ++r.totals.steps;
   // Keep what Jev looked at, for replay and debugging (local run folder only).
   const screenshot = join(r.run_dir, `vision-step-${step}.png`);
-  await Bun.write(screenshot, shot.png);
+  await write(screenshot, shot.png);
   r.totals.jev_ms += d.ms;
   r.totals.input_tokens += d.inputTokens;
   r.totals.cost_usd += d.costUsd;
@@ -645,7 +646,7 @@ async function visionStep(
     // Transient: look again (new screenshot, new decision) instead of handing off. Once per click.
     prev.retried = true;
     await record();
-    await Bun.sleep(800);
+    await sleep(800);
     return { obs: await surface.observe() };
   }
   if (!act.ok || !act.obs) {

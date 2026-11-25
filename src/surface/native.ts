@@ -1,5 +1,6 @@
 // Native window surface: Cua's accessibility tree, clicks by element token.
 import * as cua from "../driver/cua";
+import { sleep } from "../util/rt";
 import { buildCandidates, editableFields, parseTree, windowOnly, type Candidate } from "../candidates/tree";
 import type { ActOutcome, Observation, Surface, SurfaceRef, VisionShot } from "./types";
 
@@ -96,7 +97,7 @@ export class NativeSurface implements Surface {
   async clickAt(x: number, y: number, captureId: string): Promise<ActOutcome> {
     try {
       const r = await cua.call("click", { pid: this.win.pid, window_id: this.win.window_id, x, y, capture_id: captureId });
-      await Bun.sleep(700); // let the UI react before the next look
+      await sleep(700); // let the UI react before the next look
       return { ok: true, message: r.summary, obs: await this.observe() };
     } catch (e) {
       const message = e instanceof Error ? e.message.slice(0, 300) : String(e);

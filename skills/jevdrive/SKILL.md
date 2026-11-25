@@ -7,7 +7,7 @@ description: Cheap, fast computer use on this Mac. Operate a native app (System 
 
 jevdrive drives the GUI for you. You give a goal; Jev picks one element per step (~0.3–1 s, a fraction of a cent per task) and Cua Driver clicks or scrolls. You come back in only when Jev stops: it needs text, it is unsure, or it is done.
 
-Use the MCP tools (`run_task`, `resume`, `status`, `stop`) when the jevdrive MCP server is connected. Otherwise use the CLI; every command prints JSON on stdout.
+Use the MCP tools (`run_task`, `run_tasks`, `resume`, `status`, `stop`) when the jevdrive MCP server is connected. For several independent tasks in different apps, use `run_tasks`: they run at the same time. Otherwise use the CLI; every command prints JSON on stdout.
 
 ## Start a run
 

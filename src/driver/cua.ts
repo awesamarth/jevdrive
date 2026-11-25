@@ -2,6 +2,7 @@
 // connect() (not create()) so we never fall back to an in-process runtime, which would
 // attribute macOS permissions to our process instead of CuaDriver.app.
 import { CuaDriver } from "@trycua/cua-driver";
+import { sleep, write } from "../util/rt";
 
 export class CuaError extends Error {
   constructor(
@@ -121,7 +122,7 @@ export async function openApp(app: string, windowTitle?: string): Promise<Window
     const { windows } = await call<{ windows: any[] }>("list_windows", { pid: launched.pid });
     const w = pickWindow(windows, want);
     if (w) return { pid: w.pid, window_id: w.window_id, app_name: w.app_name, title: w.title };
-    await Bun.sleep(250);
+    await sleep(250);
   }
   const { windows } = await call<{ windows: any[] }>("list_windows", { pid: launched.pid });
   const titles = windows.filter((w) => w.layer === 0).map((w) => w.title);
@@ -161,7 +162,7 @@ export async function screenshot(win: WindowRef, path: string): Promise<string |
     });
     const img = images[0];
     if (!img?.dataBase64) return undefined;
-    await Bun.write(path, Buffer.from(img.dataBase64, "base64"));
+    await write(path, Buffer.from(img.dataBase64, "base64"));
     return path;
   } catch {
     return undefined;

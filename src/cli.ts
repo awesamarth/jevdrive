@@ -4,6 +4,10 @@ import { parseArgs } from "node:util";
 import { cleanRuns, listRuns, loadRun, requestStop, resumeRun, startRun, summarize } from "./loop/run";
 import { shutdown } from "./driver/cua";
 import { loadKeyIntoEnv } from "./config";
+// Static imports: a bundler can give a dynamically imported module its own copy of shared modules,
+// and a second copy of the Cua driver module means a second session that exit cleanup never ends.
+import { setup } from "./setup";
+import { serveMcp } from "./mcp";
 
 loadKeyIntoEnv();
 
@@ -105,7 +109,6 @@ async function main(): Promise<number> {
       out({ run_id: arg, stop_requested: true });
       return 0;
     case "setup": {
-      const { setup } = await import("./setup");
       const results = await setup({
         yes: !!values.yes,
         dryRun: !!values["dry-run"],
@@ -120,7 +123,6 @@ async function main(): Promise<number> {
       return 0;
     }
     case "mcp": {
-      const { serveMcp } = await import("./mcp");
       await serveMcp();
       return -1; // keep running
     }
