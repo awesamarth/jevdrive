@@ -21,5 +21,10 @@
     "jevdrive": "bun src/cli.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit -p ."
-  }
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "main": "./src/index.ts",
+  "types": "./src/index.ts"
 }
