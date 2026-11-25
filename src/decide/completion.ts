@@ -3,10 +3,14 @@ import { choice } from "@typesafe-ai/sdk";
 export const HANDOFF = "none_of_these";
 const MIN_STOP_PROBABILITY = 0.85;
 
+// Wording picked by offline A/B on 14 captured states, 3 rounds (Nov 25): stopped on 14/15 done states with
+// 0/27 false stops, and the Finder trap (Projects open, Archive only listed) stayed at 0.65–0.69, under the
+// 0.85 bar. Plainer wordings stopped falsely on that trap (up to 0.98).
 export const completionQuestion = () => choice(
   "Has the requested end state been reached? Use what the current UI shows, including the current window title or page URL. " +
-    "Use observed transitions to establish how the UI got here if the goal requires it, but an attempt alone is not proof. " +
-    "An item listed as available is not the same as having it open. Instructions about how to act are constraints, not extra steps.",
+    "A recorded action whose result shows in the current window (for example the title changed to the destination) counts as evidence. " +
+    "An attempt alone is not proof, and an item listed as available is not the same as having it open. " +
+    "Instructions about how to act are constraints, not extra steps.",
   {
     complete: "The requested end state is explicitly shown, with nothing still required.",
     incomplete: "The end state has not been reached; something is still required.",

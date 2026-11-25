@@ -3,6 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { listRuns, loadRun, requestStop, resumeRun, startRun, summarize } from "./loop/run";
+import type { SuccessCondition } from "./loop/success";
 import { shutdown } from "./driver/cua";
 
 const json = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] });
@@ -14,55 +15,85 @@ const safe = <A>(fn: (args: A) => Promise<unknown>) => async (args: A) => {
   }
 };
 
+// Read by the caller's harness with the tool list. Codex otherwise sometimes spends a model turn
+// listing MCP resources (measured: ~6 s) before calling run_task.
+const INSTRUCTIONS =
+  "jevdrive operates GUI apps for you. Call run_task with the whole goal (not one click at a time), or run_tasks for several " +
+  "independent tasks at once. It has no resources or prompts to list.";
+
+// One task's arguments, shared by run_task and run_tasks. Plain object fields (no anyOf) so strict
+// function-calling modes in other harnesses accept the schema.
+const task = {
+  goal: z
+    .string()
+    .min(1)
+    .describe("The end state in plain words, not a list of clicks. Good: 'The Bluetooth page is open in System Settings'. Bad: 'Click Bluetooth'."),
+  app: z.string().optional().describe("Native app name or bundle id. A Chromium browser name ('Chrome', 'Brave', 'Edge') means a browser run."),
+  url: z.string().optional().describe("Browser runs: open this URL first."),
+  browser: z.enum(["isolated", "mine"]).optional().describe("'isolated' = fresh profile, no logins (default with url); 'mine' = the user's running browser (url opens in a new tab)."),
+  window: z.string().optional().describe("Part of the starting window's title, when the app has several windows."),
+  success: z
+    .object({
+      window_title_is: z.string().optional().describe("Exact window title that proves the goal."),
+      url_is: z.string().optional().describe("Exact page URL that proves the goal (browser runs)."),
+    })
+    .optional()
+    .describe("Optional check of the final state (give one field). Only if a match proves the goal; it is checked, never opened directly."),
+  inputs: z
+    .array(
+      z.object({
+        text: z.string().min(1).describe("Exact text, e.g. the search term from the user's request."),
+        field: z.string().optional().describe("Field name as shown on screen, if known."),
+        submit: z.boolean().optional().describe("Press Enter after typing. Omit to let Jev decide."),
+      }),
+    )
+    .max(10)
+    .optional()
+    .describe("Text the task needs. Jev types each one once, into the right field when it appears, so there is no handoff for it. Not for passwords."),
+  max_steps: z.number().int().min(1).max(50).optional().describe("Step budget for this call. Default 12."),
+};
+type TaskArgs = z.infer<z.ZodObject<typeof task>>;
+
+function successOf(s: TaskArgs["success"]): SuccessCondition | undefined {
+  if (!s) return undefined;
+  const { window_title_is: title, url_is: url } = s;
+  if ((title === undefined) === (url === undefined)) throw new Error("success: give exactly one of window_title_is or url_is");
+  return title !== undefined ? { window_title_is: title } : { url_is: url! };
+}
+
+const runOne = async ({ goal, app, url, browser, window, success, inputs, max_steps }: TaskArgs) =>
+  summarize(await startRun({ goal, app, url, browser, window, success: successOf(success), inputs, options: { maxSteps: max_steps } }));
+
 export async function serveMcp(): Promise<void> {
-  const server = new McpServer({ name: "jevdrive", version: "0.0.0" });
+  const server = new McpServer({ name: "jevdrive", version: "0.0.0" }, { instructions: INSTRUCTIONS });
 
   server.registerTool(
     "run_task",
     {
       title: "Run a GUI task with Jev",
       description:
-        "Operate a native app or a browser tab (Chrome, Brave, Edge, ...) toward a goal using cheap, fast step-by-step decisions (TypeSafe Jev) and Cua Driver. " +
-        "Use for click-heavy work: navigating settings, buttons, lists, links, pages. Jev never types text: when a step needs " +
-        "text, or Jev is unsure, the run returns status 'handoff' with the steps so far, the top candidates and a screenshot. " +
-        "Model-only completion returns 'unverified' with the final view. Supply `success` if you know the exact UI condition that proves completion; a match returns 'done'. " +
-        "If the task needs text you already know (a search term, form values), pass it in `inputs`: Jev types it when the right field appears, with no handoff. " +
-        "Call resume when needed, with `type` to enter text or `guidance` to clarify what's missing. " +
-        "Native app: pass `app`. Browser: pass `url` (and optionally `browser`).",
-      inputSchema: {
-        goal: z
-          .string()
-          .min(1)
-          .describe(
-            "The end state, in plain words: what should be true when the task is done. Not a list of clicks. " +
-              "Good: 'The gym playlist is open in Spotify', 'Calculator shows the result of 6 + 9'. " +
-              "Bad: 'Click Home, then click gym', 'Press 6, +, 9, ='.",
-          ),
-        app: z.string().optional().describe("Native app: display name (e.g. 'Calculator') or bundle id. A Chromium browser name ('Brave', 'Chrome', 'Edge') means a browser run in that browser."),
-        url: z.string().optional().describe("Browser runs: open this URL first."),
-        browser: z
-          .enum(["isolated", "mine"])
-          .optional()
-          .describe("Browser runs: 'isolated' = a fresh profile with no logins (default with url); 'mine' = your running browser with its logins (url opens in a new tab)."),
-        window: z.string().optional().describe("Part of the window title, when there are several windows. Default: the frontmost one."),
-        success: z.union([
-          z.object({ window_title_is: z.string().min(1) }).strict(),
-          z.object({ url_is: z.string().url() }).strict(),
-        ]).optional().describe("Optional final-state check, not an action or destination to open directly. Supply an exact title or browser URL only if it proves the goal."),
-        inputs: z.array(z.object({
-          text: z.string().min(1).describe("Exact text to type, e.g. the search term from the user's request."),
-          field: z.string().optional().describe("Field name as shown on screen, if you know it. Omit to let Jev pick the visible field."),
-          submit: z.boolean().optional().describe("Press Enter after typing. Omit to let Jev decide."),
-        })).max(10).optional().describe(
-          "Text the task needs, typed once each when a matching field is visible. Jev never invents text; this is how you give it. " +
-            "Not for passwords or secrets: inputs are sent to Jev and saved in the run log.",
-        ),
-        max_steps: z.number().int().min(1).max(50).optional().describe("Step budget for this call. Default 12."),
-      },
+        "Do a whole GUI task in a native app or a browser tab in one call: TypeSafe's Jev picks each click and Cua Driver performs it, about a second per step. " +
+        "Give the end state as `goal` and any text the task needs as `inputs`. With an exact `success` check a match returns 'done'; " +
+        "otherwise model-judged completion returns 'unverified', so read final_view. If Jev gets stuck it returns 'handoff' with what it saw; " +
+        "continue with resume. Native app: `app`. Browser: `url` (optionally `browser`). " +
+        "Several independent tasks? Use run_tasks instead: they run at the same time.",
+      inputSchema: task,
     },
-    safe(async ({ goal, app, url, browser, window, success, inputs, max_steps }) =>
-      summarize(await startRun({ goal, app, url, browser, window, success, inputs, options: { maxSteps: max_steps } })),
-    ),
+    safe(runOne),
+  );
+
+  server.registerTool(
+    "run_tasks",
+    {
+      title: "Run independent GUI tasks at the same time",
+      description:
+        "Run several independent tasks at once, each in its own app or browser tab, each exactly like run_task. Much faster than calling " +
+        "run_task one after another. One task per app (a second task in the same app returns 'busy'). Returns one result per task, in order.",
+      inputSchema: { tasks: z.array(z.object(task)).min(1).max(5) },
+    },
+    safe(async ({ tasks }) => ({
+      results: await Promise.all(tasks.map((t) => runOne(t).catch((e) => ({ error: e instanceof Error ? e.message : String(e) })))),
+    })),
   );
 
   server.registerTool(
