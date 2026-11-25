@@ -15,7 +15,7 @@ import { configPath, jevdriveHome, readConfig, writeConfig } from "./config";
 import { createTypeSafeClient } from "./decide/client";
 import { JEV_MODEL } from "./decide/jev";
 
-const MIN_CUA = [0, 56, 0];
+const MIN_CUA = [0, 62, 1]; // the daemon version tested with the pinned @trycua/cua-driver SDK
 const INSTALL_CMD =
   process.platform === "win32"
     ? "irm https://cua.ai/driver/install.ps1 | iex"
