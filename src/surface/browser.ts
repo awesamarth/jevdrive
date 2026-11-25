@@ -14,7 +14,7 @@ import { CuaError } from "../driver/cua";
 import type { Candidate } from "../candidates/tree";
 import { PAGE_LOAD_BUDGET_MS, SCROLL_OPTIONS, type ActOutcome, type BrowserMode, type Observation, type Surface, type SurfaceRef } from "./types";
 import { CHROMIUM_BROWSERS, frontmostRunningBrowser, resolveBrowser, type BrowserApp } from "./browsers";
-import { clickViewChanged, usableBrowserSnapshot, type BrowserSnapshot } from "./browser-readiness";
+import { clickViewChanged, usableBrowserSnapshot, wholePageVisible, type BrowserSnapshot } from "./browser-readiness";
 import { matchPageLink, matchPageSection, linkLabelKey, linkSearchLabels, scopedLinkGoal, NEAR_VIEWPORT, type PageLinkRef } from "./link-search";
 
 const SCROLL_PX = 600;
@@ -251,7 +251,11 @@ export class BrowserSurface implements Surface {
 
     const candidates = this.clickCandidates(this.refs);
     const key = pageKey(this.page.url);
-    if (/^https?:\/\//.test(key)) {
+    // On a page that fits the screen every link is already an option, so scrolling and a page-wide
+    // link lookup can't find anything new; offering them only splits Jev's choice (a 5-link page
+    // put 0.46 on scroll and 0.31 on lookup, 0.20 on the right link, and handed off).
+    const fits = wholePageVisible(snap);
+    if (/^https?:\/\//.test(key) && !fits) {
       const nearby = new Set(candidates.filter((c) => c.role === "link").map((c) => linkLabelKey(c.label)));
       const pageTitle = linkLabelKey((this.page.title ?? "").split(/\s+[-–—|]\s+/u, 1)[0] ?? "");
       for (const label of this.lookupLabels) {
@@ -265,7 +269,7 @@ export class BrowserSurface implements Surface {
       }
     }
     for (const opt of SCROLL_OPTIONS) {
-      if (opt.kind === "scroll_down" && this.atBottom) continue;
+      if (opt.kind === "scroll_down" && (this.atBottom || fits)) continue;
       if (opt.kind === "scroll_up" && !(this.atBottom && this.screensDown > 0)) continue;
       candidates.push(opt);
     }

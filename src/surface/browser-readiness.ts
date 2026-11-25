@@ -13,7 +13,7 @@ export interface BrowserSnapshot {
   outline?: string;
   refs?: PageLinkRef[];
   content_refs?: ContentRef[];
-  snapshot?: { id?: string; complete?: boolean; scope?: string };
+  snapshot?: { id?: string; complete?: boolean; scope?: string; omitted?: { offscreen?: number } };
 }
 
 /** Cua exposes rendered semantics, not document load state. A title or document root alone
@@ -24,6 +24,12 @@ export function usableBrowserSnapshot(snap: BrowserSnapshot): boolean {
   const rendered = (r: ContentRef) => NEAR_VIEWPORT.has(r.visibility ?? "") || r.visibility === "offscreen";
   return !!snap.refs?.some(rendered) ||
     (!!snap.outline?.trim() && !!snap.content_refs?.some((r) => r.role !== "rootwebarea" && rendered(r)));
+}
+
+/** Cua's snapshot proves the whole page is on screen: nothing omitted or ranked outside the viewport. */
+export function wholePageVisible(snap: BrowserSnapshot): boolean {
+  return snap.snapshot?.complete === true && snap.snapshot.omitted?.offscreen === 0 &&
+    [...(snap.refs ?? []), ...(snap.content_refs ?? [])].every((r) => r.visibility === "in_viewport");
 }
 
 const withoutFocus = (outline = "") => outline.replace(/ \[([^\]\n]+)\]$/gm, (_suffix, attributes: string) => {
