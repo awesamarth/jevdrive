@@ -1,5 +1,6 @@
 import * as cua from "../src/driver/cua";
-import { chromeAbacus } from "./chrome";
+import { chromeAbacus, chromeExplore } from "./chrome";
+import { finderArchive } from "./finder";
 
 interface ResultCheck { pass: boolean; observed: unknown }
 export interface Task {
@@ -10,6 +11,8 @@ export interface Task {
   preflight?(): Promise<void>;
   reset(): Promise<cua.WindowRef>;
   grade(state: cua.WindowRef): Promise<ResultCheck>;
+  /** After grading, outside the timed interval: close what reset opened. A failure stops the batch. */
+  cleanup?(state: cua.WindowRef): Promise<void>;
 }
 
 function display(tree: string) {
@@ -154,4 +157,4 @@ export const retiredNotionTask: Task = {
   },
 };
 
-export const tasks = [calculator, chromeAbacus];
+export const tasks = [calculator, chromeAbacus, finderArchive, chromeExplore];

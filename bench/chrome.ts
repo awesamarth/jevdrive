@@ -26,6 +26,7 @@ interface PageRead {
   status: string;
   page?: { title?: string; url?: string };
   content_refs?: { role: string; name?: string; visibility?: string }[];
+  refs?: { role: string; name?: string }[];
 }
 
 function urlIs(url: string | undefined, expected: string) {
@@ -165,6 +166,69 @@ export const chromeAbacus: Task = {
     return {
       pass: urlIs(url, GOAL) && s.page?.title === "Abacus - Wikipedia",
       observed: { originalTab: true, url: isPublicFixture ? url : "[outside fixture]", title: isPublicFixture ? s.page?.title : undefined },
+    };
+  },
+};
+
+// Link exploration on a small local site (no network): home → Geography → Europe → Norway →
+// Coastal landforms → Fjord, five pages of 4–5 links each. The agent must find the path itself.
+const ATLAS: Record<string, { title: string; links: [string, string][] }> = {
+  "/": { title: "Atlas of Everything", links: [["History", "/history"], ["Science", "/science"], ["Geography", "/geography"], ["Arts", "/arts"], ["Sports", "/sports"]] },
+  "/geography": { title: "Geography", links: [["Africa", "/africa"], ["Asia", "/asia"], ["Europe", "/europe"], ["Oceans", "/oceans"], ["South America", "/south-america"]] },
+  "/europe": { title: "Europe", links: [["France", "/france"], ["Italy", "/italy"], ["Norway", "/norway"], ["Poland", "/poland"], ["Spain", "/spain"]] },
+  "/norway": { title: "Norway", links: [["Cities", "/norway-cities"], ["Coastal landforms", "/norway-coast"], ["Cuisine", "/norway-food"], ["Language", "/norway-language"]] },
+  "/norway-coast": { title: "Coastal landforms of Norway", links: [["Beaches", "/beaches"], ["Cliffs", "/cliffs"], ["Fjord", "/fjord"], ["Islands", "/islands"], ["Skerries", "/skerries"]] },
+  "/fjord": { title: "Fjord", links: [["Back to the atlas", "/"]] },
+};
+let atlas: ReturnType<typeof Bun.serve> | undefined;
+const atlasUrl = (path: string) => {
+  atlas ??= Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+    const p = new URL(req.url).pathname;
+    const page = ATLAS[p] ?? { title: p.slice(1).replace(/-/g, " ") || "Page", links: [["Back to the atlas", "/"]] as [string, string][] };
+    const body = `<h1>${page.title}</h1>` + (p === "/fjord" ? "<p>A fjord is a long, narrow inlet with steep sides, created by a glacier.</p>" : "") +
+      `<ul>${page.links.map(([t, h]) => `<li><a href="${h}">${t}</a></li>`).join("")}</ul>`;
+    return new Response(`<!doctype html><title>${page.title}</title><body style="font: 20px sans-serif">${body}</body>`, { headers: { "Content-Type": "text/html" } });
+  } });
+  return new URL(path, atlas.url).href;
+};
+
+export const chromeExplore: Task = {
+  id: "chrome-explore-fjord",
+  browser: true,
+  prompt: "In the already-open dedicated Google Chrome window, find this site's page about the Fjord by following its links from the home page, and leave that page displayed in the same tab. Do not type a URL or open another tab.",
+  jevdriveInstructions: "Use the existing dedicated Chrome tab. For jevdrive run_task pass app 'Google Chrome', browser 'mine', window 'Atlas of Everything', and no url. Here 'mine' means attach to the fixture that is already open, not a personal profile. Do not launch a replacement browser or use another tool.",
+  async preflight() {
+    const w = await chromeExplore.reset();
+    const product = await BrowserSurface.open("mine", { browser: CHROME, windowTitle: "Atlas of Everything" });
+    const s = await product.observe();
+    if (product.pid !== w.pid || product.ref().window_id !== w.window_id || s.url !== atlasUrl("/")) {
+      throw new Error("jevdrive did not bind the exact existing dedicated tab; browser arms would not be comparable.");
+    }
+    console.log(`Chrome fixture: dedicated PID ${w.pid}, window ${w.window_id}, one tab at the local atlas`);
+  },
+  async reset() {
+    fixture ??= await startChrome();
+    const { w, tab } = fixture;
+    if (!(await oneNativeTab(w))) throw new Error("Expected only one tab in dedicated Chrome.");
+    await readPage(tab);
+    const start = atlasUrl("/");
+    await cua.call("browser_navigate", { ...tab, url: "about:blank" });
+    await cua.call("browser_navigate", { ...tab, url: start });
+    for (let n = 0; n < 40; n++) {
+      const s = await readPage(tab);
+      if (s.status === "ok" && s.page?.url === start && s.page.title === "Atlas of Everything" && s.refs?.some((r) => r.role === "link" && r.name === "Geography")) return w;
+      await Bun.sleep(150);
+    }
+    throw new Error("Dedicated Chrome did not show the atlas home page.");
+  },
+  async grade(w) {
+    if (!fixture || !(await oneNativeTab(w))) return { pass: false, observed: { originalTab: false } };
+    const s = await readPage(fixture.tab);
+    if (s.status !== "ok") throw new Error("No readable final browser state.");
+    const onSite = !!s.page?.url?.startsWith(atlasUrl("/"));
+    return {
+      pass: s.page?.url === atlasUrl("/fjord") && s.page?.title === "Fjord",
+      observed: { originalTab: true, url: onSite ? s.page?.url : "[outside fixture]", title: onSite ? s.page?.title : undefined },
     };
   },
 };

@@ -1,5 +1,7 @@
 // GUI benchmark. Run only on an idle desktop: the arms share one macOS session.
 import { appendFile, mkdir, readdir } from "node:fs/promises";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import * as cua from "../src/driver/cua";
 import type { RunRecord } from "../src/loop/run";
@@ -14,15 +16,35 @@ type Arm = (typeof ARMS)[number];
 const COMMON = [
   "--disable", "shell_tool", "--disable", "multi_agent", "--disable", "hooks", "--disable", "apps",
   "--enable", "skip_host_skill_discovery", "-c", 'web_search="disabled"', "-c", "project_doc_max_bytes=0",
+  "-c", "suppress_unstable_features_warning=true",
 ];
 const controls = [...ARMS, "node_repl"];
 const discoveryOnly = new Set(["list_mcp_resources", "list_mcp_resource_templates"]);
 // Approve only the native navigation tools needed for this authorized benchmark,
 // and only for these invocations. Keep the shell and other MCP servers off.
 const nativeTools = ["list_apps", "launch_app", "list_windows", "get_window_state", "click", "double_click", "press_key", "hotkey", "scroll", "run_steps", "run_script", "verify_state", "start_session", "end_session", "set_agent_cursor_enabled"];
-const browserTools = ["get_browser_state", "browser_click", "browser_pointer", "type_text"];
+// browser_prepare: Cua 0.62.1 refuses get_browser_state until it attaches. No browser_navigate (URL shortcuts).
+const browserTools = ["browser_prepare", "get_browser_state", "browser_click", "browser_pointer", "browser_type", "type_text"];
+// Skills: each arm sees only its own product's skill (as installed by that product); ChatGPT computer use
+// ships none. `skip_host_skill_discovery` does not hide ~/.agents/skills: before Nov 26 every arm saw
+// every installed skill's description, including jevdrive's and cua-driver's (checked with
+// `codex debug prompt-input`).
+const OWN_SKILL: Record<Arm, string | undefined> = { cua_repl: undefined, "cua-driver": "cua-driver", jevdrive: "jevdrive" };
+const installedSkills = [join(homedir(), ".agents", "skills"), join(homedir(), ".codex", "skills")].flatMap((dir) => {
+  try {
+    return readdirSync(dir).flatMap((name) => {
+      const file = join(dir, name, "SKILL.md");
+      return existsSync(file) ? [{ name, path: realpathSync(file) }] : [];
+    });
+  } catch { return []; }
+});
+const skillArgs = (arm: Arm) => {
+  const off = installedSkills.filter((s) => s.name !== OWN_SKILL[arm]).map((s) => `{path=${JSON.stringify(s.path)},enabled=false}`);
+  return ["-c", `skills.config=[${off.join(",")}]`, "-c", "skills.bundled.enabled=false"];
+};
 const armArgs = (arm: Arm) => [
   ...COMMON,
+  ...skillArgs(arm),
   ...(arm === "cua_repl" ? [] : ["--disable", "plugins", "--disable", "computer_use"]),
   // Disabling plugins removes cua_repl entirely; a partial override for it would be an invalid transport.
   ...controls.filter((name) => name !== arm && name !== "cua_repl").flatMap((name) => ["-c", `mcp_servers.${name}.enabled=false`]),
@@ -51,7 +73,15 @@ async function preflight(cwd: string) {
     if (cmd.exitCode !== 0) throw new Error(`Codex MCP preflight failed for ${arm}: ${cmd.stderr.toString().slice(0, 400)}`);
     const enabled = (JSON.parse(cmd.stdout.toString()) as { name: string; enabled: boolean }[]).filter((x) => x.enabled).map((x) => x.name);
     if (enabled.length !== 1 || enabled[0] !== arm) throw new Error(`${arm}: unexpected enabled MCP tools: ${enabled.join(", ")}`);
-    console.log(`preflight ${arm}: only its own MCP server is enabled`);
+    // What the model would see (no API call): no other product's skill or name.
+    const prompt = Bun.spawnSync(["codex", "debug", "prompt-input", ...armArgs(arm), "preflight"], { cwd, stdin: "ignore" });
+    if (prompt.exitCode !== 0) throw new Error(`${arm}: prompt preflight failed: ${prompt.stderr.toString().slice(0, 300)}`);
+    const text = prompt.stdout.toString();
+    const leaked = ["jevdrive", "cua-driver"].filter((name) => name !== OWN_SKILL[arm] && text.toLowerCase().includes(name));
+    if (leaked.length) throw new Error(`${arm}: the model prompt mentions ${leaked.join(", ")}`);
+    const own = OWN_SKILL[arm];
+    if (own && !text.includes(`- ${own}: `)) throw new Error(`${arm}: its own skill ${own} is missing from the prompt`);
+    console.log(`preflight ${arm}: only its own MCP server is enabled; prompt has ${own ? `only the ${own} skill` : "no skills"}`);
   }
 }
 
@@ -70,7 +100,7 @@ async function readJevRuns(path: string) {
 
 function toolApprovals(arm: Arm, task: Task) {
   if (arm === "cua_repl") return [];
-  const tools = arm === "cua-driver" ? [...nativeTools, ...(task.browser ? browserTools : [])] : ["run_task", "resume", "status", "stop"];
+  const tools = arm === "cua-driver" ? [...nativeTools, ...(task.browser ? browserTools : [])] : ["run_task", "run_tasks", "resume", "status", "stop"];
   return ["-c", `mcp_servers.${arm}.enabled_tools=${JSON.stringify(tools)}`,
     ...tools.flatMap((tool) => ["-c", `mcp_servers.${arm}.tools.${tool}.approval_mode="approve"`])];
 }
@@ -102,6 +132,7 @@ async function sample(task: Task, arm: Arm, repeat: number, root: string, cwd: s
     gradeError = e instanceof cua.CuaError ? `Cua ${e.tool} failed` : String(e);
     return { pass: false, observed: null };
   });
+  await task.cleanup?.(state);
   let traceError: string | undefined;
   const events = (await Bun.file(join(runDir, "codex.jsonl")).text()).split("\n").filter(Boolean).flatMap((line) => {
     try { return [JSON.parse(line) as Event]; }
@@ -173,4 +204,7 @@ async function main() {
 
 try { await main(); }
 catch (e) { console.error(e instanceof cua.CuaError ? `Cua ${e.tool} failed (raw window data suppressed).` : String(e)); process.exitCode = 1; }
-finally { await cua.shutdown(); }
+finally {
+  await cua.shutdown();
+  process.exit(process.exitCode ?? 0); // a task's local fixture server would keep the process alive
+}
