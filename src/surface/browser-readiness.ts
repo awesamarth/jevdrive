@@ -41,5 +41,9 @@ const withoutFocus = (outline = "") => outline.replace(/ \[([^\]\n]+)\]$/gm, (_s
  * on that signal alone. Preserve the actual outline returned to Jev, including focus. */
 export function clickViewChanged(before: BrowserSnapshot, after: BrowserSnapshot): boolean {
   return before.page?.url !== after.page?.url || before.page?.title !== after.page?.title ||
-    (before.outline !== after.outline && withoutFocus(before.outline) !== withoutFocus(after.outline));
+    (before.outline !== after.outline && sameLines(withoutFocus(before.outline)) !== sameLines(withoutFocus(after.outline)));
 }
+
+/** Cua lists equally ranked nodes in a different order on each read of an unchanged page, so a
+ * reorder alone is not a change (see `fingerprint` in loop/progress.ts). */
+const sameLines = (outline: string) => outline.split("\n").sort().join("\n");

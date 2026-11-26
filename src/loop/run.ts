@@ -459,7 +459,7 @@ async function drive(
         if (successMatches(r.success, obs)) return finish("done", "done");
         view = { ...obs, candidates: [...obs.candidates, ...inputOptions(r, obs)] };
       }
-      const fp = fingerprint(obs.text, volatile);
+      const fp = fingerprint(obs.text, volatile, surface.kind === "browser");
       recent.push(fp);
       r.snapshot_id = obs.snapshotId;
       const candidates = view.candidates;
@@ -523,7 +523,7 @@ async function drive(
       obs = act.obs;
       lastObs = obs;
       retriedStale = false;
-      const next = fingerprint(obs.text, volatile);
+      const next = fingerprint(obs.text, volatile, surface.kind === "browser");
       const titleChanged = !!obs.title && obs.title !== oldTitle;
       entry.changed = titleChanged || next !== fp;
       const unchanged = cand.kind === "scroll_down" || cand.kind === "scroll_up"

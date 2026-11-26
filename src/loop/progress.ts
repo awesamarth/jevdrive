@@ -19,9 +19,13 @@ export function volatileShapes(first: string, second: string): Set<string> {
   return out;
 }
 
-export function fingerprint(tree: string, volatile: Set<string>): string {
-  return tree
-    .split("\n")
-    .map((l) => (volatile.has(shape(l)) ? shape(l) : stable(l)))
-    .join("\n");
+/**
+ * `unordered`: compare the multiset of lines, not their order. Cua's browser snapshots (0.62.1) list
+ * equally ranked nodes in a different order on each read of an unchanged page; measured on
+ * Wikipedia in Brave, 354 identical lines reshuffled on every read, so five presses on a focused
+ * search box each looked like progress and the run burned its step budget instead of handing off.
+ */
+export function fingerprint(tree: string, volatile: Set<string>, unordered = false): string {
+  const lines = tree.split("\n").map((l) => (volatile.has(shape(l)) ? shape(l) : stable(l)));
+  return (unordered ? lines.sort() : lines).join("\n");
 }
