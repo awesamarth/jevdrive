@@ -87,4 +87,4 @@ Built on [Cua Driver](https://github.com/trycua/cua) and [TypeSafe Jev](https://
 
 ## License
 
-TBD
+MIT

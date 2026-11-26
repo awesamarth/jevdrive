@@ -1,7 +1,6 @@
 {
   "name": "jevdrive",
   "type": "module",
-  "private": true,
   "devDependencies": {
     "@types/bun": "latest",
     "esbuild": "^0.28.2"
@@ -38,9 +37,11 @@
   "files": [
     "dist",
     "skills",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=22"
-  }
+  },
+  "license": "MIT"
 }
