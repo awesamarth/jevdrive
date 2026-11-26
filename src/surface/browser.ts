@@ -143,7 +143,16 @@ export class BrowserSurface implements Surface {
   /** Browser capabilities are session-scoped. Never replace an existing-profile tab by guessing. */
   static async reopen(ref: Extract<SurfaceRef, { kind: "browser" }>, claim?: (pid: number) => Promise<void>): Promise<{ surface: BrowserSurface; note?: string }> {
     if (ref.mode === "mine") {
-      throw new Error("the original browser tab binding expired or belongs to another process; select the intended tab and start a new run");
+      // Browser bindings end with the Cua session, i.e. with the process (each CLI command). Rebind only
+      // the same tab: same browser process and window, and the one tab there showing the exact URL the
+      // run left. Anything else (window closed, tab navigated, two tabs at that URL) is refused.
+      const app = resolveBrowser(ref.browser);
+      const expired = "the original browser tab binding expired, and the same window no longer shows exactly one tab at the run's URL; select the intended tab and start a new run";
+      if (!app || !ref.url || !ref.window_id) throw new Error(expired);
+      await claim?.(ref.pid);
+      const { win, tab } = await attach(ref.pid, "mine", undefined, app.name, ref.url, { windowId: ref.window_id, appName: app.name })
+        .catch((e) => { throw new Error(`${expired} (${e instanceof Error ? e.message : String(e)})`.slice(0, 600)); });
+      return { surface: new BrowserSurface(app, "mine", ref.pid, win.window_id, tab, { width: win.bounds?.width ?? 1200, height: win.bounds?.height ?? 800 }) };
     }
     const surface = await BrowserSurface.open("isolated", { url: ref.url, browser: ref.browser, claim });
     return {
@@ -488,9 +497,15 @@ export class BrowserSurface implements Surface {
   }
 }
 
-async function waitForWindow(pid: number, title?: string): Promise<any> {
+async function waitForWindow(pid: number, title?: string, exact?: { windowId: number; appName: string }): Promise<any> {
   for (let i = 0; i < 30; i++) {
     const { windows } = await cua.call<{ windows: any[] }>("list_windows", { pid });
+    if (exact) {
+      // Rebinding a known window: that window of that app or nothing (no waiting, no other window).
+      const w = windows.find((x) => x.window_id === exact.windowId && x.app_name === exact.appName);
+      if (!w) throw new Error(`window ${exact.windowId} of ${exact.appName} (pid ${pid}) is gone`);
+      return w;
+    }
     const w = cua.pickWindow(windows, title?.toLowerCase());
     if (w) return w;
     await sleep(250);
@@ -510,10 +525,12 @@ async function attach(
   browserName = "browser",
   /** Bind the tab showing this URL (a tab we just opened), not whatever tab was active before. */
   wantUrl?: string,
+  /** Only this window (resuming a run on the user's own browser). */
+  exact?: { windowId: number; appName: string },
 ): Promise<{ win: any; tab: Tab }> {
   let prepared = false;
   for (let i = 0; ; i++) {
-    const win = await waitForWindow(pid, title);
+    const win = await waitForWindow(pid, title, exact);
     try {
       const b = await cua.call<{
         status: string;

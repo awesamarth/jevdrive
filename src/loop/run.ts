@@ -307,6 +307,8 @@ export async function resumeRun(
       if (s) return s;
       if (!r.surface) throw new Error("this run never opened a window; start a new run_task");
       if (r.surface.kind === "native") return NativeSurface.reopen(r.surface, r.window_hint, !!opts.type || !!r.require_original);
+      // The user's own browser: reopen rebinds the original tab or refuses, never a replacement.
+      if (r.surface.mode === "mine") return (await BrowserSurface.reopen(r.surface, claim)).surface;
       if (r.require_original) throw new Error("the original tab is unavailable; refusing to resume on a replacement");
       if (opts.type && r.surface.mode === "isolated") throw new Error("the original tab is gone; refusing to type into a fresh isolated tab");
       const re = await BrowserSurface.reopen(r.surface, claim);
