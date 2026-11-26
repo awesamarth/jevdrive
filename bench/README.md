@@ -37,7 +37,8 @@ Calculator is complete. To run the Chrome row, ensure no existing Chrome instanc
 | Calculator: `7 + 6` | Basic mode, display `0`, no previous expression | Display `13` and completed `7+6` | Runnable |
 | Clock: show Stopwatch | World Clock tab | Stopwatch selected; don't start it | Reset/grader to validate |
 | System Settings: open Appearance | A fixed non-Appearance pane | Appearance pane visible; no settings changed | Reset/grader to validate |
-| Finder: open `Archive` | Dedicated fixture folder at its root | Same target window is in `Projects/Archive`; don't touch other files | Check for unrelated Desktop content in observations |
+| Finder: open `Archive` (`finder-open-archive`) | Fresh fixture folder and window per sample, at its root | Same window titled Archive and showing the marker folder; fixture windows closed after grading | Runnable |
+| Dedicated Chrome: local atlas → Fjord (`chrome-explore-fjord`) | Home page of a local 6-page link site in the fixture tab | Original tab at `/fjord`, title Fjord | Runnable |
 | Spotify: open `gym` | Liked Songs open, playback paused | `gym` playlist heading visible, playback not started | Validate repeatable reset; independent screenshot grading |
 | Dedicated Chrome: Calculator article → Abacus article | Start at the top of Calculator in the one signed-out fixture tab | Original tab displays the Abacus URL and title; inspect traces for direct-URL shortcuts | Runnable with fixture preflight |
 | Existing-profile Brave | Only an agreed public test tab in the user's running browser | Same task final page; no interaction with personal tabs | Separate results; report unsupported arms instead of switching browsers |
