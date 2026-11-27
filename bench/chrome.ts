@@ -91,9 +91,10 @@ async function startChrome() {
       throw new Error(`Unexpected additional Chrome window; metadata: ${windowMetadata(wins)}. Refusing to continue.`);
     }
     if (w?.is_on_screen) {
+      // A just-opened window can report its tab before it is marked active; keep polling.
       const tab = uniqueTab(await browser(w));
-      if (!tab) throw new Error("The dedicated browser did not open with one active tab.");
-      return { w, tab };
+      if (tab) return { w, tab };
+      if (n === 29) throw new Error("The dedicated browser did not open with one active tab.");
     }
     await Bun.sleep(250);
   }
