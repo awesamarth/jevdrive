@@ -1,7 +1,7 @@
 // GUI benchmark. Run only on an idle desktop: the arms share one macOS session.
-import { appendFile, mkdir, readdir } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir } from "node:fs/promises";
 import { existsSync, readdirSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import * as cua from "../src/driver/cua";
 import type { RunRecord } from "../src/loop/run";
@@ -169,7 +169,8 @@ async function main() {
   if (!path || !path.startsWith("/") || !task || (mode !== undefined && mode !== "--resume" && mode !== "--preflight")) {
     throw new Error(`usage: bun bench/run.ts /absolute/output-directory [${tasks.map((t) => t.id).join("|")}] [--resume|--preflight]`);
   }
-  const cwd = join(path, "sandbox");
+  // Codex puts its working directory in the model prompt; a path under ~/.jevdrive would name jevdrive to every arm.
+  const cwd = await mkdtemp(join(tmpdir(), "gui-bench-"));
   const completed = new Set<string>();
   if (mode === "--resume") {
     const lines = (await Bun.file(join(path, "results.jsonl")).text()).split("\n").filter(Boolean);
@@ -185,7 +186,6 @@ async function main() {
     }
   } else {
     await mkdir(path, { mode: 0o700 }); // refuse to mix with a previous batch
-    await mkdir(cwd, { mode: 0o700 });
   }
   await preflight(cwd);
   await task.preflight?.();
