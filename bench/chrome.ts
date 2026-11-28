@@ -1,3 +1,6 @@
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import * as cua from "../src/driver/cua";
 import { parseTree } from "../src/candidates/tree";
 import { BrowserSurface } from "../src/surface/browser";
@@ -82,6 +85,16 @@ async function startChrome() {
     throw new Error("A Chrome instance is already running. Refusing to risk binding any existing Chrome profile.");
   }
   // Session-owned, signed-out and disposable. It is neither the user's Chrome profile nor their Brave.
+  // A named profile is killed when the session ends, so Chrome would show a "Restore pages?" bubble
+  // (an extra window) on the next launch; mark the last exit normal first.
+  if (process.env.BENCH_CHROME_PROFILE) {
+    const prefs = join(homedir(), "Library/Application Support/CuaDriver/BrowserProfiles", process.env.BENCH_CHROME_PROFILE, "Default/Preferences");
+    if (existsSync(prefs)) {
+      const p = JSON.parse(readFileSync(prefs, "utf8"));
+      p.profile = { ...p.profile, exit_type: "Normal", exited_cleanly: true };
+      writeFileSync(prefs, JSON.stringify(p));
+    }
+  }
   const p = await cua.call<{ prepared_pid?: number }>("browser_prepare", { allow_launch: true, profile: process.env.BENCH_CHROME_PROFILE ? { mode: "isolated_named", name: process.env.BENCH_CHROME_PROFILE } : { mode: "isolated_new" } });
   if (!p.prepared_pid) throw new Error("Driver did not return a dedicated Chrome PID.");
   for (let n = 0; n < 30; n++) {
