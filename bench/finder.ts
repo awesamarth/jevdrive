@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as cua from "../src/driver/cua";
 import { windowOnly } from "../src/candidates/tree";
-import type { Task } from "./tasks";
+import { place, type Task } from "./tasks";
 
 const TITLE = "Jev Finder Bench";
 const MARKER = "Archive verification folder";
@@ -58,6 +58,7 @@ export const finderArchive: Task = {
       if (fresh.length > 1) throw new Error("Finder: more than one new window appeared at reset.");
       const w = fresh[0];
       if (w && w.pid === opened.pid && w.title === TITLE) {
+        await place(w);
         const s = await cua.observe(w);
         if (s.window_title !== TITLE || !windowOnly(s.tree_markdown ?? "").includes("Projects")) throw new Error("Finder start was not verified.");
         return { pid: w.pid, window_id: w.window_id, title: TITLE } as cua.WindowRef;

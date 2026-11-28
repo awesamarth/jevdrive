@@ -1,7 +1,7 @@
 import * as cua from "../src/driver/cua";
 import { parseTree } from "../src/candidates/tree";
 import { BrowserSurface } from "../src/surface/browser";
-import type { Task } from "./tasks";
+import { place, type Task } from "./tasks";
 
 const START = "https://en.wikipedia.org/wiki/Calculator";
 const GOAL = "https://en.wikipedia.org/wiki/Abacus";
@@ -82,7 +82,7 @@ async function startChrome() {
     throw new Error("A Chrome instance is already running. Refusing to risk binding any existing Chrome profile.");
   }
   // Session-owned, signed-out and disposable. It is neither the user's Chrome profile nor their Brave.
-  const p = await cua.call<{ prepared_pid?: number }>("browser_prepare", { allow_launch: true, profile: { mode: "isolated_new" } });
+  const p = await cua.call<{ prepared_pid?: number }>("browser_prepare", { allow_launch: true, profile: process.env.BENCH_CHROME_PROFILE ? { mode: "isolated_named", name: process.env.BENCH_CHROME_PROFILE } : { mode: "isolated_new" } });
   if (!p.prepared_pid) throw new Error("Driver did not return a dedicated Chrome PID.");
   for (let n = 0; n < 30; n++) {
     const wins = (await chromeWindows()).filter((x) => !isAuxiliary(x, p.prepared_pid!));
@@ -93,7 +93,7 @@ async function startChrome() {
     if (w?.is_on_screen) {
       // A just-opened window can report its tab before it is marked active; keep polling.
       const tab = uniqueTab(await browser(w));
-      if (tab) return { w, tab };
+      if (tab) { await place(w); return { w, tab }; }
       if (n === 29) throw new Error("The dedicated browser did not open with one active tab.");
     }
     await Bun.sleep(250);
