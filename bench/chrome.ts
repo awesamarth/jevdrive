@@ -143,11 +143,13 @@ async function waitForArticle(tab: Tab, url: string, title: string) {
 
 let fixture: Awaited<ReturnType<typeof startChrome>> | undefined;
 
-// Another session's browser_prepare on this window invalidates our tab handle; bind the same window's single tab again.
-async function rebind(w: cua.WindowRef): Promise<Tab> {
-  const tab = uniqueTab(await browser(w));
-  if (!tab) throw new Error("Fixture window no longer has exactly one active tab.");
-  return tab;
+// Grade through accessibility (window title + address bar), not CDP: an arm's browser_prepare or
+// end_session can invalidate or demote the harness's browser binding.
+async function finalPage(w: cua.WindowRef): Promise<{ title?: string; url?: string }> {
+  const s = await cua.call<{ window_title?: string; tree_markdown?: string }>("get_window_state", { pid: w.pid, window_id: w.window_id, include_screenshot: false, query: "Address and search bar", max_elements: 400 });
+  const addr = /AXTextField "Address and search bar" = "([^"]*)"/.exec(s.tree_markdown ?? "")?.[1];
+  const url = addr && !/^[a-z]+:\/\//i.test(addr) ? (addr.startsWith("127.0.0.1") || addr.startsWith("localhost") ? "http://" : "https://") + addr : addr;
+  return { title: s.window_title, url };
 }
 
 // A fresh fixture Chrome per sample: an arm ending its own Cua session can close or detach a shared one.
@@ -193,13 +195,12 @@ export const chromeAbacus: Task = {
     if (!fixture || !(await oneNativeTab(w))) {
       return { pass: false, observed: { originalTab: false } };
     }
-    const s = await readPage(await rebind(w));
-    if (s.status !== "ok") throw new Error("No readable final browser state.");
-    const url = s.page?.url;
+    const s = await finalPage(w);
+    const url = s.url;
     const isPublicFixture = urlIs(url, START) || urlIs(url, GOAL);
     return {
-      pass: urlIs(url, GOAL) && s.page?.title === "Abacus - Wikipedia",
-      observed: { originalTab: true, url: isPublicFixture ? url : "[outside fixture]", title: isPublicFixture ? s.page?.title : undefined },
+      pass: urlIs(url, GOAL) && s.title === "Abacus - Wikipedia",
+      observed: { originalTab: true, url: isPublicFixture ? url : "[outside fixture]", title: isPublicFixture ? s.title : undefined },
     };
   },
 };
@@ -258,12 +259,11 @@ export const chromeExplore: Task = {
   cleanup: closeChrome,
   async grade(w) {
     if (!fixture || !(await oneNativeTab(w))) return { pass: false, observed: { originalTab: false } };
-    const s = await readPage(await rebind(w));
-    if (s.status !== "ok") throw new Error("No readable final browser state.");
-    const onSite = !!s.page?.url?.startsWith(atlasUrl("/"));
+    const s = await finalPage(w);
+    const onSite = !!s.url?.startsWith(atlasUrl("/"));
     return {
-      pass: s.page?.url === atlasUrl("/fjord") && s.page?.title === "Fjord",
-      observed: { originalTab: true, url: onSite ? s.page?.url : "[outside fixture]", title: onSite ? s.page?.title : undefined },
+      pass: s.url === atlasUrl("/fjord") && s.title === "Fjord",
+      observed: { originalTab: true, url: onSite ? s.url : "[outside fixture]", title: onSite ? s.title : undefined },
     };
   },
 };
