@@ -285,7 +285,10 @@ export class BrowserSurface implements Surface {
     if (!waitReady) return snap;
     let backoff = beforeClick ? 50 : 100;
     while (true) {
-      const usable = usableBrowserSnapshot(snap);
+      // A new URL over the old page's exact content: the browser committed the navigation but still
+      // shows the previous document. Not ready yet (reading it made Jev see one page under another's URL).
+      const oldDocument = !!beforeClick && snap.page?.url !== beforeClick.page?.url && !!snap.outline && snap.outline === beforeClick.outline;
+      const usable = usableBrowserSnapshot(snap) && !oldDocument;
       if (usable && (!beforeClick || clickViewChanged(beforeClick, snap))) return snap;
       const budget = usable ? UNCHANGED_CLICK_RETRY_MS : EMPTY_PAGE_RETRY_MS;
       const remaining = started + budget - performance.now();
