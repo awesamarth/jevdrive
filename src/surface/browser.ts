@@ -51,6 +51,8 @@ const clean = (s: string) => s.replace(/\s+/g, " ").trim().slice(0, 100);
 const SKIP_ROLES = new Set(["statictext", "generic", "inlinetextbox"]);
 const clickable = (r: Ref) => r.actions?.includes("click") && !!r.name && !!clean(r.name) && !SKIP_ROLES.has(r.role);
 const pageKey = (url?: string) => url?.split("#", 1)[0] ?? "";
+/** Lowercase words joined by single spaces (letters and digits only), for whole-word matching. */
+const words = (s: string) => s.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 
 /** How the page's clickable elements moved since `seen` (ids with #n ordinals shift if a duplicate appears or goes). */
 function compareActions(seen: Observation, now: Candidate[], url?: string): "same" | "grew" | "changed" {
@@ -85,6 +87,8 @@ export class BrowserSurface implements Surface {
   /** Pages (URL without #fragment) where a wait ended with no change: not offered there again. */
   private waitedInVain = new Set<string>();
   private pendingRead?: Promise<BrowserSnapshot | "failed">;
+  /** Off-screen links offered as find_link options in the latest AX read: label key → element token. */
+  private readonly offscreenLinks = new Map<string, string>();
 
   private constructor(
     readonly app: BrowserApp,
@@ -199,10 +203,16 @@ export class BrowserSurface implements Surface {
     // Chrome's AX tree (browser-ax.ts) costs 2.4–4.6 s to turn on once per browser process (warmUp
     // starts that at attach), then 0.03–0.5 s per read on any page; semantic_v2 is ~0.1 s on a short
     // page and ~2.5 s on every read of a long one. Semantic until AX is on, AX after.
+    // Before AX is on, take whichever answers first: semantic, or AX once warmUp finishes (at once
+    // when the browser already had accessibility on).
     if (this.axWarm) return this.axRead();
-    const snap = await cua.call<BrowserSnapshot>("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2" });
-    if (snap.status !== "ok") throw new CuaError("get_browser_state", snap);
-    return snap;
+    const semantic = cua.call<BrowserSnapshot>("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2" }).then((snap) => {
+      if (snap.status !== "ok") throw new CuaError("get_browser_state", snap);
+      return snap;
+    });
+    if (!this.warming) return semantic;
+    const ax = this.warming.then(() => (this.axWarm ? this.axRead() : semantic));
+    return Promise.any([semantic, ax]).catch(() => semantic);
   }
 
   private axWarm = false;
@@ -312,7 +322,32 @@ export class BrowserSurface implements Surface {
     // link lookup can't find anything new; offering them only splits Jev's choice (a 5-link page
     // put 0.46 on scroll and 0.31 on lookup, 0.20 on the right link, and handed off).
     const fits = wholePageVisible(snap);
-    if (/^https?:\/\//.test(key) && !fits) {
+    // An AX read lists every link on the page, off-screen ones included, with where it goes. Offer the
+    // off-screen links the goal names (whole words), each going to one place, as one-step options.
+    this.offscreenLinks.clear();
+    if (!this.scopedLink && this.refs.some((r) => this.isAxRef(r.ref))) {
+      const nearby = new Set(candidates.filter((c) => c.role === "link").map((c) => linkLabelKey(c.label)));
+      const pageTitle = linkLabelKey((this.page.title ?? "").split(/\s+[-–—|]\s+/u, 1)[0] ?? "");
+      const goal = ` ${words(this.goal ?? "")} `;
+      const groups = new Map<string, { label: string; refs: Ref[] }>();
+      for (const r of this.refs) {
+        if (r.role !== "link" || r.visibility !== "offscreen" || !r.name || r.states?.disabled) continue;
+        const k = words(r.name);
+        if (k.length < 3 || !goal.includes(` ${k} `) || nearby.has(linkLabelKey(r.name)) || linkLabelKey(r.name) === pageTitle) continue;
+        const g = groups.get(k) ?? { label: clean(r.name), refs: [] };
+        g.refs.push(r);
+        groups.set(k, g);
+      }
+      const unique = [...groups.values()].filter((g) => new Set(g.refs.map((r) => r.url ?? r.ref)).size === 1)
+        .sort((a, b) => b.label.length - a.label.length).slice(0, 5);
+      for (const g of unique) {
+        this.offscreenLinks.set(linkLabelKey(g.label), g.refs[0]!.ref);
+        candidates.push({
+          id: `find_link:${g.label}`, label: g.label, role: "link", kind: "find_link", index: -1,
+          description: `Click the link ${JSON.stringify(g.label)} that is on this page but off-screen, without scrolling.`,
+        });
+      }
+    } else if (/^https?:\/\//.test(key) && !fits) {
       const nearby = new Set(candidates.filter((c) => c.role === "link").map((c) => linkLabelKey(c.label)));
       const pageTitle = linkLabelKey((this.page.title ?? "").split(/\s+[-–—|]\s+/u, 1)[0] ?? "");
       for (const label of this.lookupLabels) {
@@ -385,8 +420,9 @@ export class BrowserSurface implements Surface {
   }
 
   async act(c: Candidate): Promise<ActOutcome> {
-    // A click uses refs from the latest read: let a watch read still in flight finish first.
-    if (c.kind === "click") await this.settleWatch();
+    // A click uses refs from the latest read: let a watch read still in flight finish first (an AX read
+    // is fast; a semantic one is waited for only by clicks).
+    if (c.kind === "click" || (c.kind === "find_link" && this.axWarm)) await this.settleWatch();
     else this.pendingRead = undefined;
     if (c.kind === "wait") return this.waitForPage();
     if (c.kind === "scroll_down" || c.kind === "scroll_up") {
@@ -438,7 +474,7 @@ export class BrowserSurface implements Surface {
   private async clickRef(ref: string, offscreen = false): Promise<void> {
     if (this.isAxRef(ref)) {
       // AXPress through the window: background, works on off-screen elements too.
-      await cua.call("click", { pid: this.pid, window_id: this.windowId, element_token: ref });
+      await cua.call("click", { pid: this.pid, window_id: this.windowId, element_token: ref, post_action_wait: "none" }); // we read the page next
       return;
     }
     if (!offscreen) {
@@ -473,6 +509,18 @@ export class BrowserSurface implements Surface {
   }
 
   private async findLink(label: string): Promise<ActOutcome> {
+    if (this.offscreenLinks.has(linkLabelKey(label))) {
+      try {
+        await this.clickRef(this.offscreenLinks.get(linkLabelKey(label))!);
+      } catch (e) {
+        if (!(e instanceof CuaError) || !/stale_element_token/.test(JSON.stringify(e.payload))) throw e;
+        this.build(await this.snapshot());
+        const ref = this.offscreenLinks.get(linkLabelKey(label));
+        if (!ref) return { ok: true, message: `the link ${JSON.stringify(label)} is no longer on the page`, obs: await this.observe() };
+        await this.clickRef(ref);
+      }
+      return { ok: true, message: "clicked the off-screen link", obs: await this.observeAfterClick() };
+    }
     const key = pageKey(this.page.url);
     if (!this.canLookUp(key, label)) return { ok: false, message: "that page-wide link lookup is no longer available" };
     const first = !this.linkLookups.has(key);
@@ -490,7 +538,7 @@ export class BrowserSurface implements Surface {
     await this.warming; // turning AX on is already under way; a semantic query would cost about as much
     const viaAx = this.axWarm ? await this.axLink(label, section).catch(() => undefined) : undefined;
     if (viaAx) {
-      await cua.call("click", { pid: this.pid, window_id: this.windowId, element_token: viaAx });
+      await cua.call("click", { pid: this.pid, window_id: this.windowId, element_token: viaAx, post_action_wait: "none" });
       return { ok: true, message: `clicked the link${section ? ` in section ${JSON.stringify(section)}` : ""}`, obs: await this.observeAfterClick() };
     }
     const readScope = (scope: { query: string } | { scope_ref: string }) =>
