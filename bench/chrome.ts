@@ -143,6 +143,13 @@ async function waitForArticle(tab: Tab, url: string, title: string) {
 
 let fixture: Awaited<ReturnType<typeof startChrome>> | undefined;
 
+// Another session's browser_prepare on this window invalidates our tab handle; bind the same window's single tab again.
+async function rebind(w: cua.WindowRef): Promise<Tab> {
+  const tab = uniqueTab(await browser(w));
+  if (!tab) throw new Error("Fixture window no longer has exactly one active tab.");
+  return tab;
+}
+
 // A fresh fixture Chrome per sample: an arm ending its own Cua session can close or detach a shared one.
 async function closeChrome(): Promise<void> {
   fixture = undefined;
@@ -186,7 +193,7 @@ export const chromeAbacus: Task = {
     if (!fixture || !(await oneNativeTab(w))) {
       return { pass: false, observed: { originalTab: false } };
     }
-    const s = await readPage(fixture.tab);
+    const s = await readPage(await rebind(w));
     if (s.status !== "ok") throw new Error("No readable final browser state.");
     const url = s.page?.url;
     const isPublicFixture = urlIs(url, START) || urlIs(url, GOAL);
@@ -251,7 +258,7 @@ export const chromeExplore: Task = {
   cleanup: closeChrome,
   async grade(w) {
     if (!fixture || !(await oneNativeTab(w))) return { pass: false, observed: { originalTab: false } };
-    const s = await readPage(fixture.tab);
+    const s = await readPage(await rebind(w));
     if (s.status !== "ok") throw new Error("No readable final browser state.");
     const onSite = !!s.page?.url?.startsWith(atlasUrl("/"));
     return {
