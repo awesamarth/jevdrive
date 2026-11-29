@@ -143,6 +143,18 @@ async function waitForArticle(tab: Tab, url: string, title: string) {
 
 let fixture: Awaited<ReturnType<typeof startChrome>> | undefined;
 
+// A fresh fixture Chrome per sample: an arm ending its own Cua session can close or detach a shared one.
+async function closeChrome(): Promise<void> {
+  fixture = undefined;
+  await cua.shutdown(); // ends the session that launched the isolated browser, which quits it
+  for (let n = 0; n < 75; n++) {
+    const { apps } = await cua.call<{ apps: { bundle_id: string; running: boolean; pid: number }[] }>("list_apps");
+    if (!apps.some((a) => a.bundle_id === BUNDLE && (a.running || a.pid > 0))) return;
+    await Bun.sleep(200);
+  }
+  throw new Error("Fixture Chrome did not exit after the sample.");
+}
+
 export const chromeAbacus: Task = {
   id: "chrome-wikipedia-abacus",
   browser: true,
@@ -169,6 +181,7 @@ export const chromeAbacus: Task = {
     await waitForArticle(tab, START, "Calculator");
     return w;
   },
+  cleanup: closeChrome,
   async grade(w) {
     if (!fixture || !(await oneNativeTab(w))) {
       return { pass: false, observed: { originalTab: false } };
@@ -235,6 +248,7 @@ export const chromeExplore: Task = {
     }
     throw new Error("Dedicated Chrome did not show the atlas home page.");
   },
+  cleanup: closeChrome,
   async grade(w) {
     if (!fixture || !(await oneNativeTab(w))) return { pass: false, observed: { originalTab: false } };
     const s = await readPage(fixture.tab);
