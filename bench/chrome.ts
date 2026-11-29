@@ -49,7 +49,7 @@ async function chromeWindows() {
 // Any other process or document-sized window still fails the guard.
 const isAuxiliary = (x: WindowEntry, pid: number) => x.pid === pid && (
   (x.title === "Window" && x.bounds?.width === 66 && x.bounds.height === 20) ||
-  (!x.is_on_screen && x.z_index == null && x.bounds?.width === 0 && x.bounds.height === 0)
+  (!x.is_on_screen && x.z_index == null && !x.title) // off-screen untitled surfaces (tooltips, startup shells)
 );
 const windowMetadata = (wins: WindowEntry[]) => JSON.stringify(wins.map((x) => ({
   pid: x.pid, id: x.window_id, onScreen: x.is_on_screen, z: x.z_index,
