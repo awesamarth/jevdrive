@@ -4,6 +4,9 @@ import { sleep } from "../util/rt";
 import { buildCandidates, editableFields, parseTree, windowOnly, type Candidate } from "../candidates/tree";
 import type { ActOutcome, Observation, Surface, SurfaceRef, VisionShot } from "./types";
 
+/** How long a click whose effect is not visible yet is re-read for (Cua's own post-action wait). */
+const SETTLE_MS = 300;
+
 export class NativeSurface implements Surface {
   readonly kind = "native" as const;
   private last?: Observation;
@@ -64,7 +67,16 @@ export class NativeSurface implements Surface {
       const step = act.steps[0];
       return { ok: false, message: step?.message, retryable: cua.isStaleElementRefusal(step) };
     }
-    return { ok: true, message: act.steps[0]?.message, obs: this.toObs(act.state) };
+    const before = this.last?.text;
+    let obs = this.toObs(act.state);
+    // The read came straight after the click. If the window looks the same, read again briefly (the
+    // 300 ms Cua itself used to wait), stopping at the first change.
+    const same = (o: Observation) => before !== undefined && o.text.replace(/\[\d+\] /g, "") === before.replace(/\[\d+\] /g, "");
+    for (let waited = 0, backoff = 40; same(obs) && waited < SETTLE_MS; waited += backoff, backoff = Math.min(backoff * 2, 120)) {
+      await sleep(backoff);
+      obs = await this.observe();
+    }
+    return { ok: true, message: act.steps[0]?.message, obs };
   }
 
   async type(text: string, opts: { field?: string; submit?: boolean }): Promise<string> {

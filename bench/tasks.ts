@@ -33,13 +33,17 @@ const calculator: Task = {
     const s = await cua.observe(w);
     const tree = s.tree_markdown ?? "";
     if (!tree.includes("[id=Mode: basic; unitConversion: false ")) throw new Error("Calculator must be in basic mode.");
-    if (display(tree).input === "0" && display(tree).expression === undefined) return w;
-    const row = /^\s*- \[(\d+)\] AXButton .*\[id=AllClear\b/m.exec(tree)?.[1];
-    if (!row) throw new Error("Calculator reset: All Clear not found.");
-    const effect = await cua.clickAndObserve(w, `${s.snapshot_id}:${row}`);
-    const reset = display(effect.state?.tree_markdown ?? "");
-    if (!effect.ok || reset.input !== "0" || reset.expression !== undefined) throw new Error("Calculator reset was not verified.");
-    return w;
+    // "C" clears the entry, "AC" (shown once the entry is clear) the whole calculation.
+    let state = s;
+    for (let n = 0; n < 4; n++) {
+      const tr = state.tree_markdown ?? "";
+      if (display(tr).input === "0" && display(tr).expression === undefined) return w;
+      const row = /^\s*- \[(\d+)\] AXButton .*\[id=(?:AllClear|Clear)\b/m.exec(tr)?.[1];
+      if (!row) throw new Error("Calculator reset: no clear button.");
+      await cua.clickAndObserve(w, `${state.snapshot_id}:${row}`);
+      state = await cua.observe(w);
+    }
+    throw new Error("Calculator reset was not verified.");
   },
   async grade(w) {
     if (!(await cua.windowExists(w))) throw new Error("Calculator window changed; can't grade this run.");

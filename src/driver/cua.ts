@@ -212,7 +212,9 @@ export async function clickAndObserve(win: WindowRef, elementToken: string, tool
     raw = await call("run_steps", {
       pid: win.pid,
       window_id: win.window_id,
-      steps: [{ tool, args: { pid: win.pid, window_id: win.window_id, element_token: elementToken } }],
+      // No post-action wait (Cua waits up to 300 ms for a new window or menu on every click): the caller
+      // re-reads until the tree changes, so an instant effect costs nothing extra.
+      steps: [{ tool, args: { pid: win.pid, window_id: win.window_id, element_token: elementToken, post_action_wait: "none" } }],
       // Full read (not a diff): the decision model needs the whole current tree.
       observe: { since: null, timeout_ms: READ_TIMEOUT_MS, max_elements: MAX_ELEMENTS },
     });
