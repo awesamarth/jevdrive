@@ -330,13 +330,14 @@ export class BrowserSurface implements Surface {
     this.offscreenLinks.clear();
     if (!this.scopedLink && this.refs.some((r) => this.isAxRef(r.ref))) {
       const nearby = new Set(candidates.filter((c) => c.role === "link").map((c) => linkLabelKey(c.label)));
+      const nearbyUrls = new Set(this.refs.filter((r) => r.url && candidates.some((c) => c.ref === r.ref)).map((r) => r.url));
       const pageTitle = linkLabelKey((this.page.title ?? "").split(/\s+[-–—|]\s+/u, 1)[0] ?? "");
       const goal = ` ${words(this.goal ?? "")} `;
       const groups = new Map<string, { label: string; refs: Ref[] }>();
       for (const r of this.refs) {
         if (r.role !== "link" || r.visibility !== "offscreen" || !r.name || r.states?.disabled) continue;
         const k = words(r.name);
-        if (k.length < 3 || !goal.includes(` ${k} `) || nearby.has(linkLabelKey(r.name)) || linkLabelKey(r.name) === pageTitle) continue;
+        if (k.length < 3 || !goal.includes(` ${k} `) || nearby.has(linkLabelKey(r.name)) || nearbyUrls.has(r.url) || linkLabelKey(r.name) === pageTitle) continue;
         const g = groups.get(k) ?? { label: clean(r.name), refs: [] };
         g.refs.push(r);
         groups.set(k, g);
@@ -380,8 +381,15 @@ export class BrowserSurface implements Surface {
   private clickCandidates(refs: Ref[]): Candidate[] {
     const out: Candidate[] = [];
     const seen = new Map<string, number>();
+    // Links to the same address are one choice: offered twice, Jev split 0.35/0.05 between two
+    // "logarithms" links and handed off.
+    const urls = new Set<string>();
     for (const r of refs) {
       if (!clickable(r) || !NEAR_VIEWPORT.has(r.visibility ?? "")) continue;
+      if (r.role === "link" && r.url && /^https?:/.test(r.url)) {
+        if (urls.has(r.url)) continue;
+        urls.add(r.url);
+      }
       const label = clean(r.name!);
       // An unscoped exact-name link is not interchangeable with an explicitly scoped one.
       if (r.role === "link" && this.scopedLink && linkLabelKey(r.name!) === linkLabelKey(this.scopedLink.label)) continue;

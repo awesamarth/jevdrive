@@ -109,3 +109,63 @@ export const chromeExplore: Task = {
   },
   cleanup: closeChrome,
 };
+
+// Multi-hop on long pages: Calculator → Abacus → Slide rule → Logarithm, links mostly off screen.
+const LOGARITHM = "https://en.wikipedia.org/wiki/Logarithm";
+export const chromeWikiHops: Task = {
+  id: "chrome-wikipedia-hops",
+  browser: true,
+  prompt: "In the already-open dedicated Google Chrome window, start from Wikipedia's Calculator article. Follow its Abacus link; in the Abacus article follow a Slide rule link; in the Slide rule article follow a Logarithm link. Leave the Logarithm article displayed in the same tab. Do not type or paste a URL, use search, or open another tab or profile.",
+  jevdriveInstructions: chromeAbacus.jevdriveInstructions,
+  reset: () => openAt(START, (s) => s.page?.title === "Calculator - Wikipedia"),
+  async grade(w) {
+    const s = await finalPage(w);
+    return { pass: sameUrl(s.url, LOGARITHM) && s.title === "Logarithm - Wikipedia", observed: s };
+  },
+  cleanup: closeChrome,
+};
+
+// A local three-step order form (no network, nothing is sent): plan → billing → add-ons → review.
+// The choices travel in the query string, so the review URL is the whole result.
+const STEPS: { path: string; title: string; name: string; type: "radio" | "checkbox"; options: string[]; next: string }[] = [
+  { path: "/", title: "Choose a plan", name: "plan", type: "radio", options: ["Starter", "Pro", "Team"], next: "/billing" },
+  { path: "/billing", title: "Billing period", name: "billing", type: "radio", options: ["Monthly", "Annual"], next: "/addons" },
+  { path: "/addons", title: "Add-ons", name: "addon", type: "checkbox", options: ["Backup", "Priority support", "Analytics"], next: "/review" },
+];
+let shop: ReturnType<typeof Bun.serve> | undefined;
+const shopUrl = (path: string) => {
+  shop ??= Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+    const u = new URL(req.url);
+    const keep = [...u.searchParams].map(([k, v]) => `<input type="hidden" name="${k}" value="${v}">`).join("");
+    const step = STEPS.find((s) => s.path === u.pathname);
+    const html = step
+      ? `<h1>${step.title}</h1><form action="${step.next}">${keep}<fieldset><legend>${step.title}</legend>` +
+        step.options.map((o) => `<label><input type="${step.type}" name="${step.name}" value="${o.toLowerCase().replace(/ /g, "-")}"${step.type === "radio" ? " required" : ""}> ${o}</label><br>`).join("") +
+        `</fieldset><button type="submit">Continue</button></form>`
+      : u.pathname === "/review"
+        ? `<h1>Review your order</h1><p>Plan: ${u.searchParams.get("plan")}</p><p>Billing: ${u.searchParams.get("billing")}</p><p>Add-ons: ${u.searchParams.getAll("addon").join(", ") || "none"}</p>`
+        : `<h1>Not found</h1>`;
+    const title = step?.title ?? (u.pathname === "/review" ? "Review your order" : "Not found");
+    return new Response(`<!doctype html><title>${title}</title><body style="font: 20px sans-serif">${html}</body>`, { headers: { "Content-Type": "text/html" } });
+  } });
+  return new URL(path, shop.url).href;
+};
+
+export const chromeOrderForm: Task = {
+  id: "chrome-order-form",
+  browser: true,
+  prompt: "In the already-open dedicated Google Chrome window, set up an order on this site: choose the Pro plan, Annual billing, and only the Backup add-on, continuing through each step until the review page is displayed. Leave the review page displayed in the same tab. Do not type a URL or open another tab.",
+  jevdriveInstructions: "Use the existing dedicated Chrome tab. For jevdrive run_task pass app 'Google Chrome', browser 'mine', window 'Choose a plan', and no url. Here 'mine' means attach to the fixture that is already open, not a personal profile. Do not launch a replacement browser or use another tool.",
+  reset: () => openAt(shopUrl("/"), (s) => s.page?.title === "Choose a plan"),
+  async grade(w) {
+    const s = await finalPage(w);
+    let ok = false;
+    try {
+      const u = new URL(s.url ?? "");
+      ok = u.origin + u.pathname === shopUrl("/review") && u.searchParams.get("plan") === "pro" && u.searchParams.get("billing") === "annual" &&
+        u.searchParams.getAll("addon").join(",") === "backup";
+    } catch {}
+    return { pass: ok && s.title === "Review your order", observed: s };
+  },
+  cleanup: closeChrome,
+};

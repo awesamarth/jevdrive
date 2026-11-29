@@ -1,6 +1,6 @@
 import * as cua from "../src/driver/cua";
-import { chromeAbacus, chromeExplore } from "./chrome";
-import { finderArchive } from "./finder";
+import { chromeAbacus, chromeExplore, chromeOrderForm, chromeWikiHops } from "./chrome";
+import { finderArchive, finderDeep } from "./finder";
 
 interface ResultCheck { pass: boolean; observed: unknown }
 export interface Task {
@@ -25,9 +25,11 @@ function display(tree: string) {
   return { input: nextText("StandardInputView"), expression: nextText("StandardResultView") };
 }
 
-const calculator: Task = {
-  id: "calculator-add",
-  prompt: "In the macOS Calculator app, calculate 7 + 6 and leave the completed result visible on screen.",
+/** Calculator from a cleared display; passes on the result *and* the completed expression, so entering the
+ * answer directly does not count. */
+const calculatorTask = (id: string, prompt: string, input: string, expression: string): Task => ({
+  id,
+  prompt,
   async reset() {
     const w = await cua.openApp("com.apple.calculator");
     const s = await cua.observe(w);
@@ -50,10 +52,14 @@ const calculator: Task = {
     const s = await cua.observe(w);
     const observed = display(s.tree_markdown ?? "");
     if (observed.input === undefined) throw new Error("Calculator display missing from grading read.");
-    // Direct entry of 13 does not count. Check the completed expression too.
-    return { pass: observed.input === "13" && observed.expression === "7+6", observed };
+    return { pass: observed.input === input && observed.expression === expression, observed };
   },
-};
+});
+
+const calculator = calculatorTask("calculator-add",
+  "In the macOS Calculator app, calculate 7 + 6 and leave the completed result visible on screen.", "13", "7+6");
+const calculatorMultiply = calculatorTask("calculator-multiply",
+  "In the macOS Calculator app, calculate 1234 × 56 and leave the completed result visible on screen.", "69,104", "1,234×56");
 
 const parent = "Jevdrive Testing";
 const child = "smoove off";
@@ -161,5 +167,5 @@ export const retiredNotionTask: Task = {
   },
 };
 
-export const tasks = [calculator, chromeAbacus, finderArchive, chromeExplore];
+export const tasks = [calculator, chromeAbacus, finderArchive, chromeExplore, calculatorMultiply, finderDeep, chromeOrderForm, chromeWikiHops];
 
