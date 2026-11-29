@@ -114,7 +114,7 @@ async function sample(task: Task, arm: Arm, repeat: number, root: string, cwd: s
   const state = await task.reset();
   const args = ["codex", "exec", ...armArgs(arm), ...toolApprovals(arm, task), "--json", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-m", MODEL,
     "-c", `model_reasoning_effort=${JSON.stringify(EFFORT)}`, "-c", 'approval_policy="never"',
-    ...(arm === "jevdrive" ? ["-c", `mcp_servers.jevdrive.env.JEVDRIVE_RUNS_DIR=${JSON.stringify(jevDir)}`] : []),
+    ...(arm === "jevdrive" ? ["-c", `mcp_servers.jevdrive.env.JEVDRIVE_RUNS_DIR=${JSON.stringify(jevDir)}`, "-c", `mcp_servers.jevdrive.command=${JSON.stringify(process.execPath)}`, "-c", `mcp_servers.jevdrive.args=${JSON.stringify([join(import.meta.dir, "..", "src", "cli.ts"), "mcp"])}`] : []), // pinned to this checkout
     ...(arm === "jevdrive" && task.jevdriveInstructions ? ["-c", `developer_instructions=${JSON.stringify(task.jevdriveInstructions)}`] : []),
     task.prompt];
   await Bun.write(join(runDir, "invocation.json"), JSON.stringify({ args, model: MODEL, effort: EFFORT }, null, 2));
