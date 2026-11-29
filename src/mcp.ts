@@ -6,7 +6,13 @@ import { listRuns, loadRun, requestStop, resumeRun, startRun, summarize } from "
 import type { SuccessCondition } from "./loop/success";
 import { shutdown } from "./driver/cua";
 
-const json = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] });
+// Compact: every byte is caller input tokens. A finished run drops fields only needed to resume or debug.
+const json = (value: unknown) => {
+  const v = value as Record<string, unknown> | null;
+  const finished = v && (v.status === "done" || v.status === "unverified");
+  const { surface, snapshot_id, run_dir, model, top_candidates, ...rest } = (finished ? v : {}) as Record<string, unknown>;
+  return { content: [{ type: "text" as const, text: JSON.stringify(finished ? rest : value) }] };
+};
 const safe = <A>(fn: (args: A) => Promise<unknown>) => async (args: A) => {
   try {
     return json(await fn(args));

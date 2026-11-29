@@ -702,7 +702,7 @@ function finalView(o: Observation): string[] {
   if (o.url !== undefined) {
     // Browser: the page and its visible headings / text (outline rows with a quoted name).
     const grab = (role: string) => [...o.text.matchAll(new RegExp(`^\\s*- ${role} "([^"]+)"`, "gm"))].map((m) => m[1]!.trim());
-    return [`${o.title} (${o.url})`, ...dedupe([...grab("heading"), ...grab("statictext")])].slice(0, FINAL_VIEW_LINES);
+    return [`${o.title} (${o.url})`, ...dedupe([...grab("heading"), ...grab("statictext"), ...grab("text")])].slice(0, FINAL_VIEW_LINES);
   }
   return [o.title, ...dedupe(visibleText(o.text).map((t) => t.trim()).filter(Boolean))].slice(0, FINAL_VIEW_LINES);
 }
