@@ -30,7 +30,6 @@ const calculator: Task = {
   prompt: "In the macOS Calculator app, calculate 7 + 6 and leave the completed result visible on screen.",
   async reset() {
     const w = await cua.openApp("com.apple.calculator");
-    await place(w);
     const s = await cua.observe(w);
     const tree = s.tree_markdown ?? "";
     if (!tree.includes("[id=Mode: basic; unitConversion: false ")) throw new Error("Calculator must be in basic mode.");
@@ -160,13 +159,3 @@ export const retiredNotionTask: Task = {
 
 export const tasks = [calculator, chromeAbacus, finderArchive, chromeExplore];
 
-/** BENCH_PLACE="x,y,w,h" (list_windows coordinates): move each fixture window into that area at reset,
- * shrunk to fit, e.g. a second display the owner isn't using. Unset: windows stay where they open. */
-export async function place(w: cua.WindowRef): Promise<void> {
-  const at = process.env.BENCH_PLACE?.split(",").map(Number);
-  if (!at || at.length !== 4 || at.some((n) => !Number.isFinite(n))) return;
-  const { windows } = await cua.call<{ windows: { window_id: number; bounds?: { width: number; height: number } }[] }>("list_windows", { pid: w.pid });
-  const b = windows.find((x) => x.window_id === w.window_id)?.bounds;
-  if (!b) throw new Error("place: fixture window not found");
-  await cua.call("set_window_frame", { pid: w.pid, window_id: w.window_id, x: at[0], y: at[1], width: Math.min(b.width, at[2]!), height: Math.min(b.height, at[3]!) });
-}

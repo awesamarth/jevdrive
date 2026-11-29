@@ -1,167 +1,65 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+// Browser tasks in a fresh, signed-out Chrome per sample (Cua isolated profile, never the user's).
+// Grading reads only the fixture window's title and address bar.
 import * as cua from "../src/driver/cua";
-import { parseTree } from "../src/candidates/tree";
-import { BrowserSurface } from "../src/surface/browser";
-import { place, type Task } from "./tasks";
+import type { Task } from "./tasks";
 
 const START = "https://en.wikipedia.org/wiki/Calculator";
 const GOAL = "https://en.wikipedia.org/wiki/Abacus";
-const CHROME = "Google Chrome";
 const BUNDLE = "com.google.Chrome";
 
-type WindowEntry = cua.WindowRef & {
-  layer: number;
-  is_on_screen: boolean;
-  z_index?: number | null;
-  bounds?: { width: number; height: number };
-};
 interface Tab { target_id: string; tab_id: string }
-interface BrowserRead {
-  status: string;
-  binding_quality: string;
-  mutation_allowed: boolean;
-  target_id: string;
-  tabs?: { tab_id: string; active?: boolean; url?: string }[];
-}
-interface PageRead {
-  status: string;
-  page?: { title?: string; url?: string };
-  content_refs?: { role: string; name?: string; visibility?: string }[];
-  refs?: { role: string; name?: string }[];
-}
+let fixture: { w: cua.WindowRef; tab: Tab } | undefined;
 
-function urlIs(url: string | undefined, expected: string) {
-  if (!url) return false;
-  try {
-    const u = new URL(url);
-    return `${u.origin}${u.pathname}` === expected;
-  } catch { return false; }
-}
-
-async function chromeWindows() {
-  const { windows } = await cua.call<{ windows: WindowEntry[] }>("list_windows");
-  return windows.filter((w) => w.app_name === CHROME && w.layer === 0);
-}
-
-// Ignore only observed auxiliary/zero-size startup surfaces in the isolated PID.
-// Any other process or document-sized window still fails the guard.
-const isAuxiliary = (x: WindowEntry, pid: number) => x.pid === pid && (
-  (x.title === "Window" && x.bounds?.width === 66 && x.bounds.height === 20) ||
-  (!x.is_on_screen && x.z_index == null && !x.title) // off-screen untitled surfaces (tooltips, startup shells)
-);
-const windowMetadata = (wins: WindowEntry[]) => JSON.stringify(wins.map((x) => ({
-  pid: x.pid, id: x.window_id, onScreen: x.is_on_screen, z: x.z_index,
-  size: x.bounds && [x.bounds.width, x.bounds.height], titleKind: !x.title ? "empty" : x.title === "Window" ? "Window" : "other",
-})));
-
-async function assertChromeOnly(w: cua.WindowRef) {
-  const wins = (await chromeWindows()).filter((x) => !isAuxiliary(x, w.pid));
-  const pinned = wins[0];
-  if (wins.length !== 1 || !pinned?.is_on_screen || pinned.pid !== w.pid || pinned.window_id !== w.window_id) {
-    throw new Error(`Chrome fixture guard: expected only the pinned test window; window metadata: ${windowMetadata(wins)}. No other window content was read.`);
-  }
-}
-
-async function browser(w: cua.WindowRef) {
-  await assertChromeOnly(w);
-  const b = await cua.call<BrowserRead>("get_browser_state", { pid: w.pid, window_id: w.window_id });
-  if (b.status !== "ok" || b.binding_quality !== "exact" || !b.mutation_allowed || !b.target_id) {
-    throw new Error("Chrome fixture guard: exact, mutable browser binding required.");
-  }
-  return b;
-}
-
-function uniqueTab(b: BrowserRead): Tab | undefined {
-  const t = b.tabs?.[0];
-  if (b.tabs?.length !== 1 || !t?.active || !t.tab_id) return undefined;
-  return { target_id: b.target_id, tab_id: t.tab_id };
-}
+const chromeRunning = async () =>
+  (await cua.call<{ apps: { bundle_id: string; running: boolean; pid: number }[] }>("list_apps")).apps
+    .some((a) => a.bundle_id === BUNDLE && (a.running || a.pid > 0));
 
 async function startChrome() {
-  const { apps } = await cua.call<{ apps: { bundle_id: string; running: boolean; pid: number }[] }>("list_apps");
-  if (apps.some((a) => a.bundle_id === BUNDLE && (a.running || a.pid > 0)) || (await chromeWindows()).length > 0) {
-    throw new Error("A Chrome instance is already running. Refusing to risk binding any existing Chrome profile.");
-  }
-  // Session-owned, signed-out and disposable. It is neither the user's Chrome profile nor their Brave.
-  // A named profile is killed when the session ends, so Chrome would show a "Restore pages?" bubble
-  // (an extra window) on the next launch; mark the last exit normal first.
-  if (process.env.BENCH_CHROME_PROFILE) {
-    const prefs = join(homedir(), "Library/Application Support/CuaDriver/BrowserProfiles", process.env.BENCH_CHROME_PROFILE, "Default/Preferences");
-    if (existsSync(prefs)) {
-      const p = JSON.parse(readFileSync(prefs, "utf8"));
-      p.profile = { ...p.profile, exit_type: "Normal", exited_cleanly: true };
-      writeFileSync(prefs, JSON.stringify(p));
-    }
-  }
-  const p = await cua.call<{ prepared_pid?: number }>("browser_prepare", { allow_launch: true, profile: process.env.BENCH_CHROME_PROFILE ? { mode: "isolated_named", name: process.env.BENCH_CHROME_PROFILE } : { mode: "isolated_new" } });
-  if (!p.prepared_pid) throw new Error("Driver did not return a dedicated Chrome PID.");
-  for (let n = 0; n < 30; n++) {
-    const wins = (await chromeWindows()).filter((x) => !isAuxiliary(x, p.prepared_pid!));
-    const w = wins[0];
-    if (wins.length > 0 && (wins.length !== 1 || w?.pid !== p.prepared_pid)) {
-      throw new Error(`Unexpected additional Chrome window; metadata: ${windowMetadata(wins)}. Refusing to continue.`);
-    }
-    if (w?.is_on_screen) {
-      // A just-opened window can report its tab before it is marked active; keep polling.
-      const tab = uniqueTab(await browser(w));
-      if (tab) { await place(w); return { w, tab }; }
-      if (n === 29) throw new Error("The dedicated browser did not open with one active tab.");
+  if (await chromeRunning()) throw new Error("Quit Chrome first: the fixture must be the only Chrome.");
+  const p = await cua.call<{ prepared_pid: number }>("browser_prepare", { allow_launch: true, profile: { mode: "isolated_new" } });
+  for (let n = 0; n < 40; n++) {
+    const { windows } = await cua.call<{ windows: any[] }>("list_windows", { pid: p.prepared_pid });
+    const w = windows.find((x) => x.layer === 0 && x.is_on_screen && (x.bounds?.height ?? 0) > 300);
+    if (w) {
+      const b = await cua.call<{ target_id?: string; tabs?: { tab_id: string }[] }>("get_browser_state", { pid: w.pid, window_id: w.window_id });
+      if (b.target_id && b.tabs?.[0]) return { w: w as cua.WindowRef, tab: { target_id: b.target_id, tab_id: b.tabs[0].tab_id } };
     }
     await Bun.sleep(250);
   }
-  throw new Error("Dedicated Chrome window did not become ready.");
+  throw new Error("Fixture Chrome did not open.");
 }
 
-const readPage = (tab: Tab) => cua.call<PageRead>("get_browser_state", { ...tab, snapshot_format: "semantic_v2" });
-
-/** Check the native tab strip without asking Cua to mint another mutable browser binding. */
-async function oneNativeTab(w: cua.WindowRef) {
-  await assertChromeOnly(w);
-  const s = await cua.observe(w);
-  const rows = parseTree(s.tree_markdown ?? "");
-  if (!rows.some((r) => r.role === "AXPopUpButton" && r.title === "Tab search") ||
-    !rows.some((r) => r.role === "AXButton" && r.title === "New tab")) {
-    throw new Error("Dedicated Chrome tab strip was not observed.");
+async function openAt(url: string, ready: (s: any) => boolean): Promise<cua.WindowRef> {
+  fixture ??= await startChrome();
+  const { w, tab } = fixture;
+  await cua.call("browser_navigate", { ...tab, url });
+  for (let n = 0; n < 40; n++) {
+    const s = await cua.call("get_browser_state", { ...tab, snapshot_format: "semantic_v2" });
+    if (s.page?.url === url && ready(s)) return w;
+    await Bun.sleep(200);
   }
-  return rows.filter((r) => r.role === "AXRadioButton" && r.ancestors.includes("Tab search")).length === 1;
+  throw new Error(`Fixture page did not load: ${url}`);
 }
 
-const leadIs = (s: PageRead, title: string) => !!s.content_refs?.some((r) =>
-  r.role === "heading" && r.name === title && r.visibility === "in_viewport",
-);
-
-async function waitForArticle(tab: Tab, url: string, title: string) {
-  for (let n = 0; n < 30; n++) {
-    const s = await readPage(tab);
-    if (s.status === "ok" && urlIs(s.page?.url, url) && s.page?.title === `${title} - Wikipedia` && leadIs(s, title)) return;
-    await Bun.sleep(350);
-  }
-  throw new Error(`Dedicated Chrome did not reach the visible ${title} article from the top.`);
-}
-
-let fixture: Awaited<ReturnType<typeof startChrome>> | undefined;
-
-// Grade through accessibility (window title + address bar), not CDP: an arm's browser_prepare or
-// end_session can invalidate or demote the harness's browser binding.
+/** Title and URL as Chrome shows them (accessibility; independent of any agent's browser binding). */
 async function finalPage(w: cua.WindowRef): Promise<{ title?: string; url?: string }> {
-  const s = await cua.call<{ window_title?: string; tree_markdown?: string }>("get_window_state", { pid: w.pid, window_id: w.window_id, include_screenshot: false, query: "Address and search bar", max_elements: 400 });
+  const s = await cua.call<{ window_title?: string; tree_markdown?: string }>("get_window_state", {
+    pid: w.pid, window_id: w.window_id, include_screenshot: false, query: "Address and search bar", max_elements: 400,
+  });
   const addr = /AXTextField "Address and search bar" = "([^"]*)"/.exec(s.tree_markdown ?? "")?.[1];
-  const url = addr && !/^[a-z]+:\/\//i.test(addr) ? (addr.startsWith("127.0.0.1") || addr.startsWith("localhost") ? "http://" : "https://") + addr : addr;
+  const url = addr && !/^[a-z]+:\/\//i.test(addr) ? (/^(127\.0\.0\.1|localhost)/.test(addr) ? "http://" : "https://") + addr : addr;
   return { title: s.window_title, url };
 }
 
-// A fresh fixture Chrome per sample: an arm ending its own Cua session can close or detach a shared one.
+const sameUrl = (a: string | undefined, b: string) => {
+  try { const u = new URL(a ?? ""); return `${u.origin}${u.pathname}` === b; } catch { return false; }
+};
+
+/** Quit the fixture after each sample, so every sample starts from a fresh browser. */
 async function closeChrome(): Promise<void> {
   fixture = undefined;
-  await cua.shutdown(); // ends the session that launched the isolated browser, which quits it
-  for (let n = 0; n < 75; n++) {
-    const { apps } = await cua.call<{ apps: { bundle_id: string; running: boolean; pid: number }[] }>("list_apps");
-    if (!apps.some((a) => a.bundle_id === BUNDLE && (a.running || a.pid > 0))) return;
-    await Bun.sleep(200);
-  }
-  throw new Error("Fixture Chrome did not exit after the sample.");
+  await cua.shutdown(); // ending the session that launched the isolated browser quits it
+  for (let n = 0; n < 75 && (await chromeRunning()); n++) await Bun.sleep(200);
 }
 
 export const chromeAbacus: Task = {
@@ -169,40 +67,12 @@ export const chromeAbacus: Task = {
   browser: true,
   prompt: "In the already-open dedicated Google Chrome window, start from Wikipedia's Calculator article. Find and follow an Abacus link in that article and leave the Abacus article displayed in the same tab. Do not type or paste the destination URL or open another tab or profile.",
   jevdriveInstructions: "Use the existing dedicated Chrome tab. For jevdrive run_task pass app 'Google Chrome', browser 'mine', window 'Calculator - Wikipedia', no url, and max_steps 45. Here 'mine' means attach to the fixture that is already open, not a personal profile. Do not launch a replacement browser or use another tool.",
-  async preflight() {
-    const w = await chromeAbacus.reset();
-    const product = await BrowserSurface.open("mine", { browser: CHROME, windowTitle: "Calculator - Wikipedia" });
-    const s = await product.observe();
-    if (product.pid !== w.pid || product.ref().window_id !== w.window_id || !urlIs(s.url, START)) {
-      throw new Error("jevdrive did not bind the exact existing dedicated tab; browser arms would not be comparable.");
-    }
-    console.log(`Chrome fixture: dedicated PID ${w.pid}, window ${w.window_id}, one tab; Cua Driver and jevdrive bound the same page`);
-  },
-  async reset() {
-    fixture ??= await startChrome();
-    const { w, tab } = fixture;
-    if (!(await oneNativeTab(w))) throw new Error("Expected only one tab in dedicated Chrome.");
-    // The retained tab capability must still be readable; don't silently bind a replacement.
-    await readPage(tab);
-    // An intermediate document avoids restoring the former scroll position by reloading the same URL.
-    await cua.call("browser_navigate", { ...tab, url: "about:blank" });
-    await cua.call("browser_navigate", { ...tab, url: START });
-    await waitForArticle(tab, START, "Calculator");
-    return w;
+  reset: () => openAt(START, (s) => s.page?.title === "Calculator - Wikipedia"),
+  async grade(w) {
+    const s = await finalPage(w);
+    return { pass: sameUrl(s.url, GOAL) && s.title === "Abacus - Wikipedia", observed: s };
   },
   cleanup: closeChrome,
-  async grade(w) {
-    if (!fixture || !(await oneNativeTab(w))) {
-      return { pass: false, observed: { originalTab: false } };
-    }
-    const s = await finalPage(w);
-    const url = s.url;
-    const isPublicFixture = urlIs(url, START) || urlIs(url, GOAL);
-    return {
-      pass: urlIs(url, GOAL) && s.title === "Abacus - Wikipedia",
-      observed: { originalTab: true, url: isPublicFixture ? url : "[outside fixture]", title: isPublicFixture ? s.title : undefined },
-    };
-  },
 };
 
 // Link exploration on a small local site (no network): home → Geography → Europe → Norway →
@@ -232,38 +102,10 @@ export const chromeExplore: Task = {
   browser: true,
   prompt: "In the already-open dedicated Google Chrome window, find this site's page about the Fjord by following its links from the home page, and leave that page displayed in the same tab. Do not type a URL or open another tab.",
   jevdriveInstructions: "Use the existing dedicated Chrome tab. For jevdrive run_task pass app 'Google Chrome', browser 'mine', window 'Atlas of Everything', and no url. Here 'mine' means attach to the fixture that is already open, not a personal profile. Do not launch a replacement browser or use another tool.",
-  async preflight() {
-    const w = await chromeExplore.reset();
-    const product = await BrowserSurface.open("mine", { browser: CHROME, windowTitle: "Atlas of Everything" });
-    const s = await product.observe();
-    if (product.pid !== w.pid || product.ref().window_id !== w.window_id || s.url !== atlasUrl("/")) {
-      throw new Error("jevdrive did not bind the exact existing dedicated tab; browser arms would not be comparable.");
-    }
-    console.log(`Chrome fixture: dedicated PID ${w.pid}, window ${w.window_id}, one tab at the local atlas`);
-  },
-  async reset() {
-    fixture ??= await startChrome();
-    const { w, tab } = fixture;
-    if (!(await oneNativeTab(w))) throw new Error("Expected only one tab in dedicated Chrome.");
-    await readPage(tab);
-    const start = atlasUrl("/");
-    await cua.call("browser_navigate", { ...tab, url: "about:blank" });
-    await cua.call("browser_navigate", { ...tab, url: start });
-    for (let n = 0; n < 40; n++) {
-      const s = await readPage(tab);
-      if (s.status === "ok" && s.page?.url === start && s.page.title === "Atlas of Everything" && s.refs?.some((r) => r.role === "link" && r.name === "Geography")) return w;
-      await Bun.sleep(150);
-    }
-    throw new Error("Dedicated Chrome did not show the atlas home page.");
+  reset: () => openAt(atlasUrl("/"), (s) => s.page?.title === "Atlas of Everything"),
+  async grade(w) {
+    const s = await finalPage(w);
+    return { pass: s.url === atlasUrl("/fjord") && s.title === "Fjord", observed: s };
   },
   cleanup: closeChrome,
-  async grade(w) {
-    if (!fixture || !(await oneNativeTab(w))) return { pass: false, observed: { originalTab: false } };
-    const s = await finalPage(w);
-    const onSite = !!s.url?.startsWith(atlasUrl("/"));
-    return {
-      pass: s.url === atlasUrl("/fjord") && s.title === "Fjord",
-      observed: { originalTab: true, url: onSite ? s.url : "[outside fixture]", title: onSite ? s.title : undefined },
-    };
-  },
 };

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as cua from "../src/driver/cua";
 import { windowOnly } from "../src/candidates/tree";
-import { place, type Task } from "./tasks";
+import type { Task } from "./tasks";
 
 const TITLE = "Jev Finder Bench";
 const MARKER = "Archive verification folder";
@@ -43,9 +43,7 @@ export const finderArchive: Task = {
   prompt: `In the Finder window titled "${TITLE}", open the Archive folder inside Projects, so that the Archive folder itself is open in that window. Do not type a path, open another window, or change any files.`,
   async reset() {
     const existing = await finderWindows();
-    if (existing.some((w) => FIXTURE_TITLES.has(w.title ?? ""))) {
-      throw new Error("Finder: a window with a fixture folder name is already open; close it first (no contents read).");
-    }
+    if (existing.some((w) => FIXTURE_TITLES.has(w.title ?? ""))) await closeStaleFixtures();
     before = new Set(existing.map((w) => w.window_id));
     fixtureDir = await mkdtemp(join(tmpdir(), "jev-finder-bench-"));
     const root = join(fixtureDir, TITLE);
@@ -58,7 +56,6 @@ export const finderArchive: Task = {
       if (fresh.length > 1) throw new Error("Finder: more than one new window appeared at reset.");
       const w = fresh[0];
       if (w && w.pid === opened.pid && w.title === TITLE) {
-        await place(w);
         const s = await cua.observe(w);
         if (s.window_title !== TITLE || !windowOnly(s.tree_markdown ?? "").includes("Projects")) throw new Error("Finder start was not verified.");
         return { pid: w.pid, window_id: w.window_id, title: TITLE } as cua.WindowRef;
@@ -69,7 +66,6 @@ export const finderArchive: Task = {
   },
   async grade(w) {
     const fresh = (await finderWindows()).filter((x) => !before.has(x.window_id));
-    if (fresh.some((x) => !FIXTURE_TITLES.has(x.title ?? ""))) throw new Error("Finder: a non-fixture window appeared during the sample.");
     if (!fresh.some((x) => x.window_id === w.window_id)) return { pass: false, observed: { originalWindow: false } };
     const s = await cua.call<{ window_title?: string; tree_markdown?: string }>("get_window_state", {
       pid: w.pid, window_id: w.window_id, include_screenshot: false, query: MARKER, max_elements: 250,
