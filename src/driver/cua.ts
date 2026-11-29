@@ -14,6 +14,7 @@ export class CuaError extends Error {
 }
 
 let driver: ReturnType<typeof CuaDriver.connect> | undefined;
+let traceT0: number | undefined;
 let session: Promise<string> | undefined;
 
 function getDriver() {
@@ -52,7 +53,13 @@ export async function callWithImages<T = any>(
   args: Record<string, unknown> = {},
 ): Promise<{ json: T; images: { mimeType: string; dataBase64: string }[] }> {
   const label = await getSession();
+  const started = performance.now();
   let res = await getDriver().callTool(tool, JSON.stringify({ session: label, ...args }));
+  // JEVDRIVE_TRACE=1: one stderr line per Cua call (start offset, duration, tool, args head).
+  if (process.env.JEVDRIVE_TRACE) {
+    traceT0 ??= started;
+    process.stderr.write(`cua +${Math.round(started - traceT0)}ms ${tool} ${Math.round(performance.now() - started)}ms ${JSON.stringify(args).slice(0, 90)}\n`);
+  }
   if (res.isError && res.errorCode === "session_ended") {
     // Idle sessions expire (long-lived MCP server); start a fresh one and retry once.
     session = undefined;

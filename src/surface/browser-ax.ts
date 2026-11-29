@@ -1,0 +1,114 @@
+// A browser page read through the window's accessibility tree, shaped like Cua's semantic_v2
+// snapshot so the rest of BrowserSurface is unchanged.
+//
+// Why: on long pages semantic_v2 costs ~2.5 s per read (Wikipedia's Calculator article, every
+// read), while Chrome's AX tree costs ~2.4 s once per browser process (Chrome turning accessibility
+// on) and then ~0.03–0.5 s per read, on any page. Only elements inside the page's web area
+// (`in_web_content`) are used: never the tab strip (other tabs' titles), toolbar or menus.
+import type { BrowserSnapshot } from "./browser-readiness";
+import type { PageLinkRef } from "./link-search";
+
+interface Frame { x: number; y: number; w: number; h: number }
+export interface AxElement {
+  element_index: number;
+  element_token: string;
+  role: string;
+  label?: string;
+  title?: string;
+  description?: string;
+  placeholder?: string;
+  value?: string;
+  url?: string;
+  depth?: number;
+  parent_index?: number;
+  enabled?: boolean;
+  in_web_content?: boolean;
+  frame?: Frame;
+  actions?: string[];
+}
+export interface AxRead {
+  snapshot_id?: string;
+  window_title?: string;
+  truncated?: boolean;
+  elements_complete?: boolean;
+  elements?: AxElement[];
+}
+
+const ROLE: Record<string, string> = {
+  AXLink: "link",
+  AXButton: "button",
+  AXDisclosureTriangle: "button",
+  AXPopUpButton: "combobox",
+  AXComboBox: "combobox",
+  AXTextField: "textbox",
+  AXSearchField: "searchbox",
+  AXTextArea: "textbox",
+  AXCheckBox: "checkbox",
+  AXRadioButton: "radio",
+  AXTab: "tab",
+  AXMenuItem: "menuitem",
+  AXMenuButton: "button",
+  AXSwitch: "switch",
+  AXSlider: "slider",
+};
+const TEXT_ROLES = new Set(["AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"]);
+const MAX_OUTLINE_LINES = 600;
+
+const nameOf = (e: AxElement) => (e.label || e.title || e.description || e.placeholder || "").replace(/\s+/g, " ").trim();
+
+/** Chrome clamps an element outside the viewport to the viewport's top or bottom edge with a height
+ * (or width) of 1 px, so a 1 px frame means off-screen (or visually hidden, like skip links). */
+function visibility(f: Frame | undefined, view: Frame): string {
+  if (!f || f.w <= 1 || f.h <= 1) return "offscreen";
+  const inside = f.x + f.w > view.x && f.x < view.x + view.w && f.y + f.h > view.y && f.y < view.y + view.h;
+  return inside ? "in_viewport" : "offscreen";
+}
+
+export function axSnapshot(read: AxRead, url?: string): BrowserSnapshot {
+  const els = read.elements ?? [];
+  const web = els.find((e) => e.role === "AXWebArea" && e.in_web_content);
+  if (!web?.frame) return { status: "loading", page: { url }, refs: [], content_refs: [], outline: "" };
+  const view = web.frame;
+  const byIndex = new Map(els.map((e) => [e.element_index, e]));
+  const inPage = els.filter((e) => e.in_web_content && e !== web);
+  const refs: PageLinkRef[] = [];
+  const content: { ref?: string; role: string; name?: string; visibility?: string }[] = [];
+  const lines: string[] = [];
+  let offscreen = 0;
+  for (const e of inPage) {
+    const vis = visibility(e.frame, view);
+    if (vis === "offscreen") offscreen++;
+    const role = ROLE[e.role];
+    const name = nameOf(e);
+    if (role && (e.actions?.includes("AXPress") || TEXT_ROLES.has(e.role))) {
+      const actions = [...(e.actions?.includes("AXPress") || role === "link" ? ["click"] : []), ...(TEXT_ROLES.has(e.role) ? ["type"] : [])];
+      refs.push({ ref: e.element_token, name: name || null, role, actions, visibility: vis, states: { disabled: e.enabled === false } });
+    } else if (e.role === "AXHeading" || e.role === "AXStaticText") {
+      content.push({ ref: e.element_token, role: e.role === "AXHeading" ? "heading" : "statictext", name: name || e.value, visibility: vis });
+    }
+    if (vis !== "in_viewport" || lines.length >= MAX_OUTLINE_LINES) continue;
+    // What Jev reads: the visible page, indented by depth. Text that only repeats its parent's name
+    // (a link's own text) is dropped.
+    const indent = "  ".repeat(Math.max(0, Math.min(8, (e.depth ?? 3) - 3)));
+    if (role) {
+      const value = e.value && e.value !== name ? ` = ${JSON.stringify(e.value.slice(0, 120))}` : "";
+      lines.push(`${indent}- ${role} ${JSON.stringify(name)}${value}${e.enabled === false ? " [disabled]" : ""}`);
+    } else if (e.role === "AXHeading") {
+      lines.push(`${indent}- heading ${JSON.stringify(name || e.value || "")}`);
+    } else if (e.role === "AXStaticText" && e.value?.trim()) {
+      const parent = e.parent_index === undefined ? undefined : byIndex.get(e.parent_index);
+      if (parent && nameOf(parent) === e.value.trim()) continue;
+      lines.push(`${indent}- text ${JSON.stringify(e.value.replace(/\s+/g, " ").trim().slice(0, 300))}`);
+    } else if (e.role === "AXImage" && name) {
+      lines.push(`${indent}- image ${JSON.stringify(name)}`);
+    }
+  }
+  return {
+    status: "ok",
+    page: { title: web.title || web.label, url },
+    outline: lines.join("\n"),
+    refs,
+    content_refs: content,
+    snapshot: { id: read.snapshot_id, complete: read.truncated !== true, omitted: { offscreen } }, // elements_complete is false for any Chrome window
+  };
+}

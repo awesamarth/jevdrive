@@ -12,10 +12,11 @@
 import * as cua from "../driver/cua";
 import { sleep, write } from "../util/rt";
 import { CuaError } from "../driver/cua";
-import type { Candidate } from "../candidates/tree";
+import { parseTree, type Candidate } from "../candidates/tree";
 import { PAGE_LOAD_BUDGET_MS, SCROLL_OPTIONS, type ActOutcome, type BrowserMode, type Observation, type Surface, type SurfaceRef } from "./types";
 import { CHROMIUM_BROWSERS, frontmostRunningBrowser, resolveBrowser, type BrowserApp } from "./browsers";
 import { clickViewChanged, usableBrowserSnapshot, wholePageVisible, type BrowserSnapshot } from "./browser-readiness";
+import { axSnapshot, type AxRead } from "./browser-ax";
 import { matchPageLink, matchPageSection, linkLabelKey, linkSearchLabels, scopedLinkGoal, NEAR_VIEWPORT, type PageLinkRef } from "./link-search";
 
 const SCROLL_PX = 600;
@@ -83,6 +84,7 @@ export class BrowserSurface implements Surface {
   private atBottom = false;
   /** Pages (URL without #fragment) where a wait ended with no change: not offered there again. */
   private waitedInVain = new Set<string>();
+  private pendingRead?: Promise<BrowserSnapshot | "failed">;
 
   private constructor(
     readonly app: BrowserApp,
@@ -136,6 +138,7 @@ export class BrowserSurface implements Surface {
     }
     const { win, tab } = await attach(pid, mode, opts.windowTitle, app.name, mode === "mine" ? opts.url : undefined);
     const s = new BrowserSurface(app, mode, pid, win.window_id, tab, { width: win.bounds?.width ?? 1200, height: win.bounds?.height ?? 800 });
+    s.warmUp();
     if (opts.url && mode === "isolated") await s.navigate(opts.url);
     return s;
   }
@@ -152,7 +155,9 @@ export class BrowserSurface implements Surface {
       await claim?.(ref.pid);
       const { win, tab } = await attach(ref.pid, "mine", undefined, app.name, ref.url, { windowId: ref.window_id, appName: app.name })
         .catch((e) => { throw new Error(`${expired} (${e instanceof Error ? e.message : String(e)})`.slice(0, 600)); });
-      return { surface: new BrowserSurface(app, "mine", ref.pid, win.window_id, tab, { width: win.bounds?.width ?? 1200, height: win.bounds?.height ?? 800 }) };
+      const s = new BrowserSurface(app, "mine", ref.pid, win.window_id, tab, { width: win.bounds?.width ?? 1200, height: win.bounds?.height ?? 800 });
+      s.warmUp();
+      return { surface: s };
     }
     const surface = await BrowserSurface.open("isolated", { url: ref.url, browser: ref.browser, claim });
     return {
@@ -186,9 +191,46 @@ export class BrowserSurface implements Surface {
   /** Read immediately. After a click, briefly retry an unchanged view; an empty loading shell
    * gets the longer readiness budget. A scroll does one read with no retry. */
   private async snapshot(): Promise<BrowserSnapshot> {
+    if (process.env.JEVDRIVE_BROWSER_SNAPSHOT === "semantic") {
+      const snap = await cua.call<BrowserSnapshot>("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2" });
+      if (snap.status !== "ok") throw new CuaError("get_browser_state", snap);
+      return snap;
+    }
+    // Chrome's AX tree (browser-ax.ts) costs 2.4–4.6 s to turn on once per browser process (warmUp
+    // starts that at attach), then 0.03–0.5 s per read on any page; semantic_v2 is ~0.1 s on a short
+    // page and ~2.5 s on every read of a long one. Semantic until AX is on, AX after.
+    if (this.axWarm) return this.axRead();
     const snap = await cua.call<BrowserSnapshot>("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2" });
     if (snap.status !== "ok") throw new CuaError("get_browser_state", snap);
     return snap;
+  }
+
+  private axWarm = false;
+  /** Turning on Chrome's accessibility costs ~2.4–4.6 s once per browser process, on any page (even
+   * about:blank). Start it at attach, in the background, so it overlaps the page load and first read. */
+  private warming?: Promise<void>;
+  private warmUp(): void {
+    this.warming = cua.call("get_window_state", { pid: this.pid, window_id: this.windowId, include_screenshot: false, max_elements: 1 })
+      .then(() => { this.axWarm = true; }, () => {});
+  }
+  /** The page through the window's AX tree, and the URL from Cua's cheap default browser read
+   * (~40 ms), which also proves the tab binding is still alive. */
+  private async axRead(): Promise<BrowserSnapshot> {
+    const [ax, tab] = await Promise.all([
+      cua.call<AxRead>("get_window_state", { pid: this.pid, window_id: this.windowId, include_screenshot: false, tree_format: "elements", max_elements: 8000, timeout_ms: 4000 }),
+      cua.call<{ status: string; url?: string }>("get_browser_state", { ...this.tab }),
+    ]);
+    if (tab.status !== "ok") throw new CuaError("get_browser_state", tab);
+    return axSnapshot(ax, tab.url);
+  }
+
+  /** A typeable page ref for `field` from a semantic query (typing goes through browser_type). */
+  private async semanticField(field: string): Promise<Ref | undefined> {
+    const snap = await cua.call<BrowserSnapshot>("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2", query: field });
+    const want = field.replace(/^[a-z]+:/, "").toLowerCase();
+    const typeable = (snap.refs ?? []).filter((r) => r.actions?.includes("type"));
+    const exact = typeable.filter((r) => clean(r.name ?? "").toLowerCase() === want);
+    return exact.length === 1 ? exact[0] : exact.length === 0 && typeable.length === 1 ? typeable[0] : undefined;
   }
 
   /**
@@ -210,7 +252,12 @@ export class BrowserSurface implements Surface {
     while (!decided) {
       const started = performance.now();
       let snap: BrowserSnapshot;
-      try { snap = await this.snapshot(); } catch { return "changed"; } // mid-navigation: look again
+      // Don't hold the decision for a read still in flight: what was seen so far stands.
+      const read = this.snapshot().then((s) => s, () => "failed" as const);
+      const got = await Promise.race([read, arrived.then(() => "decided" as const)]);
+      if (got === "decided") { this.pendingRead = read; break; }
+      if (got === "failed") return "changed"; // mid-navigation: look again
+      snap = got;
       const moved = compareActions(seen, this.clickCandidates(snap.refs ?? []), snap.page?.url);
       if (moved === "changed") return moved;
       grew ||= moved === "grew";
@@ -338,6 +385,9 @@ export class BrowserSurface implements Surface {
   }
 
   async act(c: Candidate): Promise<ActOutcome> {
+    // A click uses refs from the latest read: let a watch read still in flight finish first.
+    if (c.kind === "click") await this.settleWatch();
+    else this.pendingRead = undefined;
     if (c.kind === "wait") return this.waitForPage();
     if (c.kind === "scroll_down" || c.kind === "scroll_up") {
       await cua.call("browser_pointer", {
@@ -358,11 +408,39 @@ export class BrowserSurface implements Surface {
     if (c.kind === "find_link") return this.findLink(c.label);
     if (c.kind === "type" && c.input) return this.fill(c.label, c.input.text, c.input.submit);
     // The page may have been re-read since this candidate was built (watch); use the current ref.
-    await this.clickRef(this.current.get(c.id)?.ref ?? c.ref!);
+    try {
+      await this.clickRef(this.current.get(c.id)?.ref ?? c.ref!);
+    } catch (e) {
+      // AX tokens belong to the window's latest read; after any newer read, re-resolve the same option once.
+      if (!(e instanceof CuaError) || !/stale_element_token/.test(JSON.stringify(e.payload))) throw e;
+      this.build(await this.snapshot());
+      const ref = this.current.get(c.id)?.ref;
+      if (!ref) return { ok: false, retryable: true, message: `"${c.label}" is no longer on the page` };
+      await this.clickRef(ref);
+    }
     return { ok: true, obs: await this.observeAfterClick() };
   }
 
+  /** A watch read still in flight when Jev decided becomes the window's latest AX read; use it. */
+  private async settleWatch(): Promise<void> {
+    const pending = this.pendingRead;
+    this.pendingRead = undefined;
+    if (!pending) return;
+    const snap = await pending;
+    if (snap !== "failed" && snap.page?.url === this.page.url) this.build(snap);
+  }
+
+  /** AX element tokens look like `s0000004b:1069`; semantic page refs like `p76:0`. */
+  private isAxRef(ref: string): boolean {
+    return /^s[0-9a-f]+:\d+$/.test(ref);
+  }
+
   private async clickRef(ref: string, offscreen = false): Promise<void> {
+    if (this.isAxRef(ref)) {
+      // AXPress through the window: background, works on off-screen elements too.
+      await cua.call("click", { pid: this.pid, window_id: this.windowId, element_token: ref });
+      return;
+    }
     if (!offscreen) {
       try {
         await cua.call("browser_click", { ...this.tab, ref });
@@ -376,6 +454,24 @@ export class BrowserSurface implements Surface {
     await cua.call("browser_click", { ...this.tab, ref, input_route: "dom_event" });
   }
 
+  /** Element token of the link named `label` in the page (and section), or undefined to fall back.
+   * Several links with the same name and the same tooltip go to the same place: take the first. */
+  private async axLink(label: string, section?: string): Promise<string | undefined> {
+    const s = await cua.call<{ snapshot_id?: string; tree_markdown?: string }>("get_window_state", {
+      pid: this.pid, window_id: this.windowId, include_screenshot: false, query: label, max_elements: 3000,
+    });
+    const rows = parseTree(s.tree_markdown ?? "");
+    const page = rows.find((r) => r.role === "AXWebArea")?.title;
+    if (!s.snapshot_id || !page) return undefined;
+    const key = linkLabelKey(label);
+    const hits = rows.filter((r) => r.role === "AXLink" && r.actions.includes("press") && r.ancestors.includes(page) &&
+      linkLabelKey(r.title ?? "") === key && (!section || r.ancestors.some((a) => linkLabelKey(a) === linkLabelKey(section))));
+    const tree = s.tree_markdown ?? "";
+    const help = (i: number) => new RegExp(`\\[${i}\\] AXLink[^\\n]*?help="([^"]*)"`).exec(tree)?.[1] ?? "";
+    if (!hits.length || hits.some((h) => help(h.index) !== help(hits[0]!.index))) return undefined;
+    return `${s.snapshot_id}:${hits[0]!.index}`;
+  }
+
   private async findLink(label: string): Promise<ActOutcome> {
     const key = pageKey(this.page.url);
     if (!this.canLookUp(key, label)) return { ok: false, message: "that page-wide link lookup is no longer available" };
@@ -387,10 +483,19 @@ export class BrowserSurface implements Surface {
       if (first) attempt.missedOutline = this.lastOutline;
       return refresh(message);
     };
+    // Fast path: Chrome's accessibility tree, queried by label (~250 ms on a long Wikipedia article vs
+    // ~2.4 s for the semantic query below), clicked by AXPress. Only links inside the page's web area
+    // (never the tab strip or menus), and inside the named section when the goal names one.
+    const section = this.scopedLink?.section;
+    await this.warming; // turning AX on is already under way; a semantic query would cost about as much
+    const viaAx = this.axWarm ? await this.axLink(label, section).catch(() => undefined) : undefined;
+    if (viaAx) {
+      await cua.call("click", { pid: this.pid, window_id: this.windowId, element_token: viaAx });
+      return { ok: true, message: `clicked the link${section ? ` in section ${JSON.stringify(section)}` : ""}`, obs: await this.observeAfterClick() };
+    }
     const readScope = (scope: { query: string } | { scope_ref: string }) =>
       cua.call<BrowserSnapshot>("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2", ...scope });
     const complete = (s: BrowserSnapshot, scope: string) => s.status === "ok" && s.snapshot?.scope === scope && s.snapshot.complete === true;
-    const section = this.scopedLink?.section;
     let result: BrowserSnapshot;
     try {
       result = await readScope({ query: section ?? label });
@@ -429,7 +534,8 @@ export class BrowserSurface implements Surface {
     if (matches.length !== 1) {
       return { ok: false, message: matches.length ? `several visible text fields are named "${field}"` : `the text field "${field}" is no longer on the page` };
     }
-    const ref = matches[0]!.ref;
+    const ref = this.isAxRef(matches[0]!.ref) ? (await this.semanticField(field))?.ref : matches[0]!.ref;
+    if (!ref) return { ok: false, message: `the text field "${field}" could not be addressed for typing` };
     await cua.call("browser_click", { ...this.tab, ref });
     await cua.call("browser_type", { ...this.tab, ref, text: submit ? `${text}\n` : text, replace: true });
     return { ok: true, obs: await this.observeAfterClick() };
@@ -454,9 +560,11 @@ export class BrowserSurface implements Surface {
           : `say which field to type into; fields on the page: ${JSON.stringify(names)}`,
       );
     }
-    await cua.call("browser_click", { ...this.tab, ref: target.ref });
+    const ref = this.isAxRef(target.ref) ? (await this.semanticField(clean(target.name ?? "")))?.ref : target.ref;
+    if (!ref) throw new Error(`the field "${clean(target.name ?? "")}" could not be addressed for typing`);
+    await cua.call("browser_click", { ...this.tab, ref });
     // No wait here: the next decision is watched, so a page still navigating is seen as changing.
-    await cua.call("browser_type", { ...this.tab, ref: target.ref, text: opts.submit ? `${text}\n` : text, replace: true });
+    await cua.call("browser_type", { ...this.tab, ref, text: opts.submit ? `${text}\n` : text, replace: true });
     return `the field "${clean(target.name ?? "")}"`;
   }
 
@@ -477,7 +585,7 @@ export class BrowserSurface implements Surface {
 
   async alive(): Promise<boolean> {
     try {
-      const snap = await cua.call<BrowserSnapshot>("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2", query: "__jevdrive_ping__" });
+      const snap = await cua.call<{ status: string }>("get_browser_state", { ...this.tab });
       return snap.status === "ok";
     } catch {
       return false;
