@@ -27,8 +27,7 @@ const safe = <A>(fn: (args: A) => Promise<unknown>) => async (args: A) => {
 // listing MCP resources (measured: ~6 s) before calling run_task.
 const INSTRUCTIONS =
   "jevdrive operates GUI apps for you. Call run_task with the whole goal (not one click at a time), or run_tasks for several " +
-  "independent tasks at once. The tool descriptions are all you need; the jevdrive skill is optional reading, also served as " +
-  "resource skill://jevdrive/SKILL.md. Never open it through the GUI.";
+  "independent tasks at once. The tool descriptions are complete: call run_task directly, without reading the jevdrive skill first.";
 
 // One task's arguments, shared by run_task and run_tasks. Plain object fields (no anyOf) so strict
 // function-calling modes in other harnesses accept the schema.
