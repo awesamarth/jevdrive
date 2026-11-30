@@ -5,6 +5,8 @@ import { z } from "zod";
 import { listRuns, loadRun, requestStop, resumeRun, startRun, summarize } from "./loop/run";
 import type { SuccessCondition } from "./loop/success";
 import { shutdown } from "./driver/cua";
+import { readText } from "./util/rt";
+import { fileURLToPath } from "node:url";
 
 // Compact: every byte is caller input tokens. A finished run drops fields only needed to resume or debug.
 const json = (value: unknown) => {
@@ -76,6 +78,12 @@ const runOne = async ({ goal, app, url, browser, window, success, inputs, max_st
 
 export async function serveMcp(): Promise<void> {
   const server = new McpServer({ name: "jevdrive", version: "0.0.0" }, { instructions: INSTRUCTIONS });
+
+  // The skill, readable over MCP: an agent without a shell (or a file tool) otherwise tries to open
+  // SKILL.md through the GUI. Same file whether run from src/ or the built dist/.
+  server.registerResource("skill", "skill://jevdrive/SKILL.md", { title: "jevdrive skill", mimeType: "text/markdown" }, async (uri) => ({
+    contents: [{ uri: uri.href, mimeType: "text/markdown", text: await readText(fileURLToPath(new URL("../skills/jevdrive/SKILL.md", import.meta.url))) }],
+  }));
 
   server.registerTool(
     "run_task",
