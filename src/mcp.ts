@@ -120,7 +120,7 @@ export async function serveMcp(): Promise<void> {
       title: "Resume a run",
       description:
         "Continue a handoff, or correct unverified completion by giving `guidance` about what is still missing. " +
-        "Optionally supply `type` to enter exact text. For native apps you may instead act yourself with cua-driver, then resume.",
+        "Optionally supply `type` to enter exact text. Or act yourself with whatever GUI tool you have, then resume.",
       inputSchema: {
         run_id: z.string().min(1),
         type: z
