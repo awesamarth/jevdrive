@@ -17,7 +17,7 @@ Use the MCP tools (`run_task`, `run_tasks`, `resume`, `status`, `stop`) when the
 | Web page, fresh browser profile (no logins) | `{goal, url}` | `jevdrive run "<goal>" --url https://...` |
 | Web page in the user's own browser (logins) | `{goal, app: "Brave", browser: "mine", url?}` | `jevdrive run "<goal>" --app Brave --browser mine [--url ...]` |
 
-Optional: `window` (initial window title substring), `max_steps` (default 12), and `success` (`{window_title_is: "…"}` or `{url_is: "https://…"}`; CLI: `--expect-title` / `--expect-url`). Give a success condition only if matching it is enough to prove the goal. An expected URL is checked, not opened directly.
+Optional: `window` (initial window title substring), `max_steps` (default 12), and `success` (`{window_title_is: "…"}` or `{url_is: "https://…"}`; CLI: `--expect-title` / `--expect-url`). When you know the final window title or URL exactly (a folder, page or article name), pass it: the run stops the moment it matches and returns `done`, with no completion guesswork or extra turn. Give one only if matching it is enough to prove the goal. An expected URL is checked, not opened directly.
 
 **Text the task needs:** if you already know it (a search term, form values), pass it up front in `inputs`, e.g. `[{"text": "AbortController"}]` (optional `field`, `submit`; CLI: `--input`). Jev types each one once, into the right field when it appears, so there is no handoff for it. Not for passwords: inputs go to Jev and the run log.
 

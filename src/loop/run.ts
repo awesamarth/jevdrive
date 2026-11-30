@@ -680,7 +680,7 @@ function describeSpot(fx: number, fy: number): string {
 
 const ACT_YOURSELF =
   "Call resume with `type` ({text, field?, submit?, secret?}) to have jevdrive type your text, or with `guidance`. " +
-  "For native apps you can also act with your own cua-driver (run_steps on surface.pid/window_id, targeting role+name), then resume.";
+  "Or act with your own GUI tool (native apps: surface.pid/window_id, top_candidates[].target role+name), then resume.";
 
 const NEXT: Record<StopReason, string> = {
   done: "The current UI matched the supplied success condition.",

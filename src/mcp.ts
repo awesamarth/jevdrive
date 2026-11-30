@@ -12,7 +12,9 @@ import { fileURLToPath } from "node:url";
 const json = (value: unknown) => {
   const v = value as Record<string, unknown> | null;
   const finished = v && (v.status === "done" || v.status === "unverified");
-  const { surface, snapshot_id, run_dir, model, top_candidates, ...rest } = (finished ? v : {}) as Record<string, unknown>;
+  // The caller wrote goal/app/success itself; totals and the resume/debug fields are in the run log.
+  const { surface, snapshot_id, run_dir, model, top_candidates, goal, app, success, totals, ...rest } = (finished ? v : {}) as Record<string, unknown>;
+  if (finished && v.status === "done") delete rest.next; // "done" says it all
   return { content: [{ type: "text" as const, text: JSON.stringify(finished ? rest : value) }] };
 };
 const safe = <A>(fn: (args: A) => Promise<unknown>) => async (args: A) => {
@@ -61,6 +63,7 @@ const task = {
   max_steps: z.number().int().min(1).optional().describe("Step budget for this call. Default 12, at most 50 (larger values use 50)."),
 };
 type TaskArgs = z.infer<z.ZodObject<typeof task>>;
+const bare = Object.fromEntries(Object.entries(task).map(([k, v]) => [k, v.describe(undefined as unknown as string)])) as typeof task;
 
 // A rejected call costs the caller a whole model turn to retry (Codex sent max_steps 55, measured ~5 s).
 // The budget stays bounded: larger values use the cap.
@@ -91,7 +94,8 @@ export async function serveMcp(): Promise<void> {
       title: "Run a GUI task with Jev",
       description:
         "Do a whole GUI task in a native app or a browser tab in one call: TypeSafe's Jev picks each click and Cua Driver performs it, about a second per step. " +
-        "Give the end state as `goal` and any text the task needs as `inputs`. With an exact `success` check a match returns 'done'; " +
+        "Give the end state as `goal` and any text the task needs as `inputs`. If you know the final window title or page URL exactly " +
+        "(e.g. the folder or article name), pass it as `success`: the run stops the moment it matches and returns 'done'; " +
         "otherwise model-judged completion returns 'unverified', so read final_view. If Jev gets stuck it returns 'handoff' with what it saw; " +
         "continue with resume. Native app: `app`. Browser: `url` (optionally `browser`). " +
         "Several independent tasks? Use run_tasks instead: they run at the same time.",
@@ -107,7 +111,8 @@ export async function serveMcp(): Promise<void> {
       description:
         "Run several independent tasks at once, each in its own app or browser tab, each exactly like run_task. Much faster than calling " +
         "run_task one after another. One task per app (a second task in the same app returns 'busy'). Returns one result per task, in order.",
-      inputSchema: { tasks: z.array(z.object(task)).min(1).max(5) },
+      // Same fields as run_task, without repeating every description (each is caller input tokens).
+      inputSchema: { tasks: z.array(z.object(bare)).min(1).max(5).describe("Each item takes run_task's fields.") },
     },
     safe(async ({ tasks }) => ({
       results: await Promise.all(tasks.map((t) => runOne(t).catch((e) => ({ error: e instanceof Error ? e.message : String(e) })))),
