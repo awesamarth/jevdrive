@@ -163,6 +163,7 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
       const current = agent.get(bin);
       if (current?.includes(launch.args[0]!)) {
         record(`${agent.label} MCP`, "ok", "already registered");
+        if (agent.name === "codex") codexLoadUpFront(o.dryRun, record);
         continue;
       }
       if (o.dryRun) {
@@ -172,6 +173,7 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
       if (current) agent.remove(bin);
       const r = run([bin, ...agent.add, "--", launch.command, ...launch.args]);
       record(`${agent.label} MCP`, r.code === 0 ? "changed" : "failed", r.code === 0 ? "registered jevdrive" : (r.err || r.out).trim().slice(0, 300));
+      if (r.code === 0 && agent.name === "codex") codexLoadUpFront(o.dryRun, record);
     }
 
     // Skill: one copy in ~/.jevdrive/skills, linked where agents look (as Cua does for its skill).
@@ -296,6 +298,32 @@ function linkState(path: string, target: string): "missing" | "ours" | "foreign"
   } catch {
     return "missing";
   }
+}
+
+/**
+ * Codex defers MCP tools: the model sees only the server name and looks a tool up before its first
+ * call (~4–6 s per session with gpt-6.2-astra). Codex's own Computer Use plugin opts out with
+ * `omit_tools_from = ["deferred"]`; jevdrive's five small tools get the same.
+ */
+function codexLoadUpFront(dryRun: boolean | undefined, record: (step: string, status: Status, detail: string) => void) {
+  const path = join(process.env.CODEX_HOME ?? join(home, ".codex"), "config.toml");
+  const step = "Codex: jevdrive tools loaded up front";
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch {
+    return record(step, "skipped", `no ${path}`);
+  }
+  const lines = text.split("\n");
+  const start = lines.findIndex((l) => l.trim() === "[mcp_servers.jevdrive]");
+  if (start === -1) return record(step, "skipped", "no [mcp_servers.jevdrive] table");
+  let end = lines.findIndex((l, i) => i > start && /^\s*\[/.test(l));
+  if (end === -1) end = lines.length;
+  if (lines.slice(start + 1, end).some((l) => /^\s*omit_tools_from\s*=/.test(l))) return record(step, "ok", "already set");
+  if (dryRun) return record(step, "would-change", `would add omit_tools_from = ["deferred"] to ${path}`);
+  lines.splice(start + 1, 0, `omit_tools_from = ["deferred"]`);
+  writeFileSync(path, lines.join("\n"));
+  record(step, "changed", `omit_tools_from = ["deferred"] in ${path}`);
 }
 
 interface Agent {
