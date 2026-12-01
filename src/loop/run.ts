@@ -684,7 +684,9 @@ const ACT_YOURSELF =
 
 const NEXT: Record<StopReason, string> = {
   done: "The current UI matched the supplied success condition.",
-  model_complete: "Jev stopped because the goal looks complete; no success condition was verified. Use final_view or the screenshot. If anything is missing, resume this run_id with guidance.",
+  // Callers with a second GUI tool re-checked the window with it (2 extra calls, ~6–10 s) although
+  // final_view already showed the result. final_view is a fresh read of the window, not Jev's opinion.
+  model_complete: "Jev judged the goal complete (no success check was given). final_view is a fresh read of the window after the last step: if it shows the goal, you are done; no further check is needed. If something is missing, resume this run_id with guidance.",
   completion_uncertain: `Jev could not confidently choose between stopping and continuing. Use final_view and top_candidates. ${ACT_YOURSELF}`,
   low_confidence: `Jev was unsure; see top_candidates and the screenshot. ${ACT_YOURSELF}`,
   model_abstained: `Jev found no suitable element; the next step may need typed text. ${ACT_YOURSELF}`,
