@@ -62,6 +62,10 @@ const task = {
     .describe("Text the task needs. Jev types each one once, into the right field when it appears, so there is no handoff for it. Not for passwords."),
   max_steps: z.number().int().min(1).optional().describe("Step budget for this call. Default 12, at most 50 (larger values use 50)."),
 };
+// Claude Code defers MCP tools behind a search step unless marked; these three are the ones a caller
+// actually calls (status/stop stay deferred). Codex has no per-tool flag: setup sets omit_tools_from there.
+const LOAD_UP_FRONT = { "anthropic/alwaysLoad": true };
+
 type TaskArgs = z.infer<z.ZodObject<typeof task>>;
 const bare = Object.fromEntries(Object.entries(task).map(([k, v]) => [k, v.describe(undefined as unknown as string)])) as typeof task;
 
@@ -92,6 +96,7 @@ export async function serveMcp(): Promise<void> {
     "run_task",
     {
       title: "Run a GUI task with Jev",
+      _meta: LOAD_UP_FRONT,
       description:
         "Do a whole GUI task in a native app or a browser tab in one call: TypeSafe's Jev picks each click and Cua Driver performs it, about a second per step. " +
         "Give the end state as `goal` and any text the task needs as `inputs`. If you know the final window title or page URL exactly " +
@@ -108,6 +113,7 @@ export async function serveMcp(): Promise<void> {
     "run_tasks",
     {
       title: "Run independent GUI tasks at the same time",
+      _meta: LOAD_UP_FRONT,
       description:
         "Run several independent tasks at once, each in its own app or browser tab, each exactly like run_task. Much faster than calling " +
         "run_task one after another. One task per app (a second task in the same app returns 'busy'). Returns one result per task, in order.",
@@ -123,6 +129,7 @@ export async function serveMcp(): Promise<void> {
     "resume",
     {
       title: "Resume a run",
+      _meta: LOAD_UP_FRONT,
       description:
         "Continue a handoff, or correct unverified completion by giving `guidance` about what is still missing. " +
         "Optionally supply `type` to enter exact text. Or act yourself with whatever GUI tool you have, then resume.",
