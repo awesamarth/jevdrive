@@ -13,6 +13,9 @@ const REPEATS = 5;
 const TIMEOUT_MS = 180_000;
 const ARMS = ["cua_repl", "cua-driver", "jevdrive"] as const;
 type Arm = (typeof ARMS)[number];
+// BENCH_ARMS=jevdrive runs only those arms (e.g. after a change to one tool; the others are unchanged).
+const RUN_ARMS = (process.env.BENCH_ARMS?.split(",") ?? [...ARMS]) as Arm[];
+if (RUN_ARMS.some((a) => !ARMS.includes(a))) throw new Error(`BENCH_ARMS: unknown arm in ${process.env.BENCH_ARMS}`);
 const COMMON = [
   "--disable", "shell_tool", "--disable", "multi_agent", "--disable", "hooks", "--disable", "apps",
   "--enable", "skip_host_skill_discovery", "-c", 'web_search="disabled"', "-c", "project_doc_max_bytes=0",
@@ -68,7 +71,7 @@ interface Usage {
 interface Event { type: string; item?: Item; usage?: Usage; message?: string; error?: { message?: string } }
 
 async function preflight(cwd: string) {
-  for (const arm of ARMS) {
+  for (const arm of RUN_ARMS) {
     const cmd = Bun.spawnSync(["codex", ...armArgs(arm), "mcp", "list", "--json"], { cwd });
     if (cmd.exitCode !== 0) throw new Error(`Codex MCP preflight failed for ${arm}: ${cmd.stderr.toString().slice(0, 400)}`);
     const enabled = (JSON.parse(cmd.stdout.toString()) as { name: string; enabled: boolean }[]).filter((x) => x.enabled).map((x) => x.name);
@@ -197,7 +200,7 @@ async function main() {
         return;
       }
       const arm = ARMS[(i + j + (task.browser ? 0 : 1)) % ARMS.length]!;
-      if (!completed.has(`${i + 1}:${arm}`)) await sample(task, arm, i + 1, path, cwd);
+      if (RUN_ARMS.includes(arm) && !completed.has(`${i + 1}:${arm}`)) await sample(task, arm, i + 1, path, cwd);
     }
   }
 }
