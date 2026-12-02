@@ -211,10 +211,16 @@ export class BrowserSurface implements Surface {
       return snap;
     });
     if (!this.warming) return semantic;
-    const ax = this.warming.then(() => (this.axWarm ? this.axRead() : semantic));
-    return Promise.any([semantic, ax]).catch(() => semantic);
+    // One AX read for everyone waiting on the warm-up: the readiness loop polls several times before AX
+    // is on, and each poll used to queue its own full read. Six fired at once and took ~4.1 s each
+    // instead of ~0.5 s, holding up the first decision and the first click's read (measured Dec 2).
+    this.axAfterWarm ??= this.warming
+      .then(() => (this.axWarm ? this.axRead() : semantic))
+      .finally(() => { this.axAfterWarm = undefined; });
+    return Promise.any([semantic, this.axAfterWarm]).catch(() => semantic);
   }
 
+  private axAfterWarm?: Promise<BrowserSnapshot>;
   private axWarm = false;
   /** Turning on Chrome's accessibility costs ~2.4–4.6 s once per browser process, on any page (even
    * about:blank). Start it at attach, in the background, so it overlaps the page load and first read. */
