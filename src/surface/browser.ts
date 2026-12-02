@@ -631,11 +631,9 @@ export class BrowserSurface implements Surface {
 
   async screenshot(path: string): Promise<string | undefined> {
     try {
-      const { images } = await cua.callWithImages("get_browser_state", {
-        ...this.tab,
-        snapshot_format: "semantic_v2",
-        include_screenshot: true,
-      });
+      // Only the image is wanted. With semantic_v2 the same call read the whole page first: 13–23 s on
+      // a Wikipedia article (measured Dec 2), and every browser handoff paid it. Still the tab only.
+      const { images } = await cua.callWithImages("get_browser_state", { ...this.tab, include_screenshot: true });
       if (!images[0]?.dataBase64) return undefined;
       await write(path, Buffer.from(images[0].dataBase64, "base64"));
       return path;
