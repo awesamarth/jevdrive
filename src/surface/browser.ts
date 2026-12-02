@@ -348,7 +348,9 @@ export class BrowserSurface implements Surface {
         this.offscreenLinks.set(linkLabelKey(g.label), g.refs[0]!.ref);
         candidates.push({
           id: `find_link:${g.label}`, label: g.label, role: "link", kind: "find_link", index: -1,
-          description: `Click the link ${JSON.stringify(g.label)} that is on this page but off-screen, without scrolling.`,
+          // Plain page-link wording: "without scrolling" read as breaking a goal that allowed only "page links and
+          // scrolling", and Jev scrolled 5 screens (~1.1 s each) to reach a link this clicks in one step.
+          description: `Click the page link ${JSON.stringify(g.label)}, further down this page.`,
         });
       }
     } else if (/^https?:\/\//.test(key) && !fits) {
