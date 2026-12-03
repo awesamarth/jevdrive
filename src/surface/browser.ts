@@ -712,7 +712,8 @@ async function attach(
         tabs?: { tab_id: string; url?: string; active?: boolean | null }[];
       }>("get_browser_state", { pid, window_id: win.window_id });
       if (b.status !== "ok" || !b.mutation_allowed) throw new CuaError("get_browser_state", b);
-      const tab = selectBrowserTab(b.tabs ?? [], wantUrl);
+      // A tab we just opened may already have redirected (Gmail → /mail/u/0/#inbox): then it is the active one.
+      const tab = selectBrowserTab(b.tabs ?? [], wantUrl) ?? (wantUrl && !exact ? selectBrowserTab(b.tabs ?? []) : undefined);
       if (!b.target_id || !tab?.tab_id) {
         throw new Error(wantUrl ? "the requested URL does not identify a unique tab" : `could not prove which ${browserName} tab is selected`);
       }
