@@ -117,6 +117,7 @@ export class BrowserSurface implements Surface {
     }
     let app: BrowserApp;
     let pid: number;
+    let before: string[] | undefined;
     if (mode === "isolated") {
       // Use the named browser's own executable when it is running; otherwise Cua's attested Chrome/Edge.
       const running = named ? await runningPid(named) : undefined;
@@ -136,11 +137,16 @@ export class BrowserSurface implements Surface {
       pid = launched.pid;
       await opts.claim?.(pid);
       if (opts.url) {
+        // URLs before opening: the new tab is the one whose URL wasn't there. Matching the requested URL fails
+        // after a redirect (Gmail → /mail/u/0/#inbox), Chrome reports no active tab, and tab ids change per read.
+        before = await attach(pid, mode, opts.windowTitle, app.name, undefined, undefined, () => ({ tab_id: "before" }))
+          .then((r) => r.tabs.map((x) => x.url ?? ""), () => undefined);
         const opened = await cua.call("launch_app", { ...launchArgs, urls: [opts.url] });
         if (opened.pid !== pid) throw new Error("the browser process changed while opening the requested tab; start again");
       }
     }
-    const { win, tab } = await attach(pid, mode, opts.windowTitle, app.name, mode === "mine" ? opts.url : undefined);
+    const { win, tab } = await attach(pid, mode, opts.windowTitle, app.name, mode === "mine" ? opts.url : undefined, undefined,
+      before && ((tabs) => newTab(before!, tabs)));
     const s = new BrowserSurface(app, mode, pid, win.window_id, tab, { width: win.bounds?.width ?? 1200, height: win.bounds?.height ?? 800 });
     s.warmUp();
     if (opts.url && mode === "isolated") await s.navigate(opts.url);
@@ -700,7 +706,9 @@ async function attach(
   wantUrl?: string,
   /** Only this window (resuming a run on the user's own browser). */
   exact?: { windowId: number; appName: string },
-): Promise<{ win: any; tab: Tab }> {
+  /** Choose the tab (default: the one at wantUrl, else the selected one). */
+  pick?: (tabs: { tab_id: string; url?: string; active?: boolean | null }[]) => { tab_id: string } | undefined,
+): Promise<{ win: any; tab: Tab; tabs: { tab_id: string; url?: string }[] }> {
   let prepared = false;
   for (let i = 0; ; i++) {
     const win = await waitForWindow(pid, title, exact);
@@ -712,12 +720,11 @@ async function attach(
         tabs?: { tab_id: string; url?: string; active?: boolean | null }[];
       }>("get_browser_state", { pid, window_id: win.window_id });
       if (b.status !== "ok" || !b.mutation_allowed) throw new CuaError("get_browser_state", b);
-      // A tab we just opened may already have redirected (Gmail → /mail/u/0/#inbox): then it is the active one.
-      const tab = selectBrowserTab(b.tabs ?? [], wantUrl) ?? (wantUrl && !exact ? selectBrowserTab(b.tabs ?? []) : undefined);
+      const tab = pick ? pick(b.tabs ?? []) : selectBrowserTab(b.tabs ?? [], wantUrl);
       if (!b.target_id || !tab?.tab_id) {
         throw new Error(wantUrl ? "the requested URL does not identify a unique tab" : `could not prove which ${browserName} tab is selected`);
       }
-      return { win, tab: { target_id: b.target_id, tab_id: tab.tab_id } };
+      return { win, tab: { target_id: b.target_id, tab_id: tab.tab_id }, tabs: b.tabs ?? [] };
     } catch (e) {
       const payload: any = e instanceof CuaError ? e.payload : undefined;
       const next = payload?.detail?.next_call ?? payload?.next_call;
@@ -779,6 +786,16 @@ const canonicalUrl = (url?: string) => {
   try { return new URL(url).href; }
   catch { return undefined; }
 };
+
+/** The one tab opened since `before` (URLs then): a URL now on one more tab than before, and on exactly one tab. */
+export function newTab<T extends { url?: string }>(before: readonly string[], tabs: readonly T[]): T | undefined {
+  const count = (urls: readonly string[], u: string) => urls.filter((x) => x === u).length;
+  const now = tabs.map((t) => t.url ?? "");
+  const grown = [...new Set(now)].filter((u) => count(now, u) === count(before, u) + 1);
+  if (tabs.length !== before.length + 1 || grown.length !== 1) return undefined;
+  const hits = tabs.filter((t) => (t.url ?? "") === grown[0]);
+  return hits.length === 1 ? hits[0] : undefined;
+}
 
 /** No first-tab fallback when the driver cannot prove selection, and no URL prefix matches. */
 export function selectBrowserTab<T extends { url?: string; active?: boolean | null }>(tabs: readonly T[], wantUrl?: string): T | undefined {
