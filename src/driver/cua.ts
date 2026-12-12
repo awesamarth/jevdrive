@@ -19,7 +19,8 @@ let session: Promise<string> | undefined;
 
 function getDriver() {
   if (driver) return driver;
-  const d = CuaDriver.connect(undefined);
+  // JEVDRIVE_CUA_SOCKET: another daemon's socket, e.g. jevdrive's Cua build (cua-driver-local).
+  const d = CuaDriver.connect(process.env.JEVDRIVE_CUA_SOCKET || undefined);
   if (!d.isAvailable()) {
     throw new Error("Cua Driver daemon is not running. Start it with `cua-driver serve` (or open CuaDriver.app).");
   }
@@ -74,6 +75,12 @@ export async function callWithImages<T = any>(
   }
   if (res.isError) throw new CuaError(tool, { code: res.errorCode, ...(parsed as object) });
   return { json: parsed as T, images: res.images as any };
+}
+
+/** Names of the daemon's tools. */
+export async function listTools(): Promise<string[]> {
+  const inventory = JSON.parse(await getDriver().listToolsJson()) as { tools?: { name: string }[] };
+  return (inventory.tools ?? []).map((t) => t.name);
 }
 
 export async function shutdown(): Promise<void> {

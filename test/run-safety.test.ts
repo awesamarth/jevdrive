@@ -17,7 +17,11 @@ test("browser target selection rejects unproven tabs and URL lookalikes; expired
   expect(selectBrowserTab([lookalike])).toBeUndefined();
   expect(selectBrowserTab([correct, { ...correct }], correct.url)).toBeUndefined();
   expect(selectBrowserTab([correct, { ...correct }])).toBeUndefined();
-  await expect(BrowserSurface.reopen({ kind: "browser", browser: "com.google.Chrome", mode: "mine", pid: 42, window_id: 43, title: "Original", url: correct.url })).rejects.toThrow("original browser tab");
+  const expired = { kind: "browser", browser: "com.google.Chrome", mode: "mine", pid: 42, window_id: 43, title: "Original", url: correct.url } as const;
+  await expect(BrowserSurface.reopen(expired)).rejects.toThrow("original browser tab");
+  const claim = spyOn({ claim: async (_pid: number) => {} }, "claim");
+  await expect(BrowserSurface.reopen({ ...expired, exact_new_tab: true }, claim)).rejects.toThrow("original tab binding expired");
+  expect(claim).not.toHaveBeenCalled();
 });
 
 test("resume takes the app lock before input and secret mode never reads or captures the result", async () => {

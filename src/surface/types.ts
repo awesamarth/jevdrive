@@ -33,7 +33,7 @@ export type BrowserMode = "isolated" | "mine";
 /** Persisted in run.json; enough to find or reopen the surface from another process. */
 export type SurfaceRef =
   | { kind: "native"; app: string; pid: number; window_id: number; title: string }
-  | { kind: "browser"; browser: string; mode: BrowserMode; pid: number; window_id: number; title: string; url?: string };
+  | { kind: "browser"; browser: string; mode: BrowserMode; pid: number; window_id: number; title: string; url?: string; exact_new_tab?: true };
 
 export interface Surface {
   readonly kind: SurfaceRef["kind"];

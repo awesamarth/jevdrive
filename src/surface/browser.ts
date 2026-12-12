@@ -98,6 +98,7 @@ export class BrowserSurface implements Surface {
     private windowId: number,
     private tab: Tab,
     private bounds: { width: number; height: number },
+    private readonly exactNewTab = false,
   ) {}
 
   get appName() {
@@ -137,8 +138,19 @@ export class BrowserSurface implements Surface {
       const launched = await cua.call("launch_app", launchArgs);
       pid = launched.pid;
       await opts.claim?.(pid);
+      if (opts.url && (await hasOpenTab())) {
+        // jevdrive's Cua build opens the tab itself and says which one it is: no guessing, and the
+        // user's other tabs (even ones already at this URL) are never used.
+        const anchor = await attach(pid, mode, opts.windowTitle, app.name, undefined, undefined, (tabs) => tabs[0]);
+        const r = await cua.call<{ status: string; tab_id?: string }>("browser_open_tab", { ...anchor.tab, url: opts.url });
+        if (r.status !== "ok" || !r.tab_id) throw new CuaError("browser_open_tab", r);
+        return new BrowserSurface(app, mode, pid, anchor.win.window_id,
+          { target_id: anchor.tab.target_id, tab_id: r.tab_id },
+          { width: anchor.win.bounds?.width ?? 1200, height: anchor.win.bounds?.height ?? 800 },
+          true);
+      }
       if (opts.url) {
-        // The new tab is the one inserted into the window's tab list (by position: its URL may redirect,
+        // Upstream Cua (no browser_open_tab): the new tab is the one inserted into the window's tab list (by position: its URL may redirect,
         // other tabs may share it, tab ids change on every read, and Cua reports no active tab while the
         // browser is in the background).
         before = await attach(pid, mode, opts.windowTitle, app.name, undefined, undefined, () => ({ tab_id: "before" }))
@@ -155,8 +167,11 @@ export class BrowserSurface implements Surface {
     return s;
   }
 
-  /** Browser capabilities are session-scoped. Never replace an existing-profile tab by guessing. */
+  /** Browser capabilities are session-scoped. Never replace an exact new tab by guessing. */
   static async reopen(ref: Extract<SurfaceRef, { kind: "browser" }>, claim?: (pid: number) => Promise<void>): Promise<{ surface: BrowserSurface; note?: string }> {
+    if (ref.exact_new_tab) {
+      throw new Error("the original tab binding expired; start a new run rather than resuming on a different tab");
+    }
     if (ref.mode === "mine") {
       // Browser bindings end with the Cua session, i.e. with the process (each CLI command). Rebind only
       // the same tab: same browser process and window, and the one tab there showing the exact URL the
@@ -203,7 +218,9 @@ export class BrowserSurface implements Surface {
   /** Read immediately. After a click, briefly retry an unchanged view; an empty loading shell
    * gets the longer readiness budget. A scroll does one read with no retry. */
   private async snapshot(): Promise<BrowserSnapshot> {
-    if (process.env.JEVDRIVE_BROWSER_SNAPSHOT === "semantic") return this.semanticRead();
+    // A native AX read follows the selected tab, which can change while we're working.
+    // Exact new-tab runs only read/act on refs addressed to the bound browser tab.
+    if (this.exactNewTab || process.env.JEVDRIVE_BROWSER_SNAPSHOT === "semantic") return this.semanticRead();
     // Chrome's AX tree (browser-ax.ts) costs 2.4–4.6 s to turn on once per browser process (warmUp
     // starts that at attach), then 0.03–0.5 s per read on any page; semantic_v2 is ~0.1 s on a short
     // page and ~2.5 s on every read of a long one. Semantic until AX is on, AX after.
@@ -723,6 +740,7 @@ export class BrowserSurface implements Surface {
       window_id: this.windowId,
       title: this.page.title ?? "",
       url: this.page.url,
+      ...(this.exactNewTab ? { exact_new_tab: true } : {}),
     };
   }
 }
@@ -858,6 +876,13 @@ function mineRefusal(p: any, name = "your browser"): string {
   // Anything else: Cua's own words (they say what to fix), not a guess.
   const hint = r.detail?.hint && !String(r.message ?? "").includes(r.detail.hint) ? ` ${r.detail.hint}` : "";
   return `could not attach to ${name}${r.code ? ` (${r.code})` : ""}: ${r.message ? r.message + hint : JSON.stringify(p).slice(0, 400)}`;
+}
+
+let openTabTool: Promise<boolean> | undefined;
+/** Does the daemon have browser_open_tab (jevdrive's Cua build)? */
+function hasOpenTab(): Promise<boolean> {
+  openTabTool ??= cua.listTools().then((names) => names.includes("browser_open_tab"));
+  return openTabTool;
 }
 
 async function runningPid(b: BrowserApp): Promise<number | undefined> {
