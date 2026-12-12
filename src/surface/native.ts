@@ -9,9 +9,25 @@ const SETTLE_MS = 300;
 
 const unindexed = (text: string) => text.replace(/\[\d+\] /g, "");
 
+/** The window's controls by role and label, enabled or not: a control turning on or off (Finder's Share
+ * once nothing is selected) is not the window changing under a decision. */
+const controlsOf = new Map<string, Map<string, number>>(); // by snapshot id (the run copies observations)
+
+/** How a window's controls (role and label; not positions, other text or enabled state) moved since `seen`. */
+function compareControls(seen: Observation, now: Observation): "same" | "grew" | "changed" {
+  if (now.title !== seen.title) return "changed";
+  const before = controlsOf.get(seen.snapshotId);
+  const after = controlsOf.get(now.snapshotId);
+  if (!before || !after) return "changed";
+  for (const [k, n] of before) if (after.get(k) !== n) return "changed";
+  return after.size > before.size ? "grew" : "same";
+}
+
 export class NativeSurface implements Surface {
   readonly kind = "native" as const;
   private last?: Observation;
+  /** A read started while Jev was deciding; the next action waits for it (its tokens replace the older ones). */
+  private pendingRead?: Promise<unknown>;
 
   private constructor(
     private readonly app: string,
@@ -41,6 +57,10 @@ export class NativeSurface implements Surface {
     const text = windowOnly(state.tree_markdown ?? "");
     this.win.title = String(state.window_title ?? this.win.title);
     const rows = parseTree(text);
+    const controls = new Map<string, number>();
+    for (const c of buildCandidates(rows.map((r) => ({ ...r, enabled: true })))) controls.set(`${c.role}:${c.label}`, (controls.get(`${c.role}:${c.label}`) ?? 0) + 1);
+    controlsOf.set(state.snapshot_id, controls);
+    if (controlsOf.size > 8) controlsOf.delete(controlsOf.keys().next().value!);
     return (this.last = {
       snapshotId: state.snapshot_id,
       text,
@@ -54,7 +74,36 @@ export class NativeSurface implements Surface {
     return this.toObs(await cua.observe(this.win));
   }
 
+  /**
+   * Read the window again while Jev decides, at half duty, and say whether its controls moved: a page or
+   * pane still loading after the last action (Safari: the click navigated, the read right after it still
+   * showed the old page) makes that decision about a view that is gone. No load signal exists, so it is
+   * watched, not waited for: a window that holds still costs nothing.
+   */
+  async watch(seen: Observation, until: Promise<unknown>): Promise<"same" | "grew" | "changed"> {
+    let decided = false;
+    const arrived = until.then(() => { decided = true; }, () => { decided = true; });
+    let grew = false;
+    while (!decided) {
+      const started = performance.now();
+      const read = this.observe().then((o) => o, () => undefined);
+      const got = await Promise.race([read, arrived.then(() => "decided" as const)]);
+      if (got === "decided") { this.pendingRead = read; break; }
+      if (!got) return "changed";
+      const moved = compareControls(seen, got);
+      if (moved === "changed") return moved;
+      grew ||= moved === "grew";
+      if (!decided) await Promise.race([sleep(performance.now() - started), arrived]);
+    }
+    return grew ? "grew" : "same";
+  }
+
   async act(c: Candidate): Promise<ActOutcome> {
+    if (this.pendingRead) { await this.pendingRead; this.pendingRead = undefined; }
+    // Tokens belong to the latest read: address the chosen control by its id there.
+    const now = this.last?.candidates.find((x) => x.id === c.id);
+    if ((c.kind === "click" || c.kind === "open") && !now) return { ok: false, retryable: true, message: `"${c.label}" is no longer in the window` };
+    if (now) c = { ...c, index: now.index };
     if (c.kind === "type" && c.input) {
       try {
         await this.type(c.input.text, { field: c.label === "(unnamed)" ? undefined : c.label, submit: c.input.submit });
