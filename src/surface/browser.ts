@@ -808,7 +808,7 @@ async function attach(
 }
 
 /** Start the daemon through LaunchServices so macOS attributes its permissions to CuaDriver.app, not the terminal. */
-const START_DAEMON = "`cua-driver stop`, then `open -n -g -a CuaDriver --args serve --grant existing-profile` (or `jevdrive setup --own-browser`)";
+const START_DAEMON = "`jevdrive setup --own-browser` (it restarts the daemon as CuaDriver.app with a clean environment)";
 
 function mineRefusal(p: any, name = "your browser"): string {
   const r = p?.refusal ?? {};

@@ -41,10 +41,22 @@ const home = homedir();
 const say = (s = "") => process.stderr.write(s + "\n");
 const mark: Record<Status, string> = { ok: "✓", changed: "✓", skipped: "·", failed: "✗", "would-change": "→" };
 
-function run(cmd: string[], opts: { inherit?: boolean } = {}) {
+/**
+ * The daemon passes its environment to every app it launches. Started from a terminal inside an
+ * Electron app (VS Code, Cursor, T3 Code), it inherits ELECTRON_RUN_AS_NODE=1, and then every Electron
+ * app it launches (VS Code, Slack, Notion) runs as plain Node and quits without a window.
+ */
+function daemonEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) if (k.startsWith("ELECTRON_")) delete env[k];
+  return env;
+}
+
+function run(cmd: string[], opts: { inherit?: boolean; env?: NodeJS.ProcessEnv } = {}) {
   const p = spawnSync(cmd[0]!, cmd.slice(1), {
     stdio: opts.inherit ? "inherit" : ["ignore", "pipe", "pipe"],
     encoding: "utf8",
+    env: opts.env ?? process.env,
   });
   return { code: p.status ?? (p.error ? 1 : 0), out: p.stdout ?? "", err: p.stderr ?? (p.error ? String(p.error) : "") };
 }
@@ -106,9 +118,9 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
     const start = async () => {
       // Through LaunchServices, so macOS attributes the grants to CuaDriver.app (as Cua's SDK does).
       if (process.platform === "darwin" && existsSync("/Applications/CuaDriver.app")) {
-        run(["open", "-n", "-g", "-a", "CuaDriver", "--args", ...startArgs]);
+        run(["open", "-n", "-g", "-a", "CuaDriver", "--args", ...startArgs], { env: daemonEnv() });
       } else {
-        spawn(c, startArgs, { stdio: "ignore", detached: true }).unref();
+        spawn(c, startArgs, { stdio: "ignore", detached: true, env: daemonEnv() }).unref();
       }
       for (let i = 0; i < 60 && !running(); i++) await sleep(250);
       return running();

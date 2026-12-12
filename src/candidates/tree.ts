@@ -27,9 +27,11 @@ export interface Candidate {
   description?: string; // extra meaning shown to Jev for this option
 }
 
-const ROW = /^(\s*)- \[(\d+)\] (\S+)(?: "([^"]*)")?(?: \(([^)]*)\))?(?: = "([^"]*)")?(?: \[(.*)\])?/;
+// A description can hold one level of parentheses, e.g. VS Code's `(Extensions (⇧⌘X))`; without that the
+// row's [actions=...] went unread and the control was dropped.
+const ROW = /^(\s*)- \[(\d+)\] (\S+)(?: "([^"]*)")?(?: \(((?:[^()]|\([^()]*\))*)\))?(?: = "([^"]*)")?(?: \[(.*)\])?/;
 // A row Cua lists without an index (not actionable), e.g. `- AXStaticText = "Recents"`: its text still names its parent.
-const TEXT_ROW = /^\s*- \S+(?: "([^"]*)")?(?: \([^)]*\))?(?: = "([^"]*)")?/;
+const TEXT_ROW = /^\s*- \S+(?: "([^"]*)")?(?: \((?:[^()]|\([^()]*\))*\))?(?: = "([^"]*)")?/;
 
 export function parseTree(markdown: string): Row[] {
   const rows: Row[] = [];
