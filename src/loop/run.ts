@@ -222,6 +222,26 @@ function inputOptions(r: RunRecord, obs: Observation): Candidate[] {
   return out;
 }
 
+/**
+ * An unused caller input that names a field visible now. The caller already said where it goes, so it
+ * is typed without asking Jev (Jev typed one of three named fields, then submitted the form).
+ */
+function namedInput(r: RunRecord, obs: Observation): Candidate | undefined {
+  const fields = obs.fields ?? [];
+  for (const [slot, input] of (r.inputs ?? []).entries()) {
+    if (!input.field || r.inputs_used?.includes(slot)) continue;
+    const field = fields.find((f) => f.toLowerCase() === input.field!.trim().toLowerCase());
+    if (!field) continue;
+    const submit = input.submit ?? false;
+    return {
+      id: `type:${slot}:${field}${submit ? ":enter" : ""}`, label: field, role: "textfield", kind: "type", index: -1,
+      input: { slot, text: input.text, submit },
+      description: `Type the caller-supplied text into the text field ${JSON.stringify(field)}.`,
+    };
+  }
+  return undefined;
+}
+
 export async function startRun(input: StartInput): Promise<RunRecord> {
   const browserMode: BrowserMode | undefined =
     input.browser ?? (input.url ? "isolated" : resolveBrowser(input.app) ? "mine" : undefined);
@@ -434,6 +454,11 @@ async function drive(
       const settleBy = performance.now() + PAGE_LOAD_BUDGET_MS;
       let loading = false; // the page was seen changing by itself during this step's decisions
       let view = { ...obs, candidates: [...obs.candidates, ...inputOptions(r, obs)] };
+      const named = namedInput(r, obs);
+      if (named) {
+        view = { ...obs, candidates: [...view.candidates.filter((c) => c.id !== named.id), named] };
+        d = { choice: named.id, confidence: 1, probabilities: { [named.id]: 1 }, inputTokens: 0, costUsd: 0, ms: 0, calls: 0 };
+      }
       while (!d) {
         // Re-decide while the page keeps changing, until a decision lands on a view that held still;
         // past the load budget, act on the latest view (a page that never stops changing).

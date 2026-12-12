@@ -28,10 +28,19 @@ Usage:
 Step limit: 12 by default, 1–50 per call. Use resume to continue a handoff or correct an unverified stop.
 Run accepts --expect-title <exact title> or --expect-url <exact browser URL> to verify completion,
 and --input <text> (repeatable) for text the task needs; Jev types it when a field is visible. Not for secrets.
+--fill "<field>=<text>" (repeatable) types <text> into the field with that visible name (split at the first =).
 --secret types and hands off without a follow-up model read. CLI arguments can still appear
 in shell history or process listings; for actual passwords, type them yourself.
 
 Run \`jevdrive setup\` once first.`;
+
+/** `--fill "Web Site=https://example.com/?a=b"` → { field: "Web Site", text: "https://example.com/?a=b" }. */
+function fieldInput(spec: string): { field: string; text: string } {
+  const at = spec.indexOf("=");
+  const field = spec.slice(0, at).trim();
+  if (at < 1 || !field || at === spec.length - 1) throw new Error(`--fill needs "<field>=<text>", got ${JSON.stringify(spec)}`);
+  return { field, text: spec.slice(at + 1) };
+}
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -43,6 +52,7 @@ const { values, positionals } = parseArgs({
     "expect-title": { type: "string" },
     "expect-url": { type: "string" },
     input: { type: "string", multiple: true },
+    fill: { type: "string", multiple: true },
     guidance: { type: "string" },
     url: { type: "string" },
     browser: { type: "string" },
@@ -86,7 +96,7 @@ async function main(): Promise<number> {
         url: values.url,
         browser: values.browser as "isolated" | "mine" | undefined,
         success: title !== undefined ? { window_title_is: title } : url !== undefined ? { url_is: url } : undefined,
-        inputs: values.input?.map((text) => ({ text })),
+        inputs: [...(values.input ?? []).map((text) => ({ text })), ...(values.fill ?? []).map(fieldInput)],
         options: { maxSteps },
       });
       out(summarize(r));
