@@ -60,6 +60,8 @@ export interface PageLinkRef {
   states?: { disabled?: boolean; hidden?: boolean };
   /** AX reads only: where a link goes. */
   url?: string;
+  /** A field's current text (semantic reads). */
+  value?: string | null;
 }
 
 export const NEAR_VIEWPORT = new Set(["in_viewport", "near_viewport"]);

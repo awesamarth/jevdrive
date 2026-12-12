@@ -614,8 +614,11 @@ export class BrowserSurface implements Surface {
     }
     const ref = this.isAxRef(matches[0]!.ref) ? (await this.semanticField(field))?.ref : matches[0]!.ref;
     if (!ref) return { ok: false, message: `the text field "${field}" could not be addressed for typing` };
-    await cua.call("browser_click", { ...this.tab, ref });
-    await cua.call("browser_type", { ...this.tab, ref, text: submit ? `${text}\n` : text, replace: true });
+    try {
+      await this.typeInto(field === "(unnamed)" ? "" : field, ref, text, submit);
+    } catch (e) {
+      return { ok: false, message: e instanceof Error ? e.message.slice(0, 300) : String(e) };
+    }
     return { ok: true, obs: await this.observeAfterClick() };
   }
 
@@ -640,10 +643,33 @@ export class BrowserSurface implements Surface {
     }
     const ref = this.isAxRef(target.ref) ? (await this.semanticField(clean(target.name ?? "")))?.ref : target.ref;
     if (!ref) throw new Error(`the field "${clean(target.name ?? "")}" could not be addressed for typing`);
-    await cua.call("browser_click", { ...this.tab, ref });
     // No wait here: the next decision is watched, so a page still navigating is seen as changing.
-    await cua.call("browser_type", { ...this.tab, ref, text: opts.submit ? `${text}\n` : text, replace: true });
+    await this.typeInto(clean(target.name ?? ""), ref, text, !!opts.submit);
     return `the field "${clean(target.name ?? "")}"`;
+  }
+
+  /** Replace the field's text; Enter as a real key press. A "\n" in inserted text is a line break in a
+   * multi-line search box (Brave Search, Google: textareas) and submits nothing. */
+  private async typeInto(name: string, ref: string, text: string, submit: boolean): Promise<void> {
+    // The click focuses the field (browser_type types at the caret). A focused search box can stop
+    // declaring a click (Brave Search: browser_action_unavailable), and a click can re-render the field
+    // (Brave Search's textarea), leaving the old ref on a detached node that still "accepts" the text.
+    // So look the field up again after the click, and read the text back after typing (Cua's typing
+    // result is "unverifiable").
+    await cua.call("browser_click", { ...this.tab, ref }).catch((e) => {
+      if (!(e instanceof CuaError) || !/browser_action_unavailable/.test(JSON.stringify(e.payload))) throw e;
+    });
+    // Every read mints new refs and retires the old ones, so each call uses the ref of the read before it.
+    let live = name ? (await this.semanticField(name))?.ref ?? ref : ref;
+    await cua.call("browser_type", { ...this.tab, ref: live, text, replace: true });
+    if (name) {
+      const after = await this.semanticField(name);
+      if (typeof after?.value === "string" && !after.value.includes(text)) {
+        throw new Error(`typed into the field "${name}", but it does not show the text afterwards; nothing was submitted`);
+      }
+      live = after?.ref ?? live;
+    }
+    if (submit) await cua.call("browser_type", { ...this.tab, ref: live, text: "\n", mode: "keystrokes" });
   }
 
   async screenshot(path: string): Promise<string | undefined> {
