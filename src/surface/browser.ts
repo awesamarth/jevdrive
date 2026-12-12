@@ -118,7 +118,7 @@ export class BrowserSurface implements Surface {
     }
     let app: BrowserApp;
     let pid: number;
-    let before: number | undefined; // tab count before opening the url
+    let before: string[] | undefined; // the window's tab URLs, in order, before opening the url
     if (mode === "isolated") {
       // Use the named browser's own executable when it is running; otherwise Cua's attested Chrome/Edge.
       const running = named ? await runningPid(named) : undefined;
@@ -138,10 +138,11 @@ export class BrowserSurface implements Surface {
       pid = launched.pid;
       await opts.claim?.(pid);
       if (opts.url) {
-        // The browser opens the url in a new tab and selects it, so the new tab is the active one once the
-        // window has exactly one tab more (no URL matching: redirects change it, and tab ids change per read).
+        // The new tab is the one inserted into the window's tab list (by position: its URL may redirect,
+        // other tabs may share it, tab ids change on every read, and Cua reports no active tab while the
+        // browser is in the background).
         before = await attach(pid, mode, opts.windowTitle, app.name, undefined, undefined, () => ({ tab_id: "before" }))
-          .then((r) => r.tabs.length, () => undefined);
+          .then((r) => r.tabs.map((t) => t.url ?? ""), () => undefined);
         const opened = await cua.call("launch_app", { ...launchArgs, urls: [opts.url] });
         if (opened.pid !== pid) throw new Error("the browser process changed while opening the requested tab; start again");
       }
@@ -680,7 +681,7 @@ export class BrowserSurface implements Surface {
   }
 }
 
-async function waitForWindow(pid: number, title?: string, exact?: { windowId: number; appName: string }): Promise<any> {
+async function waitForWindow(pid: number, title?: string, exact?: { windowId: number; appName: string }, skip?: Set<number>): Promise<any> {
   for (let i = 0; i < 30; i++) {
     const { windows } = await cua.call<{ windows: any[] }>("list_windows", { pid });
     if (exact) {
@@ -689,7 +690,9 @@ async function waitForWindow(pid: number, title?: string, exact?: { windowId: nu
       if (!w) throw new Error(`window ${exact.windowId} of ${exact.appName} (pid ${pid}) is gone`);
       return w;
     }
-    const w = cua.pickWindow(windows, title?.toLowerCase());
+    // Page windows have titles; the browser's untitled helper windows (Brave's link-status bubble, 287x22,
+    // comes to the front when the app is activated) never hold a tab.
+    const w = cua.pickWindow(windows.filter((x) => !skip?.has(x.window_id) && x.title), title?.toLowerCase());
     if (w) return w;
     await sleep(250);
   }
@@ -713,27 +716,44 @@ async function attach(
   /** Choose the tab (default: the one at wantUrl, else the selected one). */
   pick?: (tabs: { tab_id: string; url?: string; active?: boolean | null }[]) => { tab_id: string } | undefined,
 ): Promise<{ win: any; tab: Tab; tabs: { tab_id: string; url?: string }[] }> {
-  let prepared = false;
+  // Cua approves one window per session: binding another one is refused as browser_binding_stale
+  // ("approve the existing profile again"). So prepare once per window, as Cua asks.
+  const prepared = new Set<number>();
+  const notBrowser = new Set<number>(); // the browser's popups ("Translate this page?"): Cua refuses them as targets
   for (let i = 0; ; i++) {
-    const win = await waitForWindow(pid, title, exact);
+    const win = await waitForWindow(pid, title, exact, notBrowser);
     try {
       const b = await cua.call<{
         status: string;
         mutation_allowed?: boolean;
         target_id?: string;
-        tabs?: { tab_id: string; url?: string; active?: boolean | null }[];
+        tabs?: { tab_id: string; url?: string; title?: string; active?: boolean | null }[];
       }>("get_browser_state", { pid, window_id: win.window_id });
       if (b.status !== "ok" || !b.mutation_allowed) throw new CuaError("get_browser_state", b);
-      const tab = pick ? pick(b.tabs ?? []) : selectBrowserTab(b.tabs ?? [], wantUrl);
+      const tab = pick ? pick(b.tabs ?? []) : selectBrowserTab(b.tabs ?? [], wantUrl, win.title);
       if (!b.target_id || !tab?.tab_id) {
         throw new Error(wantUrl ? "the requested URL does not identify a unique tab" : `could not prove which ${browserName} tab is selected`);
       }
       return { win, tab: { target_id: b.target_id, tab_id: tab.tab_id }, tabs: b.tabs ?? [] };
     } catch (e) {
       const payload: any = e instanceof CuaError ? e.payload : undefined;
-      const next = payload?.detail?.next_call ?? payload?.next_call;
-      if (mode === "mine" && !prepared && next?.tool === "browser_prepare") {
-        prepared = true;
+      if (!exact && payload?.refusal?.code === "browser_wrong_target_refused" && !notBrowser.has(win.window_id)) {
+        // A popup ("Translate this page?") is not a page window: try the next window. With no other
+        // window to try (e.g. the wanted one is minimized), say what Cua said.
+        const { windows } = await cua.call<{ windows: any[] }>("list_windows", { pid });
+        const others = windows.filter((x) => x.window_id !== win.window_id && !notBrowser.has(x.window_id));
+        if (!cua.pickWindow(others, title?.toLowerCase())) {
+          throw new Error(`could not attach to ${browserName}'s window ${JSON.stringify(win.title ?? "")} (is it minimized or on another Space?): ${payload.refusal.message}`);
+        }
+        notBrowser.add(win.window_id);
+        i--; // not a failed attempt: that window was never a page window
+        continue;
+      }
+      const next = payload?.refusal?.code === "browser_binding_stale"
+        ? { tool: "browser_prepare", arguments: { pid, window_id: win.window_id, strategy: { kind: "existing_profile" } } }
+        : payload?.detail?.next_call ?? payload?.next_call;
+      if (mode === "mine" && !prepared.has(win.window_id) && next?.tool === "browser_prepare") {
+        prepared.add(win.window_id);
         const args = typeof next.arguments === "string" ? JSON.parse(next.arguments) : next.arguments;
         const prepare = async (extra: Record<string, unknown> = {}) => {
           try {
@@ -809,16 +829,50 @@ const canonicalUrl = (url?: string) => {
   catch { return undefined; }
 };
 
-/** The tab just opened: the window has exactly one tab more than `before`, and it is the selected one. */
-export function newTab<T extends { active?: boolean | null }>(before: number, tabs: readonly T[]): T | undefined {
-  if (tabs.length !== before + 1) return undefined;
-  const active = tabs.filter((t) => t.active === true);
-  return active.length === 1 ? active[0] : undefined;
+/**
+ * The tab just opened: the one inserted into the window's tab list since `before` (its URLs, in
+ * order), wherever it went and whatever URL it shows now. Where several positions fit (it sits next to
+ * a tab with the same URL), take the selected one if the browser says, else the last (a new tab opens
+ * at the end of the strip).
+ */
+export function newTab<T extends { url?: string; active?: boolean | null }>(before: readonly string[], tabs: readonly T[]): T | undefined {
+  if (tabs.length !== before.length + 1) return undefined;
+  const now = tabs.map((t) => t.url ?? "");
+  const fits: number[] = [];
+  for (let i = 0; i < tabs.length; i++) {
+    if (now.slice(0, i).every((u, k) => u === before[k]) && now.slice(i + 1).every((u, k) => u === before[i + k])) fits.push(i);
+  }
+  if (fits.length === 0) return undefined;
+  const active = fits.filter((i) => tabs[i]!.active === true);
+  return tabs[active.length === 1 ? active[0]! : fits[fits.length - 1]!];
 }
 
 /** No first-tab fallback when the driver cannot prove selection, and no URL prefix matches. */
-export function selectBrowserTab<T extends { url?: string; active?: boolean | null }>(tabs: readonly T[], wantUrl?: string): T | undefined {
+export function selectBrowserTab<T extends { url?: string; title?: string; active?: boolean | null }>(
+  tabs: readonly T[],
+  wantUrl?: string,
+  /** The window's title is its selected tab's title: proof of selection when the browser reports none (in the background). */
+  windowTitle?: string,
+): T | undefined {
   const want = canonicalUrl(wantUrl);
-  const matches = wantUrl ? (want ? tabs.filter((t) => canonicalUrl(t.url) === want) : []) : tabs.filter((t) => t.active === true);
-  return matches.length === 1 ? matches[0] : undefined;
+  if (wantUrl) {
+    const matches = want ? tabs.filter((t) => canonicalUrl(t.url) === want) : [];
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+  const active = tabs.filter((t) => t.active === true);
+  if (active.length === 1) return active[0];
+  if (tabs.some((t) => t.active === false) || !windowTitle) return undefined; // the browser said, and not one tab
+  const titled = tabs.filter((t) => t.title !== undefined && windowShowsTitle(windowTitle, t.title));
+  return titled.length === 1 ? titled[0] : undefined;
+}
+
+/** A window title shows its tab's title, with a sound indicator appended ("… 🔊") and a long title
+ * shortened in the middle ("start…end"). */
+export function windowShowsTitle(windowTitle: string, tabTitle: string): boolean {
+  const w = windowTitle.replace(/(?:\s*[\u{1F507}-\u{1F50A}\u{1F4F9}\u{1F3A4}])+\s*$/u, "").trim();
+  const t = tabTitle.trim();
+  const cut = w.indexOf("\u2026");
+  if (cut === -1) return w === t;
+  const [head, tail] = [w.slice(0, cut), w.slice(cut + 1)];
+  return t.length > head.length + tail.length && t.startsWith(head) && t.endsWith(tail);
 }
