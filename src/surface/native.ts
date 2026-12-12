@@ -7,6 +7,8 @@ import type { ActOutcome, Observation, Surface, SurfaceRef, VisionShot } from ".
 /** How long a click whose effect is not visible yet is re-read for (Cua's own post-action wait). */
 const SETTLE_MS = 300;
 
+const unindexed = (text: string) => text.replace(/\[\d+\] /g, "");
+
 export class NativeSurface implements Surface {
   readonly kind = "native" as const;
   private last?: Observation;
@@ -63,18 +65,23 @@ export class NativeSurface implements Surface {
     }
     if ((c.kind !== "click" && c.kind !== "open") || !this.last) return { ok: false, message: `unsupported action ${c.kind}` };
     const act = await cua.clickAndObserve(this.win, `${this.last.snapshotId}:${c.index}`, c.kind === "open" ? "double_click" : "click");
+    const before = this.last?.text;
     if (!act.ok || !act.state?.tree_markdown) {
       const step = act.steps[0];
-      return { ok: false, message: step?.message, retryable: cua.isStaleElementRefusal(step) };
+      if (cua.isStaleElementRefusal(step)) return { ok: false, message: step?.message, retryable: true };
+      // Cua can report an action as failed that did take effect (Finder's AXOpen returns -25205 and opens
+      // the folder). What the window shows now decides, not the error code.
+      const now = await this.observe();
+      if (before === undefined || unindexed(now.text) === unindexed(before)) return { ok: false, message: step?.message };
+      return { ok: true, message: `Cua reported an error, but the window changed: ${step?.message ?? ""}`.slice(0, 300), obs: now };
     }
-    const before = this.last?.text;
     return { ok: true, message: act.steps[0]?.message, obs: await this.settle(before, this.toObs(act.state)) };
   }
 
   /** A read taken straight after an action. If the window looks the same, read again briefly (the
    * 300 ms Cua itself used to wait), stopping at the first change. */
   private async settle(before: string | undefined, obs: Observation): Promise<Observation> {
-    const same = (o: Observation) => before !== undefined && o.text.replace(/\[\d+\] /g, "") === before.replace(/\[\d+\] /g, "");
+    const same = (o: Observation) => before !== undefined && unindexed(o.text) === unindexed(before);
     for (let waited = 0, backoff = 40; same(obs) && waited < SETTLE_MS; waited += backoff, backoff = Math.min(backoff * 2, 120)) {
       await sleep(backoff);
       obs = await this.observe();

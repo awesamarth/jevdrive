@@ -106,9 +106,18 @@ export function buildCandidates(rows: Row[]): Candidate[] {
     const r = rows[i]!;
     while (within.length && within[within.length - 1]!.depth >= r.depth) within.pop();
     if (!r.enabled || SKIP_ROLES.has(r.role)) continue;
-    const opens = r.actions.includes("open") && !r.actions.includes("press");
+    let opens = r.actions.includes("open") && !r.actions.includes("press");
     if (!r.actions.includes("press") && !opens && !CLICKABLE_ROLES.has(r.role)) continue;
     const label = labelOf(rows, i);
+    // A row with no action of its own whose labelled cell opens (Finder's sidebar and file list): pressing
+    // the row only selects it (macOS 27 Finder: the sidebar location does not open); open the cell.
+    let index = r.index;
+    if (!r.actions.includes("press") && !opens) {
+      for (let j = i + 1; j < rows.length && rows[j]!.depth > r.depth; j++) {
+        const d = rows[j]!;
+        if (d.actions.includes("open") && !d.actions.includes("press") && labelOf(rows, j) === label) { opens = true; index = d.index; break; }
+      }
+    }
     if (!label) continue;
     if (within.some((w) => w.label === label)) continue;
     within.push({ depth: r.depth, label });
@@ -119,7 +128,7 @@ export function buildCandidates(rows: Row[]): Candidate[] {
       const parent = r.ancestors[r.ancestors.length - 1];
       id = parent ? `${id}@${parent}#${n}` : `${id}#${n}`;
     }
-    out.push({ id, label, role: r.role, kind: opens ? "open" : "click", index: r.index });
+    out.push({ id, label, role: r.role, kind: opens ? "open" : "click", index });
   }
   return out;
 }
