@@ -17,7 +17,7 @@ import { createTypeSafeClient } from "./decide/client";
 import { JEV_MODEL } from "./decide/jev";
 import { sleep, which } from "./util/rt";
 
-const MIN_CUA = [0, 62, 1]; // the daemon version tested with the pinned @trycua/cua-driver SDK
+const MIN_CUA = [0, 73, 7]; // the daemon version tested with the pinned @trycua/cua-driver SDK
 const INSTALL_CMD =
   process.platform === "win32"
     ? "irm https://cua.ai/driver/install.ps1 | iex"
@@ -206,6 +206,7 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
     say("\nNext: restart your agents (ChatGPT desktop: quit and reopen; it reads Codex's MCP config) so they load jevdrive.");
     say("Try: jevdrive run \"Open the Bluetooth page\" --app \"System Settings\"");
     if (!o.ownBrowser) say("To let jevdrive use your own browser with its logins: jevdrive setup --own-browser");
+    else if (process.platform === "darwin") say("macOS 27+: the first run on your browser may show \"access was blocked\" for CuaDriver. Click Manage, turn your browser on, then run setup --own-browser again to restart the daemon.");
     return results;
   } finally {
     rl?.close();

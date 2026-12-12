@@ -714,6 +714,7 @@ const dedupe = (xs: string[]) => [...new Set(xs)];
 /** Compact, structured result for the calling agent (MCP tool result / CLI stdout). */
 export function summarize(r: RunRecord) {
   let next = r.secret_entry ? NEXT.secret_entered : r.status === "done" && !r.success ? NEXT.model_complete : r.reason ? NEXT[r.reason] : "Run in progress; call status again.";
+  if (r.reason === "error" && !r.surface) next = "Failed before any window was opened (see error). Fix it, then start a new run_task; this run cannot resume.";
   if (r.status === "handoff" && !r.secret_entry && r.editable_fields) {
     next += r.editable_fields.length === 0
       ? " No text field is visible now, so `type` would fail; use guidance or act yourself first."

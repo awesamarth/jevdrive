@@ -52,7 +52,7 @@ const task = {
   inputs: z
     .array(
       z.object({
-        text: z.string().min(1).describe("Exact text, e.g. the search term from the user's request."),
+        text: z.string().min(1).describe("Typed exactly as given: only the value, never a \"Label: value\" prefix (put the label in field)."),
         field: z.string().optional().describe("Field name as shown on screen, if known."),
         submit: z.boolean().optional().describe("Press Enter after typing. Omit to let Jev decide."),
       }),

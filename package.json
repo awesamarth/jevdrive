@@ -6,11 +6,11 @@
     "esbuild": "^0.28.2"
   },
   "peerDependencies": {
-    "typescript": "^5"
+    "typescript": "^5.9.3"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "@trycua/cua-driver": "0.62.1",
+    "@trycua/cua-driver": "0.73.7",
     "@typesafe-ai/sdk": "0.7.0",
     "zod": "^4.6.7"
   },

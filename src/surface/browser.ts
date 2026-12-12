@@ -6,8 +6,9 @@
 //  - isolated: Cua launches its own throwaway Chromium profile (Chrome, else Edge; or the named
 //    browser's executable if it is running). Background, no prompts, no logins. It lives as long
 //    as our Cua session (this process; 5 min idle).
-//  - mine: the user's running browser with its logins. Needs the daemon started with
-//    `cua-driver serve --grant existing-profile`, and the browser asks "Allow remote debugging?"
+//  - mine: the user's running browser with its logins. Needs the daemon started as CuaDriver.app with
+//    `--grant existing-profile` (jevdrive setup --own-browser), on macOS 27+ the per-app grant for that
+//    browser (System Settings, from the "access was blocked" notification), and the browser asks "Allow remote debugging?"
 //    (it comes to the front for that). A given url opens in a NEW tab; the user's tabs are not touched.
 import * as cua from "../driver/cua";
 import { sleep, write } from "../util/rt";
@@ -756,18 +757,35 @@ async function attach(
   }
 }
 
+/** Start the daemon through LaunchServices so macOS attributes its permissions to CuaDriver.app, not the terminal. */
+const START_DAEMON = "`cua-driver stop`, then `open -n -g -a CuaDriver --args serve --grant existing-profile` (or `jevdrive setup --own-browser`)";
+
 function mineRefusal(p: any, name = "your browser"): string {
   const r = p?.refusal ?? {};
-  if (r.detail?.reason === "launch_grant_required" || /grant/.test(r.message ?? "")) {
+  // macOS 27+: Cua may not read the browser's profile folder. Verified fix: the per-app grant for this
+  // browser only (no Full Disk Access).
+  if (r.code === "browser_route_unavailable" && r.detail?.resource === "browser_profile") {
+    return (
+      `could not attach to ${name}: macOS is blocking Cua Driver from reading ${name}'s profile folder. ` +
+      `Allow it for ${name} only: open the "access was blocked" notification (Manage), or System Settings → Privacy & Security, ` +
+      `and turn on ${name} for CuaDriver. Then restart the daemon as CuaDriver.app: ${START_DAEMON}. ` +
+      `A daemon started from a terminal gets the terminal's permissions instead. (Cua: ${r.message ?? r.code})`
+    ).slice(0, 900);
+  }
+  // Only Cua's explicit missing-grant reason: other refusals say "grant" too (macOS 27's Full Disk Access
+  // refusal: "needs Full Disk Access or a per-app grant"), and restarting the daemon does not fix those.
+  if (r.detail?.reason === "launch_grant_required" || /--grant existing-profile/.test(r.message ?? "")) {
     return (
       `using your own ${name} needs a one-time permission for Cua: restart its daemon with the existing-profile grant ` +
-      "(`cua-driver stop`, then `cua-driver serve --grant existing-profile`). The browser will then ask \"Allow remote debugging?\" " +
+      `(${START_DAEMON}). The browser will then ask "Allow remote debugging?" ` +
       "once per connection. Or use browser \"isolated\" (a fresh profile without your logins)."
     );
   }
   if (r.code === "browser_consent_revoked") return `${name}'s "Allow remote debugging?" prompt was cancelled.`;
   if (r.detail?.reason === "browser_consent_unanswered") return `${name}'s "Allow remote debugging?" prompt was not answered in time.`;
-  return `could not attach to ${name}: ${r.message ?? JSON.stringify(p).slice(0, 400)}`;
+  // Anything else: Cua's own words (they say what to fix), not a guess.
+  const hint = r.detail?.hint && !String(r.message ?? "").includes(r.detail.hint) ? ` ${r.detail.hint}` : "";
+  return `could not attach to ${name}${r.code ? ` (${r.code})` : ""}: ${r.message ? r.message + hint : JSON.stringify(p).slice(0, 400)}`;
 }
 
 async function runningPid(b: BrowserApp): Promise<number | undefined> {
