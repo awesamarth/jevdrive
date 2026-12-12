@@ -64,6 +64,9 @@ function visibility(f: Frame | undefined, view: Frame): string {
   return inside ? "in_viewport" : "offscreen";
 }
 
+/** Experiment (JEVDRIVE_WHOLE_PAGE=1): Jev reads the whole page, not just the visible part. */
+export const WHOLE_PAGE = process.env.JEVDRIVE_WHOLE_PAGE === "1";
+
 export function axSnapshot(read: AxRead, url?: string): BrowserSnapshot {
   const els = read.elements ?? [];
   const web = els.find((e) => e.role === "AXWebArea" && e.in_web_content);
@@ -86,7 +89,7 @@ export function axSnapshot(read: AxRead, url?: string): BrowserSnapshot {
     } else if (e.role === "AXHeading" || e.role === "AXStaticText") {
       content.push({ ref: e.element_token, role: e.role === "AXHeading" ? "heading" : "statictext", name: name || e.value, visibility: vis });
     }
-    if (vis !== "in_viewport" || lines.length >= MAX_OUTLINE_LINES) continue;
+    if ((!WHOLE_PAGE && vis !== "in_viewport") || lines.length >= (WHOLE_PAGE ? 4000 : MAX_OUTLINE_LINES)) continue;
     // What Jev reads: the visible page, indented by depth. Text that only repeats its parent's name
     // (a link's own text) is dropped.
     const indent = "  ".repeat(Math.max(0, Math.min(8, (e.depth ?? 3) - 3)));

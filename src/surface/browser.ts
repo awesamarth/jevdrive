@@ -17,7 +17,7 @@ import { parseTree, type Candidate } from "../candidates/tree";
 import { PAGE_LOAD_BUDGET_MS, SCROLL_OPTIONS, type ActOutcome, type BrowserMode, type Observation, type Surface, type SurfaceRef } from "./types";
 import { CHROMIUM_BROWSERS, frontmostRunningBrowser, resolveBrowser, type BrowserApp } from "./browsers";
 import { clickViewChanged, usableBrowserSnapshot, wholePageVisible, type BrowserSnapshot } from "./browser-readiness";
-import { axSnapshot, type AxRead } from "./browser-ax";
+import { axSnapshot, WHOLE_PAGE, type AxRead } from "./browser-ax";
 import { matchPageLink, matchPageSection, linkLabelKey, linkSearchLabels, scopedLinkGoal, NEAR_VIEWPORT, type PageLinkRef } from "./link-search";
 
 const SCROLL_PX = 600;
@@ -360,11 +360,14 @@ export class BrowserSurface implements Surface {
     // On a page that fits the screen every link is already an option, so scrolling and a page-wide
     // link lookup can't find anything new; offering them only splits Jev's choice (a 5-link page
     // put 0.46 on scroll and 0.31 on lookup, 0.20 on the right link, and handed off).
-    const fits = wholePageVisible(snap);
+    // Whole-page mode: every link on the page is already an option (AXPress works off-screen).
+    const fits = wholePageVisible(snap) || (WHOLE_PAGE && this.refs.some((r) => this.isAxRef(r.ref)) && outline.length <= MAX_TEXT_CHARS);
     // An AX read lists every link on the page, off-screen ones included, with where it goes. Offer the
     // off-screen links the goal names (whole words), each going to one place, as one-step options.
     this.offscreenLinks.clear();
-    if (!this.scopedLink && this.refs.some((r) => this.isAxRef(r.ref))) {
+    if (WHOLE_PAGE && fits) {
+      // nothing further down to offer
+    } else if (!this.scopedLink && this.refs.some((r) => this.isAxRef(r.ref))) {
       const nearby = new Set(candidates.filter((c) => c.role === "link").map((c) => linkLabelKey(c.label)));
       const nearbyUrls = new Set(this.refs.filter((r) => r.url && candidates.some((c) => c.ref === r.ref)).map((r) => r.url));
       const pageTitle = linkLabelKey((this.page.title ?? "").split(/\s+[-–—|]\s+/u, 1)[0] ?? "");
@@ -424,7 +427,7 @@ export class BrowserSurface implements Surface {
     // ago" and "59 comments" both open the discussion; offering only the first hid the comments link).
     const byUrl = new Map<string, Candidate>();
     for (const r of refs) {
-      if (!clickable(r) || !NEAR_VIEWPORT.has(r.visibility ?? "")) continue;
+      if (!clickable(r) || !(NEAR_VIEWPORT.has(r.visibility ?? "") || (WHOLE_PAGE && this.isAxRef(r.ref)))) continue;
       const label = clean(r.name!);
       const link = r.role === "link" && r.url && /^https?:/.test(r.url) ? r.url : undefined;
       const same = link && byUrl.get(link);
@@ -690,6 +693,21 @@ export class BrowserSurface implements Surface {
   /** Replace the field's text; Enter as a real key press. A "\n" in inserted text is a line break in a
    * multi-line search box (Brave Search, Google: textareas) and submits nothing. */
   private async typeInto(name: string, ref: string, text: string, submit: boolean): Promise<void> {
+    // One call: browser_type focuses the field itself, and jevdrive's Cua build reports whether the field
+    // holds the text afterwards (text_present). Without that report, or when the field won't take focus
+    // as found (a field that re-renders on focus), use the longer path below.
+    // jevdrive's Cua build reads the field back in the same call: effect "confirmed" (it holds the text)
+    // or "suspected_noop" (it doesn't); upstream Cua says "unverifiable".
+    const fast = await cua.call<{ effect?: string }>("browser_type", { ...this.tab, ref, text, replace: true })
+      .catch((e) => {
+        if (e instanceof CuaError && /browser_input_trust_unavailable|browser_ref_stale|browser_action_unavailable/.test(JSON.stringify(e.payload))) return undefined;
+        throw e;
+      });
+    if (fast?.effect === "suspected_noop") throw new Error(`typed into the field "${name}", but it does not show the text afterwards; nothing was submitted`);
+    if (fast?.effect === "confirmed") {
+      if (submit) await cua.call("browser_type", { ...this.tab, ref, text: "\n", mode: "keystrokes" });
+      return;
+    }
     // The click focuses the field (browser_type types at the caret). A focused search box can stop
     // declaring a click (Brave Search: browser_action_unavailable), and a click can re-render the field
     // (Brave Search's textarea), leaving the old ref on a detached node that still "accepts" the text.
