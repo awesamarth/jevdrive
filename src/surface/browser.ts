@@ -118,7 +118,7 @@ export class BrowserSurface implements Surface {
     }
     let app: BrowserApp;
     let pid: number;
-    let before: string[] | undefined;
+    let before: number | undefined; // tab count before opening the url
     if (mode === "isolated") {
       // Use the named browser's own executable when it is running; otherwise Cua's attested Chrome/Edge.
       const running = named ? await runningPid(named) : undefined;
@@ -138,16 +138,16 @@ export class BrowserSurface implements Surface {
       pid = launched.pid;
       await opts.claim?.(pid);
       if (opts.url) {
-        // URLs before opening: the new tab is the one whose URL wasn't there. Matching the requested URL fails
-        // after a redirect (Gmail → /mail/u/0/#inbox), Chrome reports no active tab, and tab ids change per read.
+        // The browser opens the url in a new tab and selects it, so the new tab is the active one once the
+        // window has exactly one tab more (no URL matching: redirects change it, and tab ids change per read).
         before = await attach(pid, mode, opts.windowTitle, app.name, undefined, undefined, () => ({ tab_id: "before" }))
-          .then((r) => r.tabs.map((x) => x.url ?? ""), () => undefined);
+          .then((r) => r.tabs.length, () => undefined);
         const opened = await cua.call("launch_app", { ...launchArgs, urls: [opts.url] });
         if (opened.pid !== pid) throw new Error("the browser process changed while opening the requested tab; start again");
       }
     }
     const { win, tab } = await attach(pid, mode, opts.windowTitle, app.name, mode === "mine" ? opts.url : undefined, undefined,
-      before && ((tabs) => newTab(before!, tabs)));
+      before === undefined ? undefined : (tabs) => newTab(before!, tabs));
     const s = new BrowserSurface(app, mode, pid, win.window_id, tab, { width: win.bounds?.width ?? 1200, height: win.bounds?.height ?? 800 });
     s.warmUp();
     if (opts.url && mode === "isolated") await s.navigate(opts.url);
@@ -202,27 +202,20 @@ export class BrowserSurface implements Surface {
   /** Read immediately. After a click, briefly retry an unchanged view; an empty loading shell
    * gets the longer readiness budget. A scroll does one read with no retry. */
   private async snapshot(): Promise<BrowserSnapshot> {
-    if (process.env.JEVDRIVE_BROWSER_SNAPSHOT === "semantic") {
-      const snap = await cua.call<BrowserSnapshot>("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2" });
-      if (snap.status !== "ok") throw new CuaError("get_browser_state", snap);
-      return snap;
-    }
+    if (process.env.JEVDRIVE_BROWSER_SNAPSHOT === "semantic") return this.semanticRead();
     // Chrome's AX tree (browser-ax.ts) costs 2.4–4.6 s to turn on once per browser process (warmUp
     // starts that at attach), then 0.03–0.5 s per read on any page; semantic_v2 is ~0.1 s on a short
     // page and ~2.5 s on every read of a long one. Semantic until AX is on, AX after.
     // Before AX is on, take whichever answers first: semantic, or AX once warmUp finishes (at once
     // when the browser already had accessibility on).
-    if (this.axWarm) return this.axRead();
-    const semantic = cua.call<BrowserSnapshot>("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2" }).then((snap) => {
-      if (snap.status !== "ok") throw new CuaError("get_browser_state", snap);
-      return snap;
-    });
+    if (this.axWarm) return (await this.axRead()) ?? this.semanticRead();
+    const semantic = this.semanticRead();
     if (!this.warming) return semantic;
     // One AX read for everyone waiting on the warm-up: the readiness loop polls several times before AX
     // is on, and each poll used to queue its own full read. Six fired at once and took ~4.1 s each
     // instead of ~0.5 s, holding up the first decision and the first click's read (measured Dec 2).
     this.axAfterWarm ??= this.warming
-      .then(() => (this.axWarm ? this.axRead() : semantic))
+      .then(async () => (this.axWarm ? ((await this.axRead()) ?? semantic) : semantic))
       .finally(() => { this.axAfterWarm = undefined; });
     return Promise.any([semantic, this.axAfterWarm]).catch(() => semantic);
   }
@@ -238,12 +231,22 @@ export class BrowserSurface implements Surface {
   }
   /** The page through the window's AX tree, and the URL from Cua's cheap default browser read
    * (~40 ms), which also proves the tab binding is still alive. */
-  private async axRead(): Promise<BrowserSnapshot> {
+  private async semanticRead(): Promise<BrowserSnapshot> {
+    const snap = await cua.call<BrowserSnapshot>("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2" });
+    if (snap.status !== "ok") throw new CuaError("get_browser_state", snap);
+    return snap;
+  }
+
+  /** Undefined when the AX read is stale: for up to ~2 s after Chrome's accessibility turns on, Cua
+   * 0.73 returns page links without AXPress (cached), and they can't be pressed (suspected_noop). A
+   * ready Chrome link always has AXPress, so one without it means: use the semantic read this time. */
+  private async axRead(): Promise<BrowserSnapshot | undefined> {
     const [ax, tab] = await Promise.all([
       cua.call<AxRead>("get_window_state", { pid: this.pid, window_id: this.windowId, include_screenshot: false, tree_format: "elements", max_elements: 8000, timeout_ms: 4000 }),
       cua.call<{ status: string; url?: string }>("get_browser_state", { ...this.tab }),
     ]);
     if (tab.status !== "ok") throw new CuaError("get_browser_state", tab);
+    if (ax.elements?.some((e) => e.in_web_content && e.role === "AXLink" && !e.actions?.includes("AXPress"))) return undefined;
     return axSnapshot(ax, tab.url);
   }
 
@@ -749,10 +752,11 @@ async function attach(
         continue;
       }
       if (payload?.refusal?.code && /consent|setup|grant/.test(payload.refusal.code)) throw new Error(mineRefusal(payload, browserName));
-      if (i >= 12) {
+      // A just-opened window or tab can be refused or missing for a moment: three retries, backing off.
+      if (i >= 3) {
         throw new Error(`could not bind the ${browserName} window after retries: ${(e instanceof Error ? e.message : String(e)).slice(0, 600)}`);
       }
-      await sleep(500);
+      await sleep(250 * 2 ** i);
     }
   }
 }
@@ -805,14 +809,11 @@ const canonicalUrl = (url?: string) => {
   catch { return undefined; }
 };
 
-/** The one tab opened since `before` (URLs then): a URL now on one more tab than before, and on exactly one tab. */
-export function newTab<T extends { url?: string }>(before: readonly string[], tabs: readonly T[]): T | undefined {
-  const count = (urls: readonly string[], u: string) => urls.filter((x) => x === u).length;
-  const now = tabs.map((t) => t.url ?? "");
-  const grown = [...new Set(now)].filter((u) => count(now, u) === count(before, u) + 1);
-  if (tabs.length !== before.length + 1 || grown.length !== 1) return undefined;
-  const hits = tabs.filter((t) => (t.url ?? "") === grown[0]);
-  return hits.length === 1 ? hits[0] : undefined;
+/** The tab just opened: the window has exactly one tab more than `before`, and it is the selected one. */
+export function newTab<T extends { active?: boolean | null }>(before: number, tabs: readonly T[]): T | undefined {
+  if (tabs.length !== before + 1) return undefined;
+  const active = tabs.filter((t) => t.active === true);
+  return active.length === 1 ? active[0] : undefined;
 }
 
 /** No first-tab fallback when the driver cannot prove selection, and no URL prefix matches. */

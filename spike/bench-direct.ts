@@ -27,8 +27,11 @@ try {
       console.log(JSON.stringify({ task: task.id, pass: g.pass, status: r.status, reason: r.reason, steps: r.totals?.steps, total_ms: ms, cua_ms: Math.round(r.totals?.cua_ms ?? 0), jev_ms: Math.round(r.totals?.jev_ms ?? 0), history: r.steps_taken?.length, observed: g.observed }));
     }
   }
+} catch (e) {
+  console.error(e);
+  process.exitCode = 1;
 } finally {
   await close();
   await cua.shutdown();
-  process.exit(0); // the local fixture sites keep a server open
+  process.exit(process.exitCode ?? 0); // the local fixture sites keep a server open
 }

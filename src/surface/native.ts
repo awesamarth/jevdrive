@@ -68,15 +68,18 @@ export class NativeSurface implements Surface {
       return { ok: false, message: step?.message, retryable: cua.isStaleElementRefusal(step) };
     }
     const before = this.last?.text;
-    let obs = this.toObs(act.state);
-    // The read came straight after the click. If the window looks the same, read again briefly (the
-    // 300 ms Cua itself used to wait), stopping at the first change.
+    return { ok: true, message: act.steps[0]?.message, obs: await this.settle(before, this.toObs(act.state)) };
+  }
+
+  /** A read taken straight after an action. If the window looks the same, read again briefly (the
+   * 300 ms Cua itself used to wait), stopping at the first change. */
+  private async settle(before: string | undefined, obs: Observation): Promise<Observation> {
     const same = (o: Observation) => before !== undefined && o.text.replace(/\[\d+\] /g, "") === before.replace(/\[\d+\] /g, "");
     for (let waited = 0, backoff = 40; same(obs) && waited < SETTLE_MS; waited += backoff, backoff = Math.min(backoff * 2, 120)) {
       await sleep(backoff);
       obs = await this.observe();
     }
-    return { ok: true, message: act.steps[0]?.message, obs };
+    return obs;
   }
 
   async type(text: string, opts: { field?: string; submit?: boolean }): Promise<string> {
@@ -108,9 +111,9 @@ export class NativeSurface implements Surface {
   /** Pixel click bound to the screenshot it was chosen on (Cua refuses it if that capture is stale). */
   async clickAt(x: number, y: number, captureId: string): Promise<ActOutcome> {
     try {
+      const before = this.last?.text;
       const r = await cua.call("click", { pid: this.win.pid, window_id: this.win.window_id, x, y, capture_id: captureId });
-      await sleep(700); // let the UI react before the next look
-      return { ok: true, message: r.summary, obs: await this.observe() };
+      return { ok: true, message: r.summary, obs: await this.settle(before, await this.observe()) };
     } catch (e) {
       const message = e instanceof Error ? e.message.slice(0, 300) : String(e);
       // Seen once in 10 Spotify runs: "window ... is not among the process's current AXWindows".

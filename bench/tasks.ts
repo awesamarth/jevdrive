@@ -22,7 +22,13 @@ function display(tree: string) {
     if (i === -1) return undefined;
     return /AXStaticText = "([^"]*)"/.exec(lines[i + 1] ?? "")?.[1]?.replace(/[\s\p{Bidi_Control}]/gu, "");
   };
-  return { input: nextText("StandardInputView"), expression: nextText("StandardResultView") };
+  // Cua 0.73+: `AXStaticText = "13" (Edit field)` and `AXStaticText = "7 + 6" (Last Expression)`.
+  const described = (what: string) =>
+    new RegExp(`AXStaticText = "([^"]*)" \\(${what}\\)`).exec(tree)?.[1]?.replace(/[\s\p{Bidi_Control}]/gu, "");
+  return {
+    input: nextText("StandardInputView") ?? described("Edit field"),
+    expression: nextText("StandardResultView") ?? described("Last Expression"),
+  };
 }
 
 /** Calculator from a cleared display; passes on the result *and* the completed expression, so entering the
@@ -52,7 +58,9 @@ const calculatorTask = (id: string, prompt: string, input: string, expression: s
     const s = await cua.observe(w);
     const observed = display(s.tree_markdown ?? "");
     if (observed.input === undefined) throw new Error("Calculator display missing from grading read.");
-    return { pass: observed.input === input && observed.expression === expression, observed };
+    // macOS 27's Calculator reports "1,234, × 56": compare without digit grouping.
+    const plain = (x?: string) => x?.replace(/,/g, "");
+    return { pass: plain(observed.input) === plain(input) && plain(observed.expression) === plain(expression), observed };
   },
 });
 

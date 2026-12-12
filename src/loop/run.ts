@@ -648,7 +648,6 @@ async function visionStep(
     // Transient: look again (new screenshot, new decision) instead of handing off. Once per click.
     prev.retried = true;
     await record();
-    await sleep(800);
     return { obs: await surface.observe() };
   }
   if (!act.ok || !act.obs) {
