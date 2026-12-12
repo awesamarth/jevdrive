@@ -25,6 +25,7 @@ import { shortRole, visibleText } from "../candidates/tree";
 export type StopReason =
   | "done" // caller's condition matched the current observation
   | "model_complete" // model thinks it is done, but no condition was verified
+  | "inputs_unused" // the success condition matched, but some caller inputs were never typed
   | "completion_uncertain" // Jev cannot confidently stop or gives conflicting signals
   | "low_confidence" // Jev's top pick is below minConfidence
   | "model_abstained" // Jev picked "none of these" (often: the next step needs typed text)
@@ -385,6 +386,8 @@ async function drive(
     claimedPid = pid;
   };
 
+  // A matched success condition with caller text left untyped is not "done" (a form submitted half-empty).
+  const matched = () => unusedInputs(r).length ? finish("unverified", "inputs_unused") : finish("done", "done");
   const finish = async (status: RunStatus, reason: StopReason, error?: string): Promise<RunRecord> => {
     try {
       r.status = status;
@@ -437,7 +440,7 @@ async function drive(
     while (true) {
       if (existsSync(join(r.run_dir, "STOP"))) return finish("stopped", "stopped");
       lastObs = obs;
-      if (successMatches(r.success, obs)) return finish("done", "done");
+      if (successMatches(r.success, obs)) return matched();
       if (stepsThisCall >= r.options.maxSteps) return finish("handoff", "step_budget");
 
       if (obs.candidates.length === 0 && r.options.vision !== "off" && surface.visionShot && surface.clickAt) {
@@ -483,7 +486,7 @@ async function drive(
         t = performance.now();
         obs = lastObs = await surface.observe();
         r.totals.cua_ms += performance.now() - t;
-        if (successMatches(r.success, obs)) return finish("done", "done");
+        if (successMatches(r.success, obs)) return matched();
         view = { ...obs, candidates: [...obs.candidates, ...inputOptions(r, obs)] };
       }
       const fp = fingerprint(obs.text, volatile, surface.kind === "browser");
@@ -716,6 +719,7 @@ const NEXT: Record<StopReason, string> = {
   done: "The current UI matched the supplied success condition.",
   // Callers with a second GUI tool re-checked the window with it (2 extra calls, ~6–10 s) although
   // final_view already showed the result. final_view is a fresh read of the window, not Jev's opinion.
+  inputs_unused: "The success condition matched, but some of your inputs were never typed (see inputs_unused): the task may have finished without them, e.g. a form submitted with empty fields. Check final_view.",
   model_complete: "Jev judged the goal complete (no success check was given). final_view is a fresh read of the window after the last step: if it shows the goal, you are done; no further check is needed. If something is missing, resume this run_id with guidance.",
   completion_uncertain: `Jev could not confidently choose between stopping and continuing. Use final_view and top_candidates. ${ACT_YOURSELF}`,
   low_confidence: `Jev was unsure; see top_candidates and the screenshot. ${ACT_YOURSELF}`,
@@ -741,6 +745,10 @@ function finalView(o: Observation): string[] {
 
 const dedupe = (xs: string[]) => [...new Set(xs)];
 
+function unusedInputs(r: RunRecord): RunInput[] {
+  return (r.inputs ?? []).filter((_, slot) => !r.inputs_used?.includes(slot));
+}
+
 /** Compact, structured result for the calling agent (MCP tool result / CLI stdout). */
 export function summarize(r: RunRecord) {
   let next = r.secret_entry ? NEXT.secret_entered : r.status === "done" && !r.success ? NEXT.model_complete : r.reason ? NEXT[r.reason] : "Run in progress; call status again.";
@@ -763,6 +771,7 @@ export function summarize(r: RunRecord) {
     success: r.success,
     completion: r.reason === "model_complete" || r.reason === "completion_uncertain" ? r.steps.at(-1)?.decision.completion : undefined,
     final_view: r.final_view,
+    ...(r.reason === "inputs_unused" ? { inputs_unused: unusedInputs(r) } : {}),
     ...(r.status === "handoff" && r.editable_fields ? { editable_fields: r.editable_fields } : {}),
     steps_taken: r.history,
     top_candidates: r.top_candidates,
