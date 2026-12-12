@@ -144,10 +144,12 @@ export class BrowserSurface implements Surface {
         const anchor = await attach(pid, mode, opts.windowTitle, app.name, undefined, undefined, (tabs) => tabs[0]);
         const r = await cua.call<{ status: string; tab_id?: string }>("browser_open_tab", { ...anchor.tab, url: opts.url });
         if (r.status !== "ok" || !r.tab_id) throw new CuaError("browser_open_tab", r);
-        return new BrowserSurface(app, mode, pid, anchor.win.window_id,
+        const s = new BrowserSurface(app, mode, pid, anchor.win.window_id,
           { target_id: anchor.tab.target_id, tab_id: r.tab_id },
           { width: anchor.win.bounds?.width ?? 1200, height: anchor.win.bounds?.height ?? 800 },
           true);
+        s.warmUp();
+        return s;
       }
       if (opts.url) {
         // Upstream Cua (no browser_open_tab): the new tab is the one inserted into the window's tab list (by position: its URL may redirect,
