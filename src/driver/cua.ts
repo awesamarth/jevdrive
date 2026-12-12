@@ -110,7 +110,7 @@ export interface WindowState {
   tree_markdown?: string;
   tree_diff?: string;
   /** With tree_format "both": the same rows with their on-screen frames (element_index = row [N]). */
-  elements?: { element_index: number; role: string; label?: string; frame?: { x: number; y: number; w: number; h: number } }[];
+  elements?: { element_index: number; role: string; label?: string; selected?: boolean; frame?: { x: number; y: number; w: number; h: number } }[];
   window_title?: string;
   truncated?: boolean;
   [k: string]: unknown;

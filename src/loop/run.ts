@@ -491,7 +491,8 @@ async function drive(
       }
       // Nothing in the window fits: offer the app's menus (commands that have no button). Only then, so the
       // usual options aren't diluted; one more Jev call, on this path only.
-      const menus = decideNext(d, r.options.minConfidence) === "model_abstained" ? surface.menuOptions?.() ?? [] : [];
+      const firstOutcome = decideNext(d, r.options.minConfidence);
+      const menus = firstOutcome === "model_abstained" || firstOutcome === "low_confidence" ? surface.menuOptions?.() ?? [] : [];
       if (menus.length) {
         const viaMenu = await ask({ ...view, candidates: menus });
         r.totals.jev_ms += d.ms;

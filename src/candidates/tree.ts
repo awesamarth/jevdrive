@@ -203,6 +203,12 @@ export function buildCandidates(rows: Row[]): Candidate[] {
       id = parent ? `${id}@${parent}#${n}` : `${id}#${n}`;
     }
     out.push({ id, label, role: r.role, kind: opens ? "open" : "click", index });
+    // A list row that opens through its cell can also just be selected (a click on the row), which is
+    // what a menu command on it (copy, move, rename) needs: offering only "open" opened the file instead.
+    if (opens && index !== r.index) {
+      out.push({ id: `select:${id}`, label, role: r.role, kind: "click", index: r.index,
+        description: `Select ${JSON.stringify(label)} without opening it (for example to copy, move, rename or delete it next).` });
+    }
   }
   return out;
 }

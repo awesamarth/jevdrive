@@ -72,6 +72,10 @@ export class NativeSurface implements Surface {
     const all = parseTree(text);
     const hidden = frames.size ? offscreenListRows(all, frames) : new Set<number>();
     if (hidden.size) text = dropRows(text, hidden);
+    // Selection is not in the tree text: mark selected rows and items (a selected file is what Edit > Copy
+    // or Move acts on; without the mark, selecting looked like nothing happened).
+    const selected = new Set((state.elements ?? []).filter((e) => e.selected && /^AX(Row|Cell|Image)$/.test(e.role)).map((e) => e.element_index));
+    if (selected.size) text = text.replace(/^(\s*- \[(\d+)\] [^\n]*)$/gm, (line, _l, n) => (selected.has(Number(n)) ? `${line} (selected)` : line));
     this.where = all.map((r) => `${r.index}@${frames.get(r.index)?.y ?? ""}`).join("|");
     const rows = (this.rows = hidden.size ? parseTree(text) : all);
     this.fieldRows = rows.filter((r) => r.enabled && FIELD_ROLES.has(r.role))
