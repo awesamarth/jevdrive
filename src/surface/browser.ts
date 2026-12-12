@@ -218,9 +218,7 @@ export class BrowserSurface implements Surface {
   /** Read immediately. After a click, briefly retry an unchanged view; an empty loading shell
    * gets the longer readiness budget. A scroll does one read with no retry. */
   private async snapshot(): Promise<BrowserSnapshot> {
-    // A native AX read follows the selected tab, which can change while we're working.
-    // Exact new-tab runs only read/act on refs addressed to the bound browser tab.
-    if (this.exactNewTab || process.env.JEVDRIVE_BROWSER_SNAPSHOT === "semantic") return this.semanticRead();
+    if (process.env.JEVDRIVE_BROWSER_SNAPSHOT === "semantic") return this.semanticRead();
     // Chrome's AX tree (browser-ax.ts) costs 2.4–4.6 s to turn on once per browser process (warmUp
     // starts that at attach), then 0.03–0.5 s per read on any page; semantic_v2 is ~0.1 s on a short
     // page and ~2.5 s on every read of a long one. Semantic until AX is on, AX after.
@@ -264,6 +262,10 @@ export class BrowserSurface implements Surface {
       cua.call<{ status: string; url?: string }>("get_browser_state", { ...this.tab }),
     ]);
     if (tab.status !== "ok") throw new CuaError("get_browser_state", tab);
+    // The window's AX tree shows its selected tab. If that page is not our tab's (the user switched tabs,
+    // or a navigation is mid-way), read our tab by its id instead (semantic; slower, never another tab).
+    const web = ax.elements?.find((e) => e.role === "AXWebArea" && e.in_web_content);
+    if (web?.url && tab.url && pageKey(web.url) !== pageKey(tab.url)) return undefined;
     if (ax.elements?.some((e) => e.in_web_content && e.role === "AXLink" && !e.actions?.includes("AXPress"))) return undefined;
     return axSnapshot(ax, tab.url);
   }
