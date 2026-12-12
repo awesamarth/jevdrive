@@ -26,6 +26,8 @@ export interface ActOutcome {
   retryable?: boolean;
   message?: string;
   obs?: Observation;
+  /** The surface saw the view move (a list scrolled) even if the text it reads stayed the same. */
+  moved?: boolean;
 }
 
 export type BrowserMode = "isolated" | "mine";
@@ -48,6 +50,8 @@ export interface Surface {
    */
   watch?(seen: Observation, until: Promise<unknown>): Promise<"same" | "grew" | "changed">;
   act(c: Candidate): Promise<ActOutcome>;
+  /** Native: the app's menus, offered when nothing in the window fits the goal. */
+  menuOptions?(): Candidate[];
   /** Type caller-supplied text into `field` (a candidate id or a field's visible name), or the focused field. */
   type(text: string, opts: { field?: string; submit?: boolean }): Promise<string>;
   screenshot(path: string): Promise<string | undefined>;

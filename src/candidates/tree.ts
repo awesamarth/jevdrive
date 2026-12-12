@@ -19,7 +19,9 @@ export interface Candidate {
   id: string; // stable across snapshots: role + label (+ ancestor / ordinal when needed)
   label: string;
   role: string;
-  kind: "click" | "open" | "find_link" | "scroll_down" | "scroll_up" | "type" | "wait"; // open = double-click (Finder items: AXOpen)
+  kind: "click" | "open" | "find_link" | "scroll_down" | "scroll_up" | "type" | "wait" | "menu"; // open = double-click (Finder items: AXOpen)
+  /** kind "menu": [menu title] opens the menu (lists its items), [title, item] runs the item. */
+  path?: string[];
   /** kind "type": caller-supplied text (never Jev's), index into the run's inputs, and whether to press Enter. */
   input?: { slot: number; text: string; submit: boolean };
   index: number; // native: row index in the snapshot it was built from (-1 otherwise)
@@ -93,6 +95,76 @@ export const FIELD_ROLES = new Set(["AXTextField", "AXSearchField", "AXTextArea"
 /** Enabled text fields, by visible name, for the caller's `type` on resume. */
 export function editableFields(rows: Row[]): string[] {
   return [...new Set(rows.filter((r) => r.enabled && FIELD_ROLES.has(r.role)).map((r) => r.title ?? r.description ?? "(unnamed)"))];
+}
+
+const SCROLLERS = new Set(["AXList", "AXOutline", "AXTable", "AXBrowser", "AXScrollArea", "AXCollection"]);
+
+/** Outermost scrollable lists of the window (not one nested in another), by row index and a name for Jev. */
+const LIST_ITEMS = new Set(["AXRow", "AXCell", "AXImage", "AXStaticText", "AXLink"]);
+
+export function scrollContainers(rows: Row[]): { index: number; label: string; first?: string; last?: string }[] {
+  // Each named list is its own container, nested or not (Cua's tree can put Finder's file list under its
+  // sidebar). An unnamed list inside one (the icon view's item group) is part of it.
+  const out: { index: number; label: string; first?: string; last?: string; depth: number }[] = [];
+  const open: (typeof out)[number][] = [];
+  for (const r of rows) {
+    while (open.length && open[open.length - 1]!.depth >= r.depth) open.pop();
+    const label = r.title ?? r.description;
+    if (SCROLLERS.has(r.role) && label) {
+      const c = { index: r.index, label, depth: r.depth };
+      out.push(c);
+      open.push(c);
+      continue;
+    }
+    // The items it lists now, first and last: which way to scroll for an item not listed.
+    const name = LIST_ITEMS.has(r.role) ? r.title ?? r.description ?? r.text : undefined;
+    const c = open[open.length - 1];
+    if (c && name) { c.first ??= name; c.last = name; }
+  }
+  return out.slice(0, 3).map(({ depth: _, ...c }) => c);
+}
+
+type Frame = { x: number; y: number; w: number; h: number };
+const meets = (a: Frame, b: Frame) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+const clip = (a: Frame, b: Frame): Frame => {
+  const x = Math.max(a.x, b.x), y = Math.max(a.y, b.y);
+  return { x, y, w: Math.max(0, Math.min(a.x + a.w, b.x + b.w) - x), h: Math.max(0, Math.min(a.y + a.h, b.y + b.h) - y) };
+};
+
+/**
+ * Rows of a list that are outside the window: a list's tree holds items scrolled out of view too (Finder's
+ * icon view: every item it has laid out), and those can't be opened or clicked until scrolled into view.
+ */
+export function offscreenListRows(rows: Row[], frames: Map<number, Frame | undefined>): Set<number> {
+  const hidden = new Set<number>();
+  const win = frames.get(rows.find((r) => r.role === "AXWindow")?.index ?? -1);
+  if (!win) return hidden;
+  const open: { depth: number; view: Frame }[] = [];
+  for (const r of rows) {
+    while (open.length && open[open.length - 1]!.depth >= r.depth) open.pop();
+    const f = r.index >= 0 ? frames.get(r.index) : undefined;
+    // Clip by the nearest list and the window only: Cua's tree can nest a list inside one beside it on
+    // screen (Finder's file list under its sidebar), so clipping by every ancestor hid the whole file list.
+    if (SCROLLERS.has(r.role)) { if (f) open.push({ depth: r.depth, view: clip(win, f) }); continue; }
+    const view = open[open.length - 1]?.view;
+    if (view && f && !meets(f, view)) hidden.add(r.index);
+  }
+  return hidden;
+}
+
+/** The tree text without these rows (and what is nested under them). */
+export function dropRows(markdown: string, hidden: Set<number>): string {
+  const out: string[] = [];
+  let skipDepth = -1;
+  for (const line of markdown.split("\n")) {
+    const depth = line.search(/\S/);
+    if (skipDepth >= 0 && depth > skipDepth) continue;
+    skipDepth = -1;
+    const n = /^\s*- \[(\d+)\]/.exec(line)?.[1];
+    if (n !== undefined && hidden.has(Number(n))) { skipDepth = depth; continue; }
+    out.push(line);
+  }
+  return out.join("\n");
 }
 
 export function shortRole(role: string): string {

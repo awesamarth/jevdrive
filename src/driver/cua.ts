@@ -109,6 +109,8 @@ export interface WindowState {
   snapshot_id: string;
   tree_markdown?: string;
   tree_diff?: string;
+  /** With tree_format "both": the same rows with their on-screen frames (element_index = row [N]). */
+  elements?: { element_index: number; role: string; label?: string; frame?: { x: number; y: number; w: number; h: number } }[];
   window_title?: string;
   truncated?: boolean;
   [k: string]: unknown;
@@ -190,6 +192,7 @@ export async function observe(win: WindowRef, opts: { screenshot?: boolean } = {
     include_screenshot: opts.screenshot ?? false,
     timeout_ms: READ_TIMEOUT_MS,
     max_elements: MAX_ELEMENTS,
+    tree_format: "both", // frames: which list items are on screen (a list's tree also holds off-screen ones)
   });
 }
 
@@ -223,7 +226,7 @@ export async function clickAndObserve(win: WindowRef, elementToken: string, tool
       // re-reads until the tree changes, so an instant effect costs nothing extra.
       steps: [{ tool, args: { pid: win.pid, window_id: win.window_id, element_token: elementToken, post_action_wait: "none" } }],
       // Full read (not a diff): the decision model needs the whole current tree.
-      observe: { since: null, timeout_ms: READ_TIMEOUT_MS, max_elements: MAX_ELEMENTS },
+      observe: { since: null, timeout_ms: READ_TIMEOUT_MS, max_elements: MAX_ELEMENTS, tree_format: "both" },
     });
   } catch (e) {
     // A failed step comes back as a tool error; its report (and a fresh read) is in the payload.

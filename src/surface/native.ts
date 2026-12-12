@@ -1,7 +1,7 @@
 // Native window surface: Cua's accessibility tree, clicks by element token.
 import * as cua from "../driver/cua";
 import { sleep } from "../util/rt";
-import { buildCandidates, editableFields, FIELD_ROLES, parseTree, windowOnly, type Candidate } from "../candidates/tree";
+import { buildCandidates, dropRows, editableFields, FIELD_ROLES, offscreenListRows, parseTree, scrollContainers, windowOnly, type Candidate, type Row } from "../candidates/tree";
 import type { ActOutcome, Observation, Surface, SurfaceRef, VisionShot } from "./types";
 
 /** How long a click whose effect is not visible yet is re-read for (Cua's own post-action wait). */
@@ -30,6 +30,15 @@ export class NativeSurface implements Surface {
   private fieldRows: { name: string; index: number; value?: string }[] = [];
   /** A read started while Jev was deciding; the next action waits for it (its tokens replace the older ones). */
   private pendingRead?: Promise<unknown>;
+  private rows: Row[] = [];
+  /** Where the rows of the latest read are on screen: changes when a list scrolls. */
+  private where = "";
+  /** The latest read's window text, without a listed menu. */
+  private windowText = "";
+  /** A menu Jev opened: its items are the options until one is chosen. (Listed, not left open on screen.) */
+  private menu?: { title: string; items: string[] };
+  /** Scroll options that moved nothing (that end reached), until another action changes the window. */
+  private readonly stuck = new Set<string>();
 
   private constructor(
     private readonly app: string,
@@ -56,22 +65,57 @@ export class NativeSurface implements Surface {
   }
 
   private toObs(state: cua.WindowState): Observation {
-    const text = windowOnly(state.tree_markdown ?? "");
+    let text = windowOnly(state.tree_markdown ?? "");
     this.win.title = String(state.window_title ?? this.win.title);
-    const rows = parseTree(text);
+    // Only what is on screen in a list: items scrolled out of view are in the tree but can't be acted on.
+    const frames = new Map((state.elements ?? []).map((e) => [e.element_index, e.frame] as const));
+    const all = parseTree(text);
+    const hidden = frames.size ? offscreenListRows(all, frames) : new Set<number>();
+    if (hidden.size) text = dropRows(text, hidden);
+    this.where = all.map((r) => `${r.index}@${frames.get(r.index)?.y ?? ""}`).join("|");
+    const rows = (this.rows = hidden.size ? parseTree(text) : all);
     this.fieldRows = rows.filter((r) => r.enabled && FIELD_ROLES.has(r.role))
       .map((r) => ({ name: r.title ?? r.description ?? "(unnamed)", index: r.index, value: r.value }));
     const controls = new Map<string, number>();
     for (const c of buildCandidates(rows.map((r) => ({ ...r, enabled: true })))) controls.set(`${c.role}:${c.label}`, (controls.get(`${c.role}:${c.label}`) ?? 0) + 1);
     controlsOf.set(state.snapshot_id, controls);
     if (controlsOf.size > 8) controlsOf.delete(controlsOf.keys().next().value!);
+    const menu = this.menu;
+    this.windowText = text;
     return (this.last = {
       snapshotId: state.snapshot_id,
-      text,
+      text: menu ? `${text}\n\nThe "${menu.title}" menu is open. Its items:\n${menu.items.map((i) => `- ${JSON.stringify(i)}`).join("\n")}` : text,
       title: state.window_title ?? "",
-      candidates: buildCandidates(rows),
+      candidates: menu
+        ? menu.items.map((item) => ({ id: `menu:${menu.title} > ${item}`, label: item, role: "menuitem", kind: "menu" as const, index: -1, path: [menu.title, item] }))
+        : [...buildCandidates(rows), ...this.scrollOptions(rows)],
       fields: editableFields(rows),
     });
+  }
+
+  /** Scroll each list of the window (Cua lists only the items on screen, plus a few). */
+  private scrollOptions(rows: Row[]): Candidate[] {
+    const lists = scrollContainers(rows);
+    return lists.flatMap((l) => (["down", "up"] as const).flatMap((dir) => {
+      const where = lists.length > 1 ? ` the list ${JSON.stringify(l.label)}` : "";
+      const id = `scroll_${dir}${lists.length > 1 ? `@${l.label}` : ""}`;
+      if (this.stuck.has(id)) return [];
+      return [{
+        id, label: `scroll${where} ${dir}`, role: "scroll", kind: dir === "down" ? "scroll_down" as const : "scroll_up" as const, index: l.index,
+        description: `Scroll${where || " the list"} ${dir} to show more of its items` +
+          (dir === "down" ? (l.last ? `, after ${JSON.stringify(l.last)} (the last one listed now)` : "") : (l.first ? `, before ${JSON.stringify(l.first)} (the first one listed now)` : "")) +
+          ". Use it when the item the goal needs is not among the listed options.",
+      }];
+    }));
+  }
+
+  /** The app's menus, offered when nothing in the window fits (see the run loop). */
+  menuOptions(): Candidate[] {
+    if (this.menu) return [];
+    return this.rows.filter((r) => r.role === "AXMenuBarItem" && r.title && r.title !== "Apple").map((r) => ({
+      id: `menu:${r.title}`, label: r.title!, role: "menu", kind: "menu" as const, index: -1, path: [r.title!],
+      description: `Open the app's ${JSON.stringify(r.title)} menu to see its commands.`,
+    }));
   }
 
   async observe(): Promise<Observation> {
@@ -108,6 +152,24 @@ export class NativeSurface implements Surface {
     const now = this.last?.candidates.find((x) => x.id === c.id);
     if ((c.kind === "click" || c.kind === "open") && !now) return { ok: false, retryable: true, message: `"${c.label}" is no longer in the window` };
     if (now) c = { ...c, index: now.index };
+    if (c.kind === "menu") return this.runMenu(c.path ?? []);
+    this.menu = undefined;
+    if (c.kind === "scroll_down" || c.kind === "scroll_up") {
+      // Did it move? Not from the text: an AppKit list keeps items it has shown in its tree (Finder's icon
+      // view), so scrolling back over them changes no text. From where the items are on screen.
+      const before = this.where;
+      await cua.call("scroll", { pid: this.win.pid, element_token: `${this.last!.snapshotId}:${c.index}`, direction: c.kind === "scroll_down" ? "down" : "up", by: "page", amount: 5 }); // 1 moved Finder's icon view about a row
+      let obs = await this.observe();
+      let moved = this.where !== before;
+      for (let waited = 0, backoff = 40; !moved && waited < SETTLE_MS * 2; waited += backoff, backoff = Math.min(backoff * 2, 160)) {
+        await sleep(backoff);
+        obs = await this.observe();
+        moved = this.where !== before;
+      }
+      if (!moved) { this.stuck.add(c.id); obs = await this.observe(); }
+      return { ok: true, moved, obs };
+    }
+    this.stuck.clear();
     if (c.kind === "type" && c.input) {
       try {
         await this.type(c.input.text, { field: c.label === "(unnamed)" ? undefined : c.label, submit: c.input.submit });
@@ -129,6 +191,29 @@ export class NativeSurface implements Surface {
       return { ok: true, message: `Cua reported an error, but the window changed: ${step?.message ?? ""}`.slice(0, 300), obs: now };
     }
     return { ok: true, message: act.steps[0]?.message, obs: await this.settle(before, this.toObs(act.state)) };
+  }
+
+  /** [title]: list the menu's items (Cua names them when a path misses; the menu is not left open).
+   * [title, item]: run the item. */
+  private async runMenu(path: string[]): Promise<ActOutcome> {
+    const at = { pid: this.win.pid, window_id: this.win.window_id };
+    if (path.length === 1) {
+      const miss: any = await cua.call("invoke_menu", { ...at, path: [path[0], "\u0001"] }).catch((e) => (e instanceof cua.CuaError ? e.payload : { refusal: { message: String(e) } }));
+      const listed = /Items there: (.*)$/s.exec(miss?.refusal?.message ?? "")?.[1] ?? "";
+      const items = [...listed.matchAll(/"([^"]+)"/g)].map((m) => m[1]!);
+      if (!items.length) return { ok: false, message: `could not list the "${path[0]}" menu: ${String(miss?.refusal?.message ?? "").slice(0, 200)}` };
+      this.menu = { title: path[0]!, items };
+      return { ok: true, obs: await this.observe() };
+    }
+    this.menu = undefined;
+    this.stuck.clear();
+    const before = this.windowText; // the window as it was, not with the menu's items listed
+    try {
+      await cua.call("invoke_menu", { ...at, path });
+    } catch (e) {
+      return { ok: false, message: e instanceof cua.CuaError ? String((e.payload as any)?.refusal?.message ?? e.message).slice(0, 300) : String(e) };
+    }
+    return { ok: true, obs: await this.settle(before, await this.observe()) };
   }
 
   /** A read taken straight after an action. If the window looks the same, read again briefly (the

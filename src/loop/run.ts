@@ -489,6 +489,18 @@ async function drive(
         if (successMatches(r.success, obs)) return matched();
         view = { ...obs, candidates: [...obs.candidates, ...inputOptions(r, obs)] };
       }
+      // Nothing in the window fits: offer the app's menus (commands that have no button). Only then, so the
+      // usual options aren't diluted; one more Jev call, on this path only.
+      const menus = decideNext(d, r.options.minConfidence) === "model_abstained" ? surface.menuOptions?.() ?? [] : [];
+      if (menus.length) {
+        const viaMenu = await ask({ ...view, candidates: menus });
+        r.totals.jev_ms += d.ms;
+        r.totals.input_tokens += d.inputTokens;
+        r.totals.cost_usd += d.costUsd;
+        await log({ discarded: d.choice, snapshot_id: obs.snapshotId, reason: "nothing in the window fit; asked about the app's menus" });
+        d = viaMenu;
+        view = { ...view, candidates: menus };
+      }
       const fp = fingerprint(obs.text, volatile, surface.kind === "browser");
       recent.push(fp);
       r.snapshot_id = obs.snapshotId;
@@ -530,6 +542,7 @@ async function drive(
         : cand.kind === "find_link" ? `looked for link "${cand.label}"`
         : cand.kind === "click" ? `pressed "${cand.label}"` : cand.kind === "open" ? `opened "${cand.label}"`
         : cand.kind === "wait" ? "waited for the page to finish loading"
+        : cand.kind === "menu" ? (cand.path!.length === 1 ? `opened the ${JSON.stringify(cand.label)} menu` : `chose the menu item ${cand.path!.join(" > ")}`)
         : cand.kind === "scroll_down" ? "scrolled down" : "scrolled up";
       const verb = `${label}${cand.kind === "find_link" && act.message ? `: ${act.message}` : ""}`;
       if (!act.ok && act.retryable && !retriedStale) {
@@ -555,7 +568,7 @@ async function drive(
       retriedStale = false;
       const next = fingerprint(obs.text, volatile, surface.kind === "browser");
       const titleChanged = !!obs.title && obs.title !== oldTitle;
-      entry.changed = titleChanged || next !== fp;
+      entry.changed = titleChanged || next !== fp || act.moved === true;
       const unchanged = cand.kind === "scroll_down" || cand.kind === "scroll_up"
         ? " (nothing changed: already at the end in that direction)"
         : cand.kind === "wait" ? " (the page did not change; waiting here is no longer offered)" : " (nothing visibly changed)";
@@ -575,7 +588,8 @@ async function drive(
 
       // No progress: two no-op actions in a row, or the window returned to a state seen in the last 4 steps.
       const noops = r.steps.slice(-2).filter((s) => s.changed === false).length;
-      if ((noops >= 2 || (entry.changed && recent.slice(-4, -1).includes(next))) && !successMatches(r.success, obs)) {
+      // A list that scrolled over items it already lists reads the same; that is not a cycle.
+      if ((noops >= 2 || (entry.changed && !act.moved && recent.slice(-4, -1).includes(next))) && !successMatches(r.success, obs)) {
         return finish("handoff", "no_progress");
       }
     }
