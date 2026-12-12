@@ -552,7 +552,13 @@ async function drive(
       }
     }
   } catch (e) {
-    return finish("error", "error", e instanceof Error ? e.message : String(e));
+    const message = e instanceof Error ? e.message : String(e);
+    // Cua does not read browser pages (new tab, settings) or a page it cannot tie to a site.
+    if (/browser_origin_outside_scope/.test(message)) {
+      return finish("error", "error", "the tab shows a page Cua's browser tools cannot read (a browser page such as a new tab or settings). " +
+        "To work on a website, start a run with its url: it opens in a new tab.");
+    }
+    return finish("error", "error", message);
   }
 }
 

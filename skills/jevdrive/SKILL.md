@@ -21,7 +21,7 @@ Optional: `window` (initial window title substring), `max_steps` (default 12), a
 
 **Text the task needs:** if you already know it (a search term, form values), pass it up front in `inputs`, e.g. `[{"text": "AbortController"}]` (optional `field`, `submit`; CLI: `--input`). Each text is typed exactly as given: pass only the value (`https://example.com`, not `Website: https://example.com`) and name the field in `field`. Jev types each one once, into the right field when it appears, so there is no handoff for it. Not for passwords: inputs go to Jev and the run log.
 
-Describe the end state, not a list of clicks: "The Bluetooth page is open in System Settings", "Calculator shows the completed result of 6 + 9". Distinguish opening an item from seeing it listed. Jev decides each step. With `browser: "mine"` a `url` opens in a new tab; the user's other tabs are left alone.
+Describe the end state, not a list of clicks: "The Bluetooth page is open in System Settings", "Calculator shows the completed result of 6 + 9". Distinguish opening an item from seeing it listed. Jev decides each step. With `browser: "mine"` a `url` opens in a new tab; the user's other tabs are left alone. For any task on a known website, pass its `url` (e.g. `https://news.ycombinator.com`): without one, the run works on whatever the current tab shows and cannot type an address.
 
 ## Read the result
 

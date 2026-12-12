@@ -401,24 +401,44 @@ export class BrowserSurface implements Surface {
     const out: Candidate[] = [];
     const seen = new Map<string, number>();
     // Links to the same address are one choice: offered twice, Jev split 0.35/0.05 between two
-    // "logarithms" links and handed off.
-    const urls = new Set<string>();
+    // "logarithms" links and handed off. Its other names stay in the description (Hacker News: "6 hours
+    // ago" and "59 comments" both open the discussion; offering only the first hid the comments link).
+    const byUrl = new Map<string, Candidate>();
     for (const r of refs) {
       if (!clickable(r) || !NEAR_VIEWPORT.has(r.visibility ?? "")) continue;
-      if (r.role === "link" && r.url && /^https?:/.test(r.url)) {
-        if (urls.has(r.url)) continue;
-        urls.add(r.url);
-      }
       const label = clean(r.name!);
+      const link = r.role === "link" && r.url && /^https?:/.test(r.url) ? r.url : undefined;
+      const same = link && byUrl.get(link);
+      if (same) {
+        if (same.label !== label && !same.description!.includes(JSON.stringify(label))) {
+          same.description += `${/also named/.test(same.description!) ? "," : "; also named"} ${JSON.stringify(label)}`;
+        }
+        continue;
+      }
       // An unscoped exact-name link is not interchangeable with an explicitly scoped one.
       if (r.role === "link" && this.scopedLink && linkLabelKey(r.name!) === linkLabelKey(this.scopedLink.label)) continue;
       let id = `${r.role}:${label}`;
       const n = seen.get(id) ?? 0;
       seen.set(id, n + 1);
       if (n > 0) id = `${id}#${n}`;
-      out.push({ id, label, role: r.role, kind: "click", index: -1, ref: r.ref });
+      // Where a link goes tells a story's comments from its article, a site's page from an outside one.
+      const c: Candidate = { id, label, role: r.role, kind: "click", index: -1, ref: r.ref, ...(link ? { description: `Link to ${this.shortUrl(link)}` } : {}) };
+      if (link) byUrl.set(link, c);
+      out.push(c);
     }
     return out;
+  }
+
+  /** A link's destination, briefly: the path alone on this site, else host and path. */
+  private shortUrl(url: string): string {
+    try {
+      const u = new URL(url);
+      const here = this.page.url ? new URL(this.page.url).host : undefined;
+      const rest = `${u.pathname}${u.search}`;
+      return (u.host === here ? rest : `${u.host}${rest === "/" ? "" : rest}`).slice(0, 80);
+    } catch {
+      return url.slice(0, 80);
+    }
   }
 
   /** About one screen, keeping ~20% overlap so nothing falls between two views. */
@@ -758,7 +778,9 @@ async function attach(
       if (b.status !== "ok" || !b.mutation_allowed) throw new CuaError("get_browser_state", b);
       const tab = pick ? pick(b.tabs ?? []) : selectBrowserTab(b.tabs ?? [], wantUrl, win.title);
       if (!b.target_id || !tab?.tab_id) {
-        throw new Error(wantUrl ? "the requested URL does not identify a unique tab" : `could not prove which ${browserName} tab is selected`);
+        throw new Error(pick
+          ? "the opened page could not be told apart from another tab already showing it; select that tab in the browser and run without url (the current tab)"
+          : wantUrl ? "the requested URL does not identify a unique tab" : `could not prove which ${browserName} tab is selected`);
       }
       return { win, tab: { target_id: b.target_id, tab_id: tab.tab_id }, tabs: b.tabs ?? [] };
     } catch (e) {
@@ -856,21 +878,34 @@ const canonicalUrl = (url?: string) => {
 };
 
 /**
- * The tab just opened: the one inserted into the window's tab list since `before` (its URLs, in
- * order), wherever it went and whatever URL it shows now. Where several positions fit (it sits next to
- * a tab with the same URL), take the selected one if the browser says, else the last (a new tab opens
- * at the end of the strip).
+ * The tab just opened, from the window's tab URLs before (`before`) and now. Cua lists tabs in the
+ * browser's internal order (not the tab strip's), and a new tab lands anywhere in it; tab ids change on
+ * every read, and `active` is null while the browser is in the background. So: the one URL that is on
+ * one more tab than before (the tab after any redirect), with every other tab unchanged. A tab that has
+ * no address yet is not ready. Several tabs at that URL: its position in the list decides if only one
+ * fits; otherwise undefined (never guess between the user's identical tabs).
  */
 export function newTab<T extends { url?: string; active?: boolean | null }>(before: readonly string[], tabs: readonly T[]): T | undefined {
   if (tabs.length !== before.length + 1) return undefined;
   const now = tabs.map((t) => t.url ?? "");
+  const left = [...before];
+  const added: string[] = [];
+  for (const u of now) {
+    const k = left.indexOf(u);
+    if (k === -1) added.push(u);
+    else left.splice(k, 1);
+  }
+  const url = added[0];
+  if (added.length !== 1 || left.length !== 0 || !url || /^(about:blank|chrome:\/\/newtab\/?)$/.test(url)) return undefined;
+  const same = tabs.filter((t) => (t.url ?? "") === url);
+  if (same.length === 1) return same[0];
   const fits: number[] = [];
   for (let i = 0; i < tabs.length; i++) {
-    if (now.slice(0, i).every((u, k) => u === before[k]) && now.slice(i + 1).every((u, k) => u === before[i + k])) fits.push(i);
+    if (now[i] === url && now.slice(0, i).every((u, k) => u === before[k]) && now.slice(i + 1).every((u, k) => u === before[i + k])) fits.push(i);
   }
-  if (fits.length === 0) return undefined;
-  const active = fits.filter((i) => tabs[i]!.active === true);
-  return tabs[active.length === 1 ? active[0]! : fits[fits.length - 1]!];
+  const active = same.filter((t) => t.active === true);
+  if (active.length === 1) return active[0];
+  return fits.length === 1 ? tabs[fits[0]!] : undefined;
 }
 
 /** No first-tab fallback when the driver cannot prove selection, and no URL prefix matches. */
