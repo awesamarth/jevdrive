@@ -1,7 +1,7 @@
 // Native window surface: Cua's accessibility tree, clicks by element token.
 import * as cua from "../driver/cua";
 import { sleep } from "../util/rt";
-import { buildCandidates, editableFields, parseTree, windowOnly, type Candidate } from "../candidates/tree";
+import { buildCandidates, editableFields, FIELD_ROLES, parseTree, windowOnly, type Candidate } from "../candidates/tree";
 import type { ActOutcome, Observation, Surface, SurfaceRef, VisionShot } from "./types";
 
 /** How long a click whose effect is not visible yet is re-read for (Cua's own post-action wait). */
@@ -26,6 +26,8 @@ function compareControls(seen: Observation, now: Observation): "same" | "grew" |
 export class NativeSurface implements Surface {
   readonly kind = "native" as const;
   private last?: Observation;
+  /** Text fields of the latest read: name as listed in `fields`, row index, current value. */
+  private fieldRows: { name: string; index: number; value?: string }[] = [];
   /** A read started while Jev was deciding; the next action waits for it (its tokens replace the older ones). */
   private pendingRead?: Promise<unknown>;
 
@@ -57,6 +59,8 @@ export class NativeSurface implements Surface {
     const text = windowOnly(state.tree_markdown ?? "");
     this.win.title = String(state.window_title ?? this.win.title);
     const rows = parseTree(text);
+    this.fieldRows = rows.filter((r) => r.enabled && FIELD_ROLES.has(r.role))
+      .map((r) => ({ name: r.title ?? r.description ?? "(unnamed)", index: r.index, value: r.value }));
     const controls = new Map<string, number>();
     for (const c of buildCandidates(rows.map((r) => ({ ...r, enabled: true })))) controls.set(`${c.role}:${c.label}`, (controls.get(`${c.role}:${c.label}`) ?? 0) + 1);
     controlsOf.set(state.snapshot_id, controls);
@@ -139,12 +143,29 @@ export class NativeSurface implements Surface {
   }
 
   async type(text: string, opts: { field?: string; submit?: boolean }): Promise<string> {
-    const target = opts.field ? { role: "textfield", name: opts.field.replace(/^textfield:/, "") } : {};
+    const name = opts.field?.replace(/^textfield:/, "");
+    // The field itself, by its element token from the latest read: an unnamed field (App Store's search box)
+    // can't be found by name, and "the focused field" is often none (Cua: no_focused_text_input).
+    const hits = this.fieldRows.filter((f) => (name ? f.name === name : true));
+    const field = hits.length === 1 && this.last ? hits[0] : undefined;
+    const target = field ? { element_token: `${this.last!.snapshotId}:${field.index}` } : name ? { role: "textfield", name } : {};
     const steps: unknown[] = [{ type_text: { pid: this.win.pid, window_id: this.win.window_id, ...target, text } }];
     if (opts.submit) steps.push({ press_key: { pid: this.win.pid, window_id: this.win.window_id, key: "return" } });
-    const res = await cua.call("run_steps", { pid: this.win.pid, window_id: this.win.window_id, steps });
+    const res = await cua.call("run_steps", { pid: this.win.pid, window_id: this.win.window_id, steps }).catch((e) => {
+      if (e instanceof cua.CuaError) return e.payload;
+      throw e;
+    });
     if (!res.ok) throw new Error(`typing failed: ${JSON.stringify(res.steps?.find((s: any) => !s.ok) ?? res).slice(0, 300)}`);
-    return opts.field ? `the field "${target.name}"` : "the focused field";
+    const where = name ? `the field "${name}"` : field ? "the text field" : "the focused field";
+    // Cua reports typing as unverified: read the field back (not after Enter, which may clear or leave it).
+    if (field && !opts.submit) {
+      await this.observe();
+      const now = this.fieldRows.filter((f) => f.name === field.name);
+      if (now.length === 1 && now[0]!.value !== undefined && !now[0]!.value.includes(text)) {
+        throw new Error(`typed into ${where}, but it does not show the text afterwards`);
+      }
+    }
+    return where;
   }
 
   async visionShot(): Promise<VisionShot> {

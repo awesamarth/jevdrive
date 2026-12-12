@@ -88,7 +88,7 @@ function labelOf(rows: Row[], i: number): string | undefined {
   return undefined;
 }
 
-const FIELD_ROLES = new Set(["AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"]);
+export const FIELD_ROLES = new Set(["AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"]);
 
 /** Enabled text fields, by visible name, for the caller's `type` on resume. */
 export function editableFields(rows: Row[]): string[] {
