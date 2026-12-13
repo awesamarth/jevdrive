@@ -9,6 +9,7 @@ import { join } from "node:path";
 import * as cua from "../src/driver/cua";
 import type { RunRecord } from "../src/loop/run";
 import { tasks, type Task } from "./tasks";
+import { FORK_SOCKET, useDaemonFor } from "./daemons";
 
 const MODEL = process.env.BENCH_CLAUDE_MODEL ?? "claude-opus-5-5";
 const EFFORT = process.env.BENCH_CLAUDE_EFFORT ?? "medium";
@@ -27,7 +28,7 @@ const armTools = (arm: Arm, task: Task) => arm === "cua-driver" ? [...nativeTool
 
 // jevdrive: this checkout (not the installed copy), like the Codex harness. cua-driver: upstream Cua, as installed.
 const server = (arm: Arm, jevDir?: string) => arm === "jevdrive"
-  ? { command: process.execPath, args: [join(import.meta.dir, "..", "src", "cli.ts"), "mcp"], env: jevDir ? { JEVDRIVE_RUNS_DIR: jevDir } : {} }
+  ? { command: process.execPath, args: [join(import.meta.dir, "..", "src", "cli.ts"), "mcp"], env: { JEVDRIVE_CUA_SOCKET: FORK_SOCKET, ...(jevDir ? { JEVDRIVE_RUNS_DIR: jevDir } : {}) } }
   : { command: join(homedir(), ".local", "bin", "cua-driver"), args: ["mcp"] };
 
 /** A plugin holding only this arm's skill (a neutral plugin name, so the prompt names no other product). */
@@ -108,6 +109,7 @@ async function sample(task: Task, arm: Arm, repeat: number, root: string, cwd: s
   const mcpFile = join(runDir, "mcp.json");
   await writeFile(mcpFile, JSON.stringify({ mcpServers: { [arm]: server(arm, jevDir) } }));
   const args = claudeArgs(arm, task, join(root, `plugin-${arm}`), mcpFile, hidden, task.prompt);
+  await useDaemonFor(arm);
   const state = await task.reset();
   await Bun.write(join(runDir, "invocation.json"), JSON.stringify({ args, model: MODEL, effort: EFFORT }, null, 2));
   const startedAt = new Date().toISOString();
@@ -168,6 +170,7 @@ async function main() {
     if (await Bun.file(join(path, "results.jsonl")).exists()) throw new Error("results.jsonl exists: use --resume or a new directory");
   }
   const hidden = await preflight(path, cwd, task);
+  await useDaemonFor("cua-driver");
   await task.preflight?.();
   if (mode === "--preflight") return;
   for (let i = 0; i < REPEATS; i++) {

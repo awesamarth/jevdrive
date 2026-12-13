@@ -6,6 +6,7 @@ import { join } from "node:path";
 import * as cua from "../src/driver/cua";
 import type { RunRecord } from "../src/loop/run";
 import { tasks, type Task } from "./tasks";
+import { FORK_SOCKET, useDaemonFor } from "./daemons";
 
 const MODEL = "gpt-6.3-astra";
 const EFFORT = "medium";
@@ -114,10 +115,11 @@ async function sample(task: Task, arm: Arm, repeat: number, root: string, cwd: s
   for (let n = 2; await Bun.file(join(runDir, "invocation.json")).exists(); n++) runDir = `${prefix}-attempt-${n}`;
   const jevDir = join(runDir, "jevdrive-runs");
   await mkdir(jevDir, { recursive: true, mode: 0o700 });
+  await useDaemonFor(arm);
   const state = await task.reset();
   const args = ["codex", "exec", ...armArgs(arm), ...toolApprovals(arm, task), "--json", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-m", MODEL,
     "-c", `model_reasoning_effort=${JSON.stringify(EFFORT)}`, "-c", 'approval_policy="never"',
-    ...(arm === "jevdrive" ? ["-c", `mcp_servers.jevdrive.env.JEVDRIVE_RUNS_DIR=${JSON.stringify(jevDir)}`, "-c", `mcp_servers.jevdrive.command=${JSON.stringify(process.execPath)}`, "-c", `mcp_servers.jevdrive.args=${JSON.stringify([join(import.meta.dir, "..", "src", "cli.ts"), "mcp"])}`] : []), // pinned to this checkout
+    ...(arm === "jevdrive" ? ["-c", `mcp_servers.jevdrive.env.JEVDRIVE_RUNS_DIR=${JSON.stringify(jevDir)}`, "-c", `mcp_servers.jevdrive.env.JEVDRIVE_CUA_SOCKET=${JSON.stringify(FORK_SOCKET)}`, "-c", `mcp_servers.jevdrive.command=${JSON.stringify(process.execPath)}`, "-c", `mcp_servers.jevdrive.args=${JSON.stringify([join(import.meta.dir, "..", "src", "cli.ts"), "mcp"])}`] : []), // pinned to this checkout
     ...(arm === "jevdrive" && task.jevdriveInstructions ? ["-c", `developer_instructions=${JSON.stringify(task.jevdriveInstructions)}`] : []),
     task.prompt];
   await Bun.write(join(runDir, "invocation.json"), JSON.stringify({ args, model: MODEL, effort: EFFORT }, null, 2));
@@ -191,6 +193,7 @@ async function main() {
     await mkdir(path, { mode: 0o700 }); // refuse to mix with a previous batch
   }
   await preflight(cwd);
+  await useDaemonFor("cua-driver");
   await task.preflight?.();
   if (mode === "--preflight") return;
   for (let i = 0; i < REPEATS; i++) {
