@@ -10,7 +10,7 @@ import * as cua from "../src/driver/cua";
 import type { RunRecord } from "../src/loop/run";
 import { tasks, type Task } from "./tasks";
 
-const MODEL = process.env.BENCH_CLAUDE_MODEL ?? "claude-sonnet-5-5";
+const MODEL = process.env.BENCH_CLAUDE_MODEL ?? "claude-opus-5-5";
 const EFFORT = process.env.BENCH_CLAUDE_EFFORT ?? "medium";
 const REPEATS = 5;
 const TIMEOUT_MS = 180_000;
