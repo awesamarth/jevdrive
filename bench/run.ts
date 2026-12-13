@@ -7,7 +7,7 @@ import * as cua from "../src/driver/cua";
 import type { RunRecord } from "../src/loop/run";
 import { tasks, type Task } from "./tasks";
 
-const MODEL = "gpt-6.2-astra";
+const MODEL = "gpt-6.3-astra";
 const EFFORT = "medium";
 const REPEATS = 5;
 const TIMEOUT_MS = 180_000;
