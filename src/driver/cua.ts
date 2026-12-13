@@ -1,4 +1,7 @@
 // Thin adapter over Cua Driver via @trycua/cua-driver, connected to the CuaDriver.app daemon.
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 // connect() (not create()) so we never fall back to an in-process runtime, which would
 // attribute macOS permissions to our process instead of CuaDriver.app.
 import { CuaDriver } from "@trycua/cua-driver";
@@ -13,16 +16,24 @@ export class CuaError extends Error {
   }
 }
 
+const LOCAL_APP = "/Applications/CuaDriverLocal.app";
+const LOCAL_SOCKET = join(homedir(), "Library/Caches/cua-driver-local/cua-driver-local.sock");
+
 let driver: ReturnType<typeof CuaDriver.connect> | undefined;
 let traceT0: number | undefined;
 let session: Promise<string> | undefined;
 
 function getDriver() {
   if (driver) return driver;
-  // JEVDRIVE_CUA_SOCKET: another daemon's socket, e.g. jevdrive's Cua build (cua-driver-local).
-  const d = CuaDriver.connect(process.env.JEVDRIVE_CUA_SOCKET || undefined);
+  // jevdrive's Cua build (cua-driver-local: exact new tabs, one-call typing) when installed, else upstream
+  // Cua. JEVDRIVE_CUA_SOCKET picks a daemon's socket explicitly.
+  const explicit = process.env.JEVDRIVE_CUA_SOCKET;
+  const local = existsSync(LOCAL_APP) ? LOCAL_SOCKET : undefined;
+  const d = CuaDriver.connect(explicit || local);
   if (!d.isAvailable()) {
-    throw new Error("Cua Driver daemon is not running. Start it with `cua-driver serve` (or open CuaDriver.app).");
+    throw new Error(local && !explicit
+      ? "jevdrive's Cua Driver daemon is not running. Start it with `open -g -a CuaDriverLocal --args serve --grant existing-profile`."
+      : "Cua Driver daemon is not running. Start it with `cua-driver serve` (or open CuaDriver.app).");
   }
   return (driver = d);
 }
