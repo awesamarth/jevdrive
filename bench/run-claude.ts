@@ -133,7 +133,9 @@ async function sample(task: Task, arm: Arm, repeat: number, root: string, cwd: s
   const results = new Map(blocks.filter((b) => b.type === "tool_result").map((b) => [b.tool_use_id, b]));
   const final = events.findLast((e) => e.type === "result");
   const text = (b?: Block) => typeof b?.content === "string" ? b.content : JSON.stringify(b?.content ?? "");
-  const unexpected = uses.filter((u) => u.name !== "Skill" && !u.name?.startsWith(`mcp__${arm}__`)).map((u) => u.name);
+  // A call to a tool that does not exist (an unprefixed "run_steps") only returns an error: not a use of another tool.
+  const missingTool = (u: Block) => !!results.get(u.id)?.is_error && /No such tool available/.test(text(results.get(u.id)));
+  const unexpected = uses.filter((u) => u.name !== "Skill" && !u.name?.startsWith(`mcp__${arm}__`) && !missingTool(u)).map((u) => u.name);
   const denied = uses.filter((u) => /permission|not allowed|denied/i.test(results.get(u.id) ? text(results.get(u.id)) : "") && results.get(u.id)?.is_error).map((u) => u.name);
   const accessBlocked = uses.some((u) => /Cua Driver daemon is not running|daemon is not running/.test(text(results.get(u.id))));
   const handoffs = arm === "jevdrive" ? uses.filter((u) => /run_task$|resume$/.test(u.name ?? "")).filter((u) => /"status":\s*"handoff"/.test(text(results.get(u.id)))).length : 0;
