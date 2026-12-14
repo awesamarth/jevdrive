@@ -24,6 +24,10 @@ const SCROLL_PX = 600;
 const MAX_TEXT_CHARS = 60_000; // keeps state well under Jev's 32k-token limit
 const EMPTY_PAGE_RETRY_MS = 3_600;
 const UNCHANGED_CLICK_RETRY_MS = 300;
+/** Enabled page controls a ready Chrome AX tree always gives AXPress (checked on YouTube: 273 buttons,
+ * 45 checkboxes, 4 radios, all pressable). Right after AX turns on they come without it for ~1 s (the
+ * order-form radios did): that read is stale. Links are checked separately, enabled or not. */
+const STALE_IF_UNPRESSABLE = new Set(["AXButton", "AXRadioButton", "AXCheckBox", "AXPopUpButton", "AXMenuButton"]);
 /** axRead: the window still shows our tab's previous page while the tab navigates. */
 const NAVIGATING = Symbol("navigating");
 /** What a read returns meanwhile: not ready (read() polls again, then reads by tab id). */
@@ -286,7 +290,8 @@ export class BrowserSurface implements Surface {
       // Logarithm article). Any other page: another tab is selected; read ours by its id.
       return this.page.url && pageKey(web.url) === pageKey(this.page.url) ? NAVIGATING : undefined;
     }
-    if (ax.elements?.some((e) => e.in_web_content && e.role === "AXLink" && !e.actions?.includes("AXPress"))) return undefined;
+    if (ax.elements?.some((e) => e.in_web_content && !e.actions?.includes("AXPress") &&
+      (e.role === "AXLink" || (STALE_IF_UNPRESSABLE.has(e.role) && e.enabled !== false)))) return undefined;
     return axSnapshot(ax, tab.url);
   }
 
