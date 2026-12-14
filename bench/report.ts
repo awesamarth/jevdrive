@@ -16,12 +16,12 @@ interface Sample {
 }
 
 // OpenAI standard short-context list rates per million tokens:
-// https://developers.openai.com/api/docs/models/gpt-6.2-astra
+// https://developers.openai.com/api/docs/models/gpt-6.2-astra (gpt-6.3-astra: same rates)
 // No estimate when a run's aggregate input exceeds the long-context threshold:
 // Codex's aggregate usage can't tell which individual requests exceeded it.
 function estimate(s: Sample) {
   const u = s.usage;
-  if (s.model !== "gpt-6.2-astra" || !u || u.input_tokens > 272_000 || s.jev.some((j) => j.vision_input_tokens > 0)) return undefined;
+  if (!["gpt-6.2-astra", "gpt-6.3-astra"].includes(s.model) || !u || u.input_tokens > 272_000 || s.jev.some((j) => j.vision_input_tokens > 0)) return undefined;
   const written = u.cache_write_input_tokens ?? 0;
   const cache = u.cached_input_tokens;
   const uncached = u.input_tokens - cache - written;
