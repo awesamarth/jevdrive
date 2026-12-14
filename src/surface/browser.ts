@@ -24,6 +24,10 @@ const SCROLL_PX = 600;
 const MAX_TEXT_CHARS = 60_000; // keeps state well under Jev's 32k-token limit
 const EMPTY_PAGE_RETRY_MS = 3_600;
 const UNCHANGED_CLICK_RETRY_MS = 300;
+/** axRead: the window still shows our tab's previous page while the tab navigates. */
+const NAVIGATING = Symbol("navigating");
+/** What a read returns meanwhile: not ready (read() polls again, then reads by tab id). */
+const NAVIGATING_SNAPSHOT: BrowserSnapshot = Object.freeze({ status: "loading", refs: [], content_refs: [], outline: "" }) as BrowserSnapshot;
 
 /**
  * A page can look ready while the content the goal needs is still being fetched (MDN's search: the
@@ -219,21 +223,30 @@ export class BrowserSurface implements Surface {
 
   /** Read immediately. After a click, briefly retry an unchanged view; an empty loading shell
    * gets the longer readiness budget. A scroll does one read with no retry. */
-  private async snapshot(): Promise<BrowserSnapshot> {
+  private async snapshot(waitNavigation = false): Promise<BrowserSnapshot> {
     if (process.env.JEVDRIVE_BROWSER_SNAPSHOT === "semantic") return this.semanticRead();
     // Chrome's AX tree (browser-ax.ts) costs 2.4–4.6 s to turn on once per browser process (warmUp
     // starts that at attach), then 0.03–0.5 s per read on any page; semantic_v2 is ~0.1 s on a short
     // page and ~2.5 s on every read of a long one. Semantic until AX is on, AX after.
     // Before AX is on, take whichever answers first: semantic, or AX once warmUp finishes (at once
     // when the browser already had accessibility on).
-    if (this.axWarm) return (await this.axRead()) ?? this.semanticRead();
+    if (this.axWarm) {
+      const ax = await this.axRead();
+      if (ax !== NAVIGATING) return ax ?? this.semanticRead();
+      // Our tab is on its way to a new page and the window still shows the old one: not ready yet.
+      // read() polls again, and reads by tab id (semantic) only when this outlasts its budget.
+      return waitNavigation ? NAVIGATING_SNAPSHOT : this.semanticRead();
+    }
     const semantic = this.semanticRead();
     if (!this.warming) return semantic;
     // One AX read for everyone waiting on the warm-up: the readiness loop polls several times before AX
     // is on, and each poll used to queue its own full read. Six fired at once and took ~4.1 s each
     // instead of ~0.5 s, holding up the first decision and the first click's read (measured Dec 2).
     this.axAfterWarm ??= this.warming
-      .then(async () => (this.axWarm ? ((await this.axRead()) ?? semantic) : semantic))
+      .then(async () => {
+        const ax = this.axWarm ? await this.axRead() : undefined;
+        return ax && ax !== NAVIGATING ? ax : semantic;
+      })
       .finally(() => { this.axAfterWarm = undefined; });
     return Promise.any([semantic, this.axAfterWarm]).catch(() => semantic);
   }
@@ -258,7 +271,7 @@ export class BrowserSurface implements Surface {
   /** Undefined when the AX read is stale: for up to ~2 s after Chrome's accessibility turns on, Cua
    * 0.73 returns page links without AXPress (cached), and they can't be pressed (suspected_noop). A
    * ready Chrome link always has AXPress, so one without it means: use the semantic read this time. */
-  private async axRead(): Promise<BrowserSnapshot | undefined> {
+  private async axRead(): Promise<BrowserSnapshot | typeof NAVIGATING | undefined> {
     const [ax, tab] = await Promise.all([
       cua.call<AxRead>("get_window_state", { pid: this.pid, window_id: this.windowId, include_screenshot: false, tree_format: "elements", max_elements: 8000, timeout_ms: 4000 }),
       cua.call<{ status: string; url?: string }>("get_browser_state", { ...this.tab }),
@@ -267,7 +280,12 @@ export class BrowserSurface implements Surface {
     // The window's AX tree shows its selected tab. If that page is not our tab's (the user switched tabs,
     // or a navigation is mid-way), read our tab by its id instead (semantic; slower, never another tab).
     const web = ax.elements?.find((e) => e.role === "AXWebArea" && e.in_web_content);
-    if (web?.url && tab.url && pageKey(web.url) !== pageKey(tab.url)) return undefined;
+    if (web?.url && tab.url && pageKey(web.url) !== pageKey(tab.url)) {
+      // Still our tab's previous page: a navigation (a click on a link) is under way, the new page not
+      // drawn yet. Reading by tab id here cost a semantic read after every link click (20 s on Wikipedia's
+      // Logarithm article). Any other page: another tab is selected; read ours by its id.
+      return this.page.url && pageKey(web.url) === pageKey(this.page.url) ? NAVIGATING : undefined;
+    }
     if (ax.elements?.some((e) => e.in_web_content && e.role === "AXLink" && !e.actions?.includes("AXPress"))) return undefined;
     return axSnapshot(ax, tab.url);
   }
@@ -317,7 +335,7 @@ export class BrowserSurface implements Surface {
   }
 
   private async read(waitReady: boolean, beforeClick?: BrowserSnapshot): Promise<BrowserSnapshot> {
-    const snapshot = () => this.snapshot();
+    const snapshot = () => this.snapshot(waitReady);
     const started = performance.now();
     let snap = await snapshot();
     if (!waitReady) return snap;
@@ -330,7 +348,7 @@ export class BrowserSurface implements Surface {
       if (usable && (!beforeClick || clickViewChanged(beforeClick, snap))) return snap;
       const budget = usable ? UNCHANGED_CLICK_RETRY_MS : EMPTY_PAGE_RETRY_MS;
       const remaining = started + budget - performance.now();
-      if (remaining <= 0) return snap;
+      if (remaining <= 0) return snap === NAVIGATING_SNAPSHOT ? this.semanticRead() : snap;
       await sleep(Math.min(backoff, remaining));
       snap = await snapshot();
       backoff = Math.min(backoff * 2, 400);
