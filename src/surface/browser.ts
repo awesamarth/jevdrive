@@ -24,10 +24,16 @@ const SCROLL_PX = 600;
 const MAX_TEXT_CHARS = 60_000; // keeps state well under Jev's 32k-token limit
 const EMPTY_PAGE_RETRY_MS = 3_600;
 const UNCHANGED_CLICK_RETRY_MS = 300;
+/** AX nodes walked by the post-click probe: Chrome's AXWebArea was node ~66 on Wikipedia (23 ms). If it
+ * is not reached (a long tab strip first), the probe finds nothing and a full read follows. */
+const PROBE_ELEMENTS = 200;
 /** Enabled page controls a ready Chrome AX tree always gives AXPress (checked on YouTube: 273 buttons,
  * 45 checkboxes, 4 radios, all pressable). Right after AX turns on they come without it for ~1 s (the
  * order-form radios did): that read is stale. Links are checked separately, enabled or not. */
 const STALE_IF_UNPRESSABLE = new Set(["AXButton", "AXRadioButton", "AXCheckBox", "AXPopUpButton", "AXMenuButton"]);
+/** A page control without AXPress: the AX read is stale (see axRead). */
+const staleAx = (elements: AxRead["elements"]) => !!elements?.some((e) => e.in_web_content && !e.actions?.includes("AXPress") &&
+  (e.role === "AXLink" || (STALE_IF_UNPRESSABLE.has(e.role) && e.enabled !== false)));
 /** axRead: the window still shows our tab's previous page while the tab navigates. */
 const NAVIGATING = Symbol("navigating");
 /** What a read returns meanwhile: not ready (read() polls again, then reads by tab id). */
@@ -143,8 +149,9 @@ export class BrowserSurface implements Surface {
       app = named ?? (await frontmostRunningBrowser()) ?? CHROMIUM_BROWSERS[0]!;
       // Identify and claim the process before opening a new tab in it.
       const launchArgs = { bundle_id: app.bundleId };
-      const launched = await cua.call("launch_app", launchArgs);
-      pid = launched.pid;
+      // launch_app costs ~550 ms even for a running browser. Running with a normal window: use its pid
+      // (list_apps ~20 ms, as openApp does for native apps); otherwise launch (it also reopens a window).
+      pid = (await runningBrowserWithWindow(app)) ?? (await cua.call("launch_app", launchArgs)).pid;
       await opts.claim?.(pid);
       if (opts.url && (await hasOpenTab())) {
         // jevdrive's Cua build opens the tab itself and says which one it is: no guessing, and the
@@ -227,7 +234,7 @@ export class BrowserSurface implements Surface {
 
   /** Read immediately. After a click, briefly retry an unchanged view; an empty loading shell
    * gets the longer readiness budget. A scroll does one read with no retry. */
-  private async snapshot(waitNavigation = false): Promise<BrowserSnapshot> {
+  private async snapshot(waitNavigation = false, afterClick = false): Promise<BrowserSnapshot> {
     if (process.env.JEVDRIVE_BROWSER_SNAPSHOT === "semantic") return this.semanticRead();
     // Chrome's AX tree (browser-ax.ts) costs 2.4–4.6 s to turn on once per browser process (warmUp
     // starts that at attach), then 0.03–0.5 s per read on any page; semantic_v2 is ~0.1 s on a short
@@ -235,7 +242,7 @@ export class BrowserSurface implements Surface {
     // Before AX is on, take whichever answers first: semantic, or AX once warmUp finishes (at once
     // when the browser already had accessibility on).
     if (this.axWarm) {
-      const ax = await this.axRead();
+      const ax = await this.axRead(afterClick && waitNavigation);
       if (ax !== NAVIGATING) return ax ?? this.semanticRead();
       // Our tab is on its way to a new page and the window still shows the old one: not ready yet.
       // read() polls again, and reads by tab id (semantic) only when this outlasts its budget.
@@ -275,7 +282,22 @@ export class BrowserSurface implements Surface {
   /** Undefined when the AX read is stale: for up to ~2 s after Chrome's accessibility turns on, Cua
    * 0.73 returns page links without AXPress (cached), and they can't be pressed (suspected_noop). A
    * ready Chrome link always has AXPress, so one without it means: use the semantic read this time. */
-  private async axRead(): Promise<BrowserSnapshot | typeof NAVIGATING | undefined> {
+  private async axRead(probe = false): Promise<BrowserSnapshot | typeof NAVIGATING | undefined> {
+    // After a click, a full read of a long page (0.4–1.1 s on Wikipedia) mostly finds the old page while
+    // the new one loads. The window's AXWebArea comes within the first ~70 nodes of the walk: reading only
+    // those (~25 ms) says whether the old page is still drawn. Full read once it is not, or when unsure.
+    if (probe && this.page.url) {
+      const [head, tab] = await Promise.all([
+        cua.call<AxRead>("get_window_state", { pid: this.pid, window_id: this.windowId, include_screenshot: false, tree_format: "elements", max_elements: PROBE_ELEMENTS, timeout_ms: 1000 }),
+        cua.call<{ status: string; url?: string }>("get_browser_state", { ...this.tab }),
+      ]);
+      if (tab.status !== "ok") throw new CuaError("get_browser_state", tab);
+      const web = head.elements?.find((e) => e.role === "AXWebArea" && e.in_web_content);
+      if (web?.url && tab.url && pageKey(web.url) !== pageKey(tab.url) && pageKey(web.url) === pageKey(this.page.url)) return NAVIGATING;
+      // A just-drawn page's first links can lack AXPress for a moment; a full read now would be stale and
+      // fall back to a semantic read (1.5 s on Wikipedia). Poll the probe instead.
+      if (staleAx(head.elements)) return NAVIGATING;
+    }
     const [ax, tab] = await Promise.all([
       cua.call<AxRead>("get_window_state", { pid: this.pid, window_id: this.windowId, include_screenshot: false, tree_format: "elements", max_elements: 8000, timeout_ms: 4000 }),
       cua.call<{ status: string; url?: string }>("get_browser_state", { ...this.tab }),
@@ -290,8 +312,9 @@ export class BrowserSurface implements Surface {
       // Logarithm article). Any other page: another tab is selected; read ours by its id.
       return this.page.url && pageKey(web.url) === pageKey(this.page.url) ? NAVIGATING : undefined;
     }
-    if (ax.elements?.some((e) => e.in_web_content && !e.actions?.includes("AXPress") &&
-      (e.role === "AXLink" || (STALE_IF_UNPRESSABLE.has(e.role) && e.enabled !== false)))) return undefined;
+    // After a click, a stale read is a page still settling: poll again (read() falls back to the semantic
+    // read only when its budget runs out). Elsewhere, read by tab id this time.
+    if (staleAx(ax.elements)) return probe ? NAVIGATING : undefined;
     return axSnapshot(ax, tab.url);
   }
 
@@ -340,7 +363,7 @@ export class BrowserSurface implements Surface {
   }
 
   private async read(waitReady: boolean, beforeClick?: BrowserSnapshot): Promise<BrowserSnapshot> {
-    const snapshot = () => this.snapshot(waitReady);
+    const snapshot = () => this.snapshot(waitReady, !!beforeClick);
     const started = performance.now();
     let snap = await snapshot();
     if (!waitReady) return snap;
@@ -356,7 +379,9 @@ export class BrowserSurface implements Surface {
       if (remaining <= 0) return snap === NAVIGATING_SNAPSHOT ? this.semanticRead() : snap;
       await sleep(Math.min(backoff, remaining));
       snap = await snapshot();
-      backoff = Math.min(backoff * 2, 400);
+      // Polling a navigation is a ~25 ms probe (axRead): keep it frequent so the full read starts soon
+      // after the new page is drawn.
+      backoff = snap === NAVIGATING_SNAPSHOT ? 50 : Math.min(backoff * 2, 400);
     }
   }
 
@@ -928,6 +953,14 @@ let openTabTool: Promise<boolean> | undefined;
 function hasOpenTab(): Promise<boolean> {
   openTabTool ??= cua.listTools().then((names) => names.includes("browser_open_tab"));
   return openTabTool;
+}
+
+async function runningBrowserWithWindow(b: BrowserApp): Promise<number | undefined> {
+  const { apps } = await cua.call<{ apps: { bundle_id?: string; pid?: number; running?: boolean }[] }>("list_apps");
+  const procs = apps.filter((a) => a.bundle_id === b.bundleId && a.running && (a.pid ?? 0) > 0);
+  if (procs.length !== 1) return undefined;
+  const { windows } = await cua.call<{ windows: any[] }>("list_windows", { pid: procs[0]!.pid });
+  return windows.some((w) => w.layer === 0) ? procs[0]!.pid : undefined;
 }
 
 async function runningPid(b: BrowserApp): Promise<number | undefined> {

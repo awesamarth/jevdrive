@@ -191,7 +191,9 @@ export class NativeSurface implements Surface {
       // Cua can report an action as failed that did take effect (Finder's AXOpen returns -25205 and opens
       // the folder). What the window shows now decides, not the error code.
       const now = await this.observe();
-      if (before === undefined || unindexed(now.text) === unindexed(before)) return { ok: false, message: step?.message };
+      // Nothing changed: the action did not happen (Finder's AXOpen can also fail for real with -25205),
+      // so one fresh look and decision is safe (the loop retries once per run).
+      if (before === undefined || unindexed(now.text) === unindexed(before)) return { ok: false, message: step?.message, retryable: before !== undefined };
       return { ok: true, message: `Cua reported an error, but the window changed: ${step?.message ?? ""}`.slice(0, 300), obs: now };
     }
     return { ok: true, message: act.steps[0]?.message, obs: await this.settle(before, this.toObs(act.state)) };
