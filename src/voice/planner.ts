@@ -81,8 +81,8 @@ export interface PlannerIO {
 
 /** Brain calls on a growing transcript may overlap (each takes ~1.3 s; a clause the user just finished
  * waits for the next call to start, so overlapping cuts that wait). */
-const MAX_IN_FLIGHT = 2;
-const MIN_GAP_MS = 500;
+const MAX_IN_FLIGHT = Number(process.env.JEVDRIVE_VOICE_IN_FLIGHT ?? 2);
+const MIN_GAP_MS = Number(process.env.JEVDRIVE_VOICE_GAP_MS ?? 500);
 /** The user just started a new instruction ("... and then"): the one before it is finished. Plan at once,
  * past the gap and the cap: this is the moment a command becomes ready. Other moments still get calls. */
 const BOUNDARY = /(?:^|\s)(?:and|then|also|after that|next|phir|fir|aur|uske baad)$/i;
