@@ -16,6 +16,8 @@ import { configPath, jevdriveHome, readConfig, writeConfig } from "./config";
 import { createTypeSafeClient } from "./decide/client";
 import { JEV_MODEL } from "./decide/jev";
 import { sleep, which } from "./util/rt";
+import { checkOwnBrowser } from "./surface/browser";
+import { shutdown as closeCua } from "./driver/cua";
 
 const MIN_CUA = [0, 73, 7]; // the daemon version tested with the pinned @trycua/cua-driver SDK
 const INSTALL_CMD =
@@ -117,8 +119,9 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
     const startArgs = ["serve", ...(o.ownBrowser ? ["--grant", "existing-profile"] : [])];
     const start = async () => {
       // Through LaunchServices, so macOS attributes the grants to CuaDriver.app (as Cua's SDK does).
-      if (process.platform === "darwin" && existsSync("/Applications/CuaDriver.app")) {
-        run(["open", "-n", "-g", "-a", "CuaDriver", "--args", ...startArgs], { env: daemonEnv() });
+      const appName = existsSync(LOCAL_APP) ? "CuaDriverLocal" : existsSync("/Applications/CuaDriver.app") ? "CuaDriver" : undefined;
+      if (process.platform === "darwin" && appName) {
+        run(["open", "-n", "-g", "-a", appName, "--args", ...startArgs], { env: daemonEnv() });
       } else {
         spawn(c, startArgs, { stdio: "ignore", detached: true, env: daemonEnv() }).unref();
       }
@@ -139,6 +142,26 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
       record("Cua daemon", "would-change", `would start \`cua-driver ${startArgs.join(" ")}\``);
     } else {
       record("Cua daemon", (await start()) ? "changed" : "failed", `started \`cua-driver ${startArgs.join(" ")}\``);
+    }
+
+    // 3b. Your browser: attach once, the way a run does, so a blocked permission shows up now and not on
+    // the user's first task. macOS 27+ blocks reading the browser's profile folder until the user turns
+    // the browser on for Cua Driver (Privacy & Security); the daemon must then restart to pick it up.
+    if (o.ownBrowser && !o.dryRun && running()) {
+      say("\nChecking your browser. It may ask \"Allow remote debugging?\": click Allow.");
+      let check = await checkOwnBrowser();
+      if (!check.ok && check.needsUser && /profile folder/.test(check.message)) {
+        say(`\n${check.message}\n`);
+        if (process.platform === "darwin") run(["open", "x-apple.systempreferences:com.apple.preference.security?Privacy"]);
+        if (await ask(`Turned ${check.browser} on for Cua Driver? Restart the daemon and check again?`)) {
+          await closeCua();
+          run([c, "stop"]);
+          for (let i = 0; i < 40 && running(); i++) await sleep(250);
+          if (await start()) check = await checkOwnBrowser(check.browser);
+        }
+      }
+      await closeCua();
+      record("Your browser", check.ok ? "ok" : check.needsUser ? "failed" : "skipped", check.message.slice(0, 400));
     }
 
     // 4. API key -----------------------------------------------------------------------------
@@ -218,7 +241,6 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
     say("\nNext: restart your agents (ChatGPT desktop: quit and reopen; it reads Codex's MCP config) so they load jevdrive.");
     say("Try: jevdrive run \"Open the Bluetooth page\" --app \"System Settings\"");
     if (!o.ownBrowser) say("To let jevdrive use your own browser with its logins: jevdrive setup --own-browser");
-    else if (process.platform === "darwin") say("macOS 27+: the first run on your browser may show \"access was blocked\" for CuaDriver. Click Manage, turn your browser on, then run setup --own-browser again to restart the daemon.");
     return results;
   } finally {
     rl?.close();
@@ -231,8 +253,12 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
 
 // ---- pieces ------------------------------------------------------------------------------------
 
+/** jevdrive's Cua build, when installed: jevdrive's driver talks to its daemon (driver/cua.ts). */
+const LOCAL_APP = "/Applications/CuaDriverLocal.app";
+
 function findCua(): string | undefined {
   const candidates = [
+    existsSync(LOCAL_APP) ? `${LOCAL_APP}/Contents/MacOS/cua-driver-local` : undefined,
     which("cua-driver"),
     join(home, ".local", "bin", "cua-driver"),
     "/Applications/CuaDriver.app/Contents/MacOS/cua-driver",

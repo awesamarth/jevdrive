@@ -16,7 +16,7 @@ import { fingerprint, volatileShapes } from "./progress";
 import { describeSuccess, normalizeSuccess, successMatches, type SuccessCondition } from "./success";
 import { acquireAppLock, acquireRunLock } from "./lock";
 import { NativeSurface } from "../surface/native";
-import { BrowserSurface } from "../surface/browser";
+import { BrowserSurface, NeedsUserError } from "../surface/browser";
 import { PAGE_LOAD_BUDGET_MS, type BrowserMode, type Observation, type Surface, type SurfaceRef } from "../surface/types";
 import type { Candidate } from "../candidates/tree";
 import { resolveBrowser } from "../surface/browsers";
@@ -32,6 +32,7 @@ export type StopReason =
   | "no_progress" // actions stopped changing the window, or it cycled back to an earlier state
   | "step_budget"
   | "action_failed"
+  | "needs_user" // something only the user can do first (a macOS permission, a browser prompt); see error
   | "secret_entered" // caller-only continuation; do not read the current UI into a model
   | "stopped" // the caller asked to stop
   | "error";
@@ -379,7 +380,7 @@ async function drive(
 
   let claimedPid: number | undefined;
   const claim = async (pid: number) => {
-    if (!Number.isSafeInteger(pid) || pid < 1) throw new Error("could not prove the target app process");
+    if (!Number.isSafeInteger(pid) || pid < 1) throw new Error("could not identify the app's process (it may still be starting); try again");
     if (claimedPid === pid) return;
     if (claimedPid !== undefined) throw new Error("target app process changed during setup");
     release = await acquireAppLock(locksDir(), pid, r.run_id);
@@ -601,6 +602,7 @@ async function drive(
       return finish("error", "error", "the tab shows a page Cua's browser tools cannot read (a browser page such as a new tab or settings). " +
         "To work on a website, start a run with its url: it opens in a new tab.");
     }
+    if (e instanceof NeedsUserError) return finish("error", "needs_user", message);
     return finish("error", "error", message);
   }
 }
@@ -745,6 +747,8 @@ const NEXT: Record<StopReason, string> = {
   secret_entered: "Automation stopped for secret input. Check the field yourself and clear any sensitive content from the UI before starting a new run. This run cannot resume.",
   stopped: "The run was stopped on request. Call resume to continue.",
   error: "Something failed (see error). Fix it, then call resume.",
+  needs_user: "Only the user can fix this: tell them what `error` says, and start a new run_task once they have. Don't work around it with another app or browser mode; it fails the same way. " +
+    "If the task doesn't need the user's own logins, browser \"isolated\" (a fresh browser profile) works without this step.",
 };
 
 const FINAL_VIEW_LINES = 40;

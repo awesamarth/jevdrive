@@ -151,7 +151,7 @@ export class BrowserSurface implements Surface {
       const launchArgs = { bundle_id: app.bundleId };
       // launch_app costs ~550 ms even for a running browser. Running with a normal window: use its pid
       // (list_apps ~20 ms, as openApp does for native apps); otherwise launch (it also reopens a window).
-      pid = (await runningBrowserWithWindow(app)) ?? (await cua.call("launch_app", launchArgs)).pid;
+      pid = (await runningBrowserWithWindow(app)) ?? (await launchBrowser(app));
       await opts.claim?.(pid);
       if (opts.url && (await hasOpenTab())) {
         // jevdrive's Cua build opens the tab itself and says which one it is: no guessing, and the
@@ -904,10 +904,10 @@ async function attach(
         if (prep?.status !== "ok" && /background_unavailable|in front|foreground/i.test(JSON.stringify(prep?.refusal ?? prep))) {
           prep = await prepare({ delivery_mode: "foreground" });
         }
-        if (prep?.status !== "ok" && prep?.prepared !== true) throw new Error(mineRefusal(prep, browserName));
+        if (prep?.status !== "ok" && prep?.prepared !== true) throw new NeedsUserError(mineRefusal(prep, browserName));
         continue;
       }
-      if (payload?.refusal?.code && /consent|setup|grant/.test(payload.refusal.code)) throw new Error(mineRefusal(payload, browserName));
+      if (payload?.refusal?.code && /consent|setup|grant/.test(payload.refusal.code)) throw new NeedsUserError(mineRefusal(payload, browserName));
       // A just-opened window or tab can be refused or missing for a moment: three retries, backing off.
       if (i >= 3) {
         throw new Error(`could not bind the ${browserName} window after retries: ${(e instanceof Error ? e.message : String(e)).slice(0, 600)}`);
@@ -917,8 +917,11 @@ async function attach(
   }
 }
 
+/** A refusal only the user can clear (a macOS permission, a browser prompt): the agent should ask them, not work around it. */
+export class NeedsUserError extends Error {}
+
 /** Start the daemon through LaunchServices so macOS attributes its permissions to CuaDriver.app, not the terminal. */
-const START_DAEMON = "`jevdrive setup --own-browser` (it restarts the daemon as CuaDriver.app with a clean environment)";
+const START_DAEMON = "`jevdrive setup --own-browser` (it checks your browser and restarts the daemon)";
 
 function mineRefusal(p: any, name = "your browser"): string {
   const r = p?.refusal ?? {};
@@ -926,10 +929,9 @@ function mineRefusal(p: any, name = "your browser"): string {
   // browser only (no Full Disk Access).
   if (r.code === "browser_route_unavailable" && r.detail?.resource === "browser_profile") {
     return (
-      `could not attach to ${name}: macOS is blocking Cua Driver from reading ${name}'s profile folder. ` +
+      `could not attach to ${name}: macOS is blocking ${cua.DAEMON_APP_NAME} from reading ${name}'s profile folder. ` +
       `Allow it for ${name} only: open the "access was blocked" notification (Manage), or System Settings → Privacy & Security, ` +
-      `and turn on ${name} for CuaDriver. Then restart the daemon as CuaDriver.app: ${START_DAEMON}. ` +
-      `A daemon started from a terminal gets the terminal's permissions instead. (Cua: ${r.message ?? r.code})`
+      `and turn on ${name} for ${cua.DAEMON_APP_NAME}. Then restart the daemon: ${START_DAEMON}. (Cua: ${r.message ?? r.code})`
     ).slice(0, 900);
   }
   // Only Cua's explicit missing-grant reason: other refusals say "grant" too (macOS 27's Full Disk Access
@@ -953,6 +955,28 @@ let openTabTool: Promise<boolean> | undefined;
 function hasOpenTab(): Promise<boolean> {
   openTabTool ??= cua.listTools().then((names) => names.includes("browser_open_tab"));
   return openTabTool;
+}
+
+/** Setup check: can jevdrive attach to the user's own running browser? Opens no tab, changes no page. */
+export async function checkOwnBrowser(name?: string): Promise<{ ok: boolean; browser?: string; message: string; needsUser?: boolean }> {
+  const app = resolveBrowser(name) ?? (await frontmostRunningBrowser());
+  if (!app) return { ok: false, message: "no Chromium browser (Chrome, Brave, Edge, ...) is running; open yours, then re-run this check" };
+  const pid = await runningBrowserWithWindow(app);
+  if (!pid) return { ok: false, browser: app.name, message: `${app.name} has no open window; open one, then re-run this check` };
+  try {
+    await attach(pid, "mine", undefined, app.name, undefined, undefined, (tabs) => tabs[0]);
+    return { ok: true, browser: app.name, message: `jevdrive can use ${app.name}` };
+  } catch (e) {
+    return { ok: false, browser: app.name, message: e instanceof Error ? e.message : String(e), needsUser: e instanceof NeedsUserError };
+  }
+}
+
+async function launchBrowser(b: BrowserApp): Promise<number> {
+  const r = await cua.call<{ pid?: number }>("launch_app", { bundle_id: b.bundleId });
+  if (!Number.isSafeInteger(r?.pid) || r.pid! < 1) {
+    throw new Error(`${b.name} did not report a running process (it may still be starting); try again. (Cua: ${JSON.stringify(r).slice(0, 300)})`);
+  }
+  return r.pid!;
 }
 
 async function runningBrowserWithWindow(b: BrowserApp): Promise<number | undefined> {

@@ -19,6 +19,9 @@ export class CuaError extends Error {
 const LOCAL_APP = "/Applications/CuaDriverLocal.app";
 const LOCAL_SOCKET = join(homedir(), "Library/Caches/cua-driver-local/cua-driver-local.sock");
 
+/** The app macOS lists in Privacy & Security for the daemon jevdrive uses. */
+export const DAEMON_APP_NAME = existsSync(LOCAL_APP) && !process.env.JEVDRIVE_CUA_SOCKET ? "Cua Driver Local" : "CuaDriver";
+
 let driver: ReturnType<typeof CuaDriver.connect> | undefined;
 let traceT0: number | undefined;
 let session: Promise<string> | undefined;
