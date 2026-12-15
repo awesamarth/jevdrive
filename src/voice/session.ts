@@ -68,7 +68,8 @@ export class VoiceSession {
 
   /** Push-to-talk pressed: a new utterance. Work already running keeps running. */
   begin(): void {
-    this.utterance?.close();
+    // A request the user already finished keeps planning (its last command may still be on the way).
+    if (this.utterance && !this.utterance.heard) this.utterance.close();
     const id = ++this.utterances;
     this.t0 = performance.now();
     const entry: Entry = { said: "", commands: [] };

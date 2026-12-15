@@ -110,6 +110,11 @@ export class Utterance {
   private awaiting?: Call;
   readonly issued: Command[] = [];
   private closed = false;
+
+  /** The user let go: only planning of what they said is left. */
+  get heard(): boolean {
+    return this.finished;
+  }
   private resolveDone!: () => void;
   /** Resolves when the final transcript has been planned. */
   readonly done = new Promise<void>((r) => (this.resolveDone = r));
