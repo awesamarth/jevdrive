@@ -7,7 +7,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import * as cua from "../driver/cua";
 import { loadKeyIntoEnv } from "../config";
-import { requestStop, startRun, summarize, type RunHooks } from "../loop/run";
+import { requestStop, screenText, startRun, summarize, type RunHooks } from "../loop/run";
 import { BrowserSurface } from "../surface/browser";
 import { NativeSurface } from "../surface/native";
 import { CHROMIUM_BROWSERS, resolveBrowser } from "../surface/browsers";
@@ -84,6 +84,8 @@ export class VoiceSession {
       log: (e) => this.send(e as VoiceEvent),
     }, id);
     this.utterance = u;
+    // Planning of this request is over (nothing more will be issued for it): lets a UI stop its spinner.
+    void u.done.then(() => this.send({ type: "planned", utterance: id, commands: u.issued.length }));
     void this.refreshFront();
     this.send({ type: "listening", utterance: id });
   }
@@ -249,6 +251,18 @@ export class VoiceSession {
           .map((k) => ({ command: "cmd", "⌘": "cmd", control: "ctrl", option: "alt", opt: "alt", return: "enter", esc: "escape" } as Record<string, string>)[k] ?? k);
         if (keys.length > 1) await cua.call("hotkey", { pid, keys });
         else await cua.call("press_key", { pid, key: keys[0] });
+        return undefined;
+      }
+      case "ask": {
+        const surface = await this.surfaceFor();
+        const text = screenText(await surface.observe()).join("\n").slice(0, 8000);
+        const answer = await this.brain.stream(
+          "You answer the user's question about their screen out loud, in one or two short sentences, from the screen text below. " +
+            "Plain spoken words: no lists, no markdown. If the screen text doesn't answer it, say so briefly.",
+          `Question: ${cmd.question}\n\nScreen (${surface.appName}):\n${text}`,
+          () => {},
+        );
+        if (answer.trim()) this.send({ type: "say", id, text: answer.trim() });
         return undefined;
       }
       case "task": {

@@ -776,13 +776,21 @@ const NEXT: Record<StopReason, string> = {
 
 const FINAL_VIEW_LINES = 40;
 
-function finalView(o: Observation): string[] {
+/** What a window or page shows, as lines of text (title first). For answering questions about the screen. */
+export function screenText(o: Observation, lines = 150): string[] {
+  if (o.url === undefined) return finalView(o, lines);
+  // Pages: every named element in page order (links carry most of the text on many pages).
+  const named = [...o.text.matchAll(/^\s*- (\w+) "([^"]+)"/gm)].map((m) => `${m[1] === "link" ? "link: " : ""}${m[2]!.trim()}`);
+  return [`${o.title} (${o.url})`, ...dedupe(named)].slice(0, lines);
+}
+
+function finalView(o: Observation, lines = FINAL_VIEW_LINES): string[] {
   if (o.url !== undefined) {
     // Browser: the page and its visible headings / text (outline rows with a quoted name).
     const grab = (role: string) => [...o.text.matchAll(new RegExp(`^\\s*- ${role} "([^"]+)"`, "gm"))].map((m) => m[1]!.trim());
-    return [`${o.title} (${o.url})`, ...dedupe([...grab("heading"), ...grab("statictext"), ...grab("text")])].slice(0, FINAL_VIEW_LINES);
+    return [`${o.title} (${o.url})`, ...dedupe([...grab("heading"), ...grab("statictext"), ...grab("text")])].slice(0, lines);
   }
-  return [o.title, ...dedupe(visibleText(o.text).map((t) => t.trim()).filter(Boolean))].slice(0, FINAL_VIEW_LINES);
+  return [o.title, ...dedupe(visibleText(o.text).map((t) => t.trim()).filter(Boolean))].slice(0, lines);
 }
 
 const dedupe = (xs: string[]) => [...new Set(xs)];

@@ -14,6 +14,7 @@ export type Command =
   | { op: "task"; goal: string; app?: string; inputs?: { text: string; field?: string; submit?: boolean }[] }
   | { op: "keys"; keys: string }
   | { op: "say"; text: string }
+  | { op: "ask"; question: string }
   | { op: "stop" };
 
 export function systemPrompt(apps: string[], browsers: string[]): string {
@@ -24,7 +25,8 @@ Write one JSON object per line and nothing else (no prose, no code fences). Comm
 {"op":"url","url":"https://..."}  open a website in a new tab of the current browser. Add "browser":"<app>" when the user names a browser. Use the site's real address (youtube -> https://www.youtube.com).
 {"op":"task","goal":"<the end state>","inputs":[{"text":"<exact text to type>","submit":true}]}  clicks and typing inside the current app or tab, done by a fast UI agent that sees the window and stops as soon as the goal is reached. Write the goal as the end state the user asked for, no further: "search results for funny cat videos are showing", "the first video in the results is playing", "Bluetooth is turned on". Add "inputs" only when text has to be typed: the text is the user's own words (or text you write for them, like an email body); "submit": true presses Enter after it. Add "app" to work in a different app than the current one.
 {"op":"keys","keys":"cmd+t"}  press a key or shortcut in the current app ("escape", "cmd+w", "space").
-{"op":"say","text":"<one short sentence>"}  answer a question, or tell the user something they need to know. Not for acknowledging commands.
+{"op":"ask","question":"<the user's question>"}  a question about what is on screen ("what does this page say", "what's the top story", "how much is it"): after the commands before it finish, the current window is read and the answer is spoken.
+{"op":"say","text":"<one short sentence>"}  answer a question that doesn't need the screen, or tell the user something they need to know. Not for acknowledging commands.
 {"op":"stop"}  stop the running and pending work (the user says stop, cancel, or corrects themselves: "no, in Brave"). Then write the corrected commands.
 {"op":"draft","cmd":{...}}  the command the user is still in the middle of saying (see rules).
 
@@ -33,7 +35,7 @@ Rules:
 - While the user is still talking, end with at most one draft line for the instruction they are in the middle of, if you can already tell what it will be. Never act on a guess: drafts are not run.
 - Never repeat a command listed under "Already issued"; continue after them. If they already cover everything, write nothing (or only a draft).
 - Split the speech into the fewest commands that do it: "open chrome and go to youtube and search for cats" = app, url, task. Opening a site is a url command, not a task. One task can cover several clicks on the same screen.
-- Use "say" for questions about the screen or the world; keep answers to one sentence. Do not narrate what you are doing.
+- Questions about the screen are "ask"; other questions are "say", in one sentence. Do not narrate what you are doing.
 - Only do what the user asked. Nothing that sends, posts, buys, deletes or pays unless they clearly said so.
 - Speech recognition mishears names: map them to the closest app in the list ("google crow" -> Google Chrome).
 
@@ -41,7 +43,7 @@ Apps on this Mac: ${apps.join(", ")}
 Browsers the UI agent can work inside: ${browsers.join(", ") || "(none running yet)"}`;
 }
 
-const OPS = new Set(["app", "url", "task", "keys", "say", "stop"]);
+const OPS = new Set(["app", "url", "task", "keys", "say", "ask", "stop"]);
 
 /** One command (or draft) from one line of the brain's output; undefined for anything else. */
 export function parseLine(line: string): { cmd: Command; draft: boolean } | undefined {
@@ -62,6 +64,7 @@ export function parseLine(line: string): { cmd: Command; draft: boolean } | unde
   }
   if (c.op === "keys" && typeof c.keys !== "string") return undefined;
   if (c.op === "say" && typeof c.text !== "string") return undefined;
+  if (c.op === "ask" && typeof c.question !== "string") return undefined;
   return { cmd: c as Command, draft };
 }
 

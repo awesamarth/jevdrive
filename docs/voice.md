@@ -66,4 +66,5 @@ Out (every event has `t`, ms since the request began):
 | `step` | what the last action did |
 | `say` | something to say out loud |
 | `idle` | no work left |
+| `planned` | everything said in a request has been planned (`commands`: how many) |
 | `plan`, `plan_call`, `error` | timings and problems |
