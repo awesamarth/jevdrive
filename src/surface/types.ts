@@ -60,7 +60,11 @@ export interface Surface {
   clickAt?(x: number, y: number, captureId: string): Promise<ActOutcome>;
   alive(): Promise<boolean>;
   ref(): SurfaceRef;
+  /** Where an option's element is on screen (points, top-left origin), when the latest read knows. */
+  frameOf?(c: Candidate): Frame | undefined;
 }
+
+export interface Frame { x: number; y: number; w: number; h: number }
 
 /**
  * How long a page may keep loading (changing by itself) before we act on it anyway: bounds both a

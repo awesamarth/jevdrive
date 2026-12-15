@@ -14,7 +14,7 @@ import * as cua from "../driver/cua";
 import { sleep, write } from "../util/rt";
 import { CuaError } from "../driver/cua";
 import { parseTree, type Candidate } from "../candidates/tree";
-import { PAGE_LOAD_BUDGET_MS, SCROLL_OPTIONS, type ActOutcome, type BrowserMode, type Observation, type Surface, type SurfaceRef } from "./types";
+import { PAGE_LOAD_BUDGET_MS, SCROLL_OPTIONS, type ActOutcome, type BrowserMode, type Frame, type Observation, type Surface, type SurfaceRef } from "./types";
 import { CHROMIUM_BROWSERS, frontmostRunningBrowser, resolveBrowser, type BrowserApp } from "./browsers";
 import { clickViewChanged, usableBrowserSnapshot, wholePageVisible, type BrowserSnapshot } from "./browser-readiness";
 import { axSnapshot, WHOLE_PAGE, type AxRead } from "./browser-ax";
@@ -577,6 +577,15 @@ export class BrowserSurface implements Surface {
       await this.clickRef(ref);
     }
     return { ok: true, obs: await this.observeAfterClick() };
+  }
+
+  frameOf(c: Candidate): Frame | undefined {
+    if (c.kind === "type") {
+      const want = c.label.toLowerCase();
+      return this.refs.find((r) => r.actions?.includes("type") && (clean(r.name ?? "") || "(unnamed)").toLowerCase() === want)?.frame;
+    }
+    const ref = this.current.get(c.id)?.ref ?? c.ref;
+    return ref ? this.refs.find((r) => r.ref === ref)?.frame : undefined;
   }
 
   /** A watch read still in flight when Jev decided becomes the window's latest AX read; use it. */

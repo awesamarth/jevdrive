@@ -1,0 +1,364 @@
+// A voice session: speech in, work done while the user talks. Commands from the planner run one after
+// another (each builds on the last: open the browser, then the site, then search). The UI gets an event
+// for every command and step, including where each click lands, so its cursor can fly there.
+//
+// Voice is attended: the window being worked on comes to the front (the user watches it happen).
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import * as cua from "../driver/cua";
+import { loadKeyIntoEnv } from "../config";
+import { requestStop, startRun, summarize, type RunHooks } from "../loop/run";
+import { BrowserSurface } from "../surface/browser";
+import { NativeSurface } from "../surface/native";
+import { CHROMIUM_BROWSERS, resolveBrowser } from "../surface/browsers";
+import type { Surface } from "../surface/types";
+import { makeBrain, type Brain } from "./brain";
+import { systemPrompt, Utterance, type Command } from "./planner";
+
+const run = promisify(execFile);
+
+/** Testing: browser work goes to a fresh Cua-launched Chrome profile instead of the user's own browser. */
+const ISOLATED = process.env.JEVDRIVE_VOICE_BROWSER === "isolated";
+
+export type VoiceEvent = Record<string, unknown> & { type: string };
+
+interface App { name: string; bundle_id?: string; pid?: number; running?: boolean; active?: boolean }
+
+interface Entry { said: string; commands: { cmd: Command; status: string; note?: string }[] }
+
+export class VoiceSession {
+  private brain: Brain;
+  private apps: App[] = [];
+  private system = "";
+  /** Where tasks run: the app (and browser tab) the last command worked in. */
+  private target?: { app: string; surface?: Surface };
+  private front?: { app: string; title?: string };
+  private queue: { cmd: Command; entry: Entry["commands"][number]; id: number }[] = [];
+  private busy = false;
+  private current?: { id: number; runId?: string; stopped?: boolean };
+  private utterance?: Utterance;
+  private utterances = 0;
+  private commands = 0;
+  private history: Entry[] = [];
+  private lastResult?: string;
+  private t0 = performance.now();
+  private followUps = 0;
+
+  constructor(private readonly emit: (e: VoiceEvent) => void, brain?: Brain) {
+    loadKeyIntoEnv();
+    this.brain = brain ?? makeBrain();
+  }
+
+  private send(e: VoiceEvent): void {
+    this.emit({ ...e, t: Math.round(performance.now() - this.t0) });
+  }
+
+  /** Warm everything a first command needs: Cua session, app list, brain connection. */
+  async start(): Promise<void> {
+    const { apps } = await cua.call<{ apps: App[] }>("list_apps");
+    this.apps = apps.filter((a) => a.name);
+    const names = [...new Set(this.apps.map((a) => a.name))].sort((a, b) => a.localeCompare(b));
+    const browsers = CHROMIUM_BROWSERS.filter((b) => this.apps.some((a) => a.bundle_id === b.bundleId)).map((b) => b.name);
+    this.system = systemPrompt(names, browsers);
+    await this.refreshFront();
+    this.send({ type: "ready", brain: this.brain.label, apps: names.length });
+  }
+
+  // ---- speech in ----------------------------------------------------------------------------
+
+  /** Push-to-talk pressed: a new utterance. Work already running keeps running. */
+  begin(): void {
+    this.utterance?.close();
+    const id = ++this.utterances;
+    this.t0 = performance.now();
+    const entry: Entry = { said: "", commands: [] };
+    this.history.push(entry);
+    if (this.history.length > 6) this.history.shift();
+    this.followUps = 0;
+    const u = new Utterance({
+      brain: this.brain,
+      system: () => this.system,
+      context: () => this.context(),
+      issue: (cmd) => this.issue(cmd, entry),
+      log: (e) => this.send(e as VoiceEvent),
+    }, id);
+    this.utterance = u;
+    void this.refreshFront();
+    this.send({ type: "listening", utterance: id });
+  }
+
+  partial(text: string): void {
+    if (!this.utterance) this.begin();
+    this.history.at(-1)!.said = text;
+    this.utterance!.partial(text);
+  }
+
+  final(text?: string): void {
+    if (!this.utterance) this.begin();
+    if (text !== undefined) this.history.at(-1)!.said = text;
+    this.send({ type: "heard", text: this.history.at(-1)!.said });
+    this.utterance!.final(text);
+  }
+
+  /** Typed request: the whole text at once. */
+  text(text: string): void {
+    this.begin();
+    this.final(text);
+  }
+
+  /** Stop everything: running work, the queue, planning (double Escape). */
+  cancel(): void {
+    this.utterance?.close();
+    this.stopWork();
+    this.send({ type: "cancelled" });
+  }
+
+  get idle(): boolean {
+    return !this.busy && this.queue.length === 0;
+  }
+
+  /** Resolves when the current utterance is planned and all its work has finished. */
+  async settled(): Promise<void> {
+    await this.utterance?.done;
+    while (!this.idle) await new Promise((r) => setTimeout(r, 50));
+  }
+
+  async close(): Promise<void> {
+    this.cancel();
+    await cua.shutdown();
+  }
+
+  // ---- commands -------------------------------------------------------------------------------
+
+  private issue(cmd: Command, entry: Entry): void {
+    const id = ++this.commands;
+    this.send({ type: "command", id, cmd });
+    if (cmd.op === "stop") {
+      this.stopWork();
+      entry.commands.push({ cmd, status: "done" });
+      return;
+    }
+    if (cmd.op === "say") {
+      // Spoken at once, not queued behind clicks.
+      this.send({ type: "say", id, text: cmd.text });
+      entry.commands.push({ cmd, status: "done" });
+      return;
+    }
+    const item = { cmd, entry: { cmd, status: "queued" }, id };
+    entry.commands.push(item.entry);
+    this.queue.push(item);
+    void this.pump();
+  }
+
+  private stopWork(): void {
+    for (const q of this.queue) q.entry.status = "cancelled";
+    this.queue = [];
+    if (this.current) {
+      this.current.stopped = true;
+      if (this.current.runId) void requestStop(this.current.runId).catch(() => {});
+    }
+  }
+
+  private async pump(): Promise<void> {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      while (this.queue.length) {
+        const item = this.queue.shift()!;
+        this.current = { id: item.id };
+        item.entry.status = "running";
+        const started = performance.now();
+        this.send({ type: "start", id: item.id, cmd: item.cmd });
+        let ok = true;
+        let note: string | undefined;
+        try {
+          note = await this.execute(item.cmd, item.id);
+        } catch (e) {
+          ok = false;
+          note = e instanceof Error ? e.message : String(e);
+        }
+        if (this.current.stopped) { item.entry.status = "stopped"; this.send({ type: "done", id: item.id, status: "stopped", ms: Math.round(performance.now() - started) }); continue; }
+        const failed = !ok || note?.startsWith("FAILED:");
+        if (failed) note = note?.replace(/^FAILED:/, "");
+        item.entry.status = failed ? "failed" : "done";
+        item.entry.note = note;
+        this.send({ type: "done", id: item.id, status: failed ? "failed" : "done", ms: Math.round(performance.now() - started), ...(note ? { note } : {}) });
+        if (failed) {
+          // Later commands built on this one: drop them, and let the brain decide what to do or say.
+          for (const q of this.queue) q.entry.status = "cancelled";
+          this.queue = [];
+          this.followUp(item.cmd, note ?? "failed");
+        }
+        void this.refreshFront();
+      }
+    } finally {
+      this.current = undefined;
+      this.busy = false;
+      this.send({ type: "idle" });
+    }
+  }
+
+  /** Runs one command. Returns a short note for the brain; a note starting "FAILED:" marks a failure. */
+  private async execute(cmd: Command, id: number): Promise<string | undefined> {
+    switch (cmd.op) {
+      case "app": {
+        const app = this.appNamed(cmd.name);
+        if (!app) return `FAILED:there is no app called ${JSON.stringify(cmd.name)} on this Mac`;
+        if (ISOLATED && resolveBrowser(app.name)) { this.target = { app: app.name }; return "(test mode: the isolated browser stands in)"; }
+        await run("open", ["-a", app.name]);
+        this.target = { app: app.name };
+        return undefined;
+      }
+      case "url": {
+        if (ISOLATED) {
+          const cur = this.target?.surface;
+          if (cur instanceof BrowserSurface && cur.mode === "isolated" && (await cur.alive())) await cur.navigate(cmd.url);
+          else this.target = { app: "Google Chrome", surface: await BrowserSurface.open("isolated", { url: cmd.url }) };
+          await this.toFront(this.target!.surface!);
+          return undefined;
+        }
+        const browser = this.browserFor(cmd.browser);
+        if (!browser) {
+          await run("open", [cmd.url]);
+          this.target = undefined;
+          return "opened in the default browser";
+        }
+        const chromium = resolveBrowser(browser);
+        if (!chromium) {
+          await run("open", ["-a", browser, cmd.url]);
+          this.target = { app: browser };
+          return undefined;
+        }
+        try {
+          const s = await BrowserSurface.open("mine", { url: cmd.url, browser: chromium.name });
+          this.target = { app: chromium.name, surface: s };
+          await this.toFront(s);
+          return undefined;
+        } catch (e) {
+          // Show the page anyway; clicking inside it needs the browser's permission first.
+          await run("open", ["-a", chromium.name, cmd.url]);
+          this.target = { app: chromium.name };
+          return `opened, but can't work inside ${chromium.name}: ${e instanceof Error ? e.message : String(e)}`;
+        }
+      }
+      case "keys": {
+        const pid = await this.targetPid();
+        if (!pid) return "FAILED:no app to send keys to";
+        const keys = cmd.keys.toLowerCase().split("+").map((k) => k.trim()).filter(Boolean)
+          .map((k) => ({ command: "cmd", "⌘": "cmd", control: "ctrl", option: "alt", opt: "alt", return: "enter", esc: "escape" } as Record<string, string>)[k] ?? k);
+        if (keys.length > 1) await cua.call("hotkey", { pid, keys });
+        else await cua.call("press_key", { pid, key: keys[0] });
+        return undefined;
+      }
+      case "task": {
+        const surface = await this.surfaceFor(cmd.app);
+        await this.toFront(surface);
+        const hooks: RunHooks = {
+          onStart: (runId) => { if (this.current) this.current.runId = runId; if (this.current?.stopped) void requestStop(runId).catch(() => {}); },
+          onAction: (a) => this.send({ type: "point", id, label: a.label, kind: a.kind, ...(a.frame ? { frame: a.frame } : {}) }),
+          onStep: (s) => this.send({ type: "step", id, text: s.text }),
+        };
+        const r = await startRun({ goal: cmd.goal, app: surface.appName, inputs: cmd.inputs, options: { maxSteps: 15 } }, { surface, hooks })
+          .then(summarize);
+        this.lastResult = `task ${JSON.stringify(cmd.goal)}: ${r.status}${r.reason ? ` (${r.reason})` : ""}${r.error ? `: ${r.error}` : ""}. ` +
+          `Screen now: ${(r.final_view ?? []).slice(0, 12).join(" | ").slice(0, 1200)}`;
+        // Attended: the user sees the result. Jev unsure whether to stop after progress is not a failure.
+        if (r.status === "done" || r.status === "unverified" || (r.reason === "completion_uncertain" && r.steps_taken.length > 0)) return undefined;
+        if (r.status === "stopped") return "stopped";
+        return `FAILED:${r.reason ?? r.status}${r.error ? `: ${r.error}` : ""}`;
+      }
+    }
+    return undefined;
+  }
+
+  /** After a failure: one brain call (no new speech) to try another way or tell the user. */
+  private followUp(cmd: Command, why: string): void {
+    if (this.followUps >= 1) {
+      this.send({ type: "say", text: `I couldn't finish that: ${why.split(/[.:]/)[0]}.` });
+      return;
+    }
+    this.followUps++;
+    const entry = this.history.at(-1)!;
+    const u = new Utterance({
+      brain: this.brain,
+      system: () => this.system,
+      context: async () => `${await this.context()}\n\nThe last command failed: ${JSON.stringify(cmd)}: ${why}.\nNo new speech. Either issue commands that get the user's request done another way, or say in one sentence what went wrong and what they can do. Don't retry the same thing.`,
+      issue: (c) => this.issue(c, entry),
+      log: (e) => this.send(e as VoiceEvent),
+    }, this.utterances);
+    u.final(entry.said);
+  }
+
+  // ---- where work happens -------------------------------------------------------------------
+
+  private appNamed(name: string): App | undefined {
+    const k = name.trim().toLowerCase();
+    const b = resolveBrowser(name);
+    return this.apps.find((a) => (b && a.bundle_id === b.bundleId) || a.name.toLowerCase() === k || a.bundle_id?.toLowerCase() === k)
+      ?? this.apps.find((a) => a.name.toLowerCase().replace(/\.app$/, "").includes(k) || k.includes(a.name.toLowerCase()));
+  }
+
+  /** The browser a url opens in: the one named, else the one we're in, else the frontmost, else the default. */
+  private browserFor(named?: string): string | undefined {
+    if (named) return this.appNamed(named)?.name ?? named;
+    const isBrowser = (n?: string) => !!n && (!!resolveBrowser(n) || /^(Safari|Firefox|Arc|Zen)/i.test(n));
+    if (isBrowser(this.target?.app)) return this.target!.app;
+    if (isBrowser(this.front?.app)) return this.front!.app;
+    return CHROMIUM_BROWSERS.find((b) => this.apps.some((a) => a.bundle_id === b.bundleId && a.running))?.name;
+  }
+
+  private async surfaceFor(app?: string): Promise<Surface> {
+    const want = app ? this.appNamed(app)?.name ?? app : this.target?.app ?? this.front?.app;
+    if (!want) throw new Error("no app to work in");
+    const t = this.target;
+    if (t?.surface && t.app === want && (await t.surface.alive())) return t.surface;
+    const chromium = resolveBrowser(want);
+    if (ISOLATED && chromium) {
+      if (t?.surface instanceof BrowserSurface && (await t.surface.alive())) return t.surface;
+      this.target = { app: chromium.name, surface: await BrowserSurface.open("isolated", { url: "about:blank" }) };
+      return this.target.surface!;
+    }
+    // The tab the user is looking at in their own browser (voice: they mean the page in front of them).
+    const surface: Surface = chromium ? await BrowserSurface.open("mine", { browser: chromium.name }) : await NativeSurface.open(want);
+    this.target = { app: want, surface };
+    return surface;
+  }
+
+  private async toFront(s: Surface): Promise<void> {
+    const ref = s.ref();
+    await cua.call("bring_to_front", { pid: ref.pid, window_id: ref.window_id }).catch(() => {});
+  }
+
+  private async targetPid(): Promise<number | undefined> {
+    if (this.target?.surface) return this.target.surface.pid;
+    const name = this.target?.app ?? this.front?.app;
+    const { apps } = await cua.call<{ apps: App[] }>("list_apps");
+    return apps.find((a) => a.running && a.name === name)?.pid;
+  }
+
+  private async refreshFront(): Promise<void> {
+    try {
+      const { windows } = await cua.call<{ windows: any[] }>("list_windows", {});
+      const w = windows.filter((x) => x.layer === 0 && x.is_on_screen && x.on_current_space !== false)
+        .sort((a, b) => (b.z_index ?? -1) - (a.z_index ?? -1))[0];
+      if (w) this.front = { app: w.app_name, title: w.title };
+    } catch {}
+  }
+
+  private async context(): Promise<string> {
+    const lines: string[] = [];
+    if (this.front) lines.push(`Front window: ${this.front.app}${this.front.title ? ` - ${JSON.stringify(this.front.title.slice(0, 120))}` : ""}`);
+    const s = this.target?.surface?.ref();
+    if (s?.kind === "browser") lines.push(`Working in: ${s.browser}, tab ${JSON.stringify(s.title.slice(0, 120))}${s.url ? ` (${s.url})` : ""}`);
+    else if (this.target) lines.push(`Working in: ${this.target.app}`);
+    const earlier = this.history.slice(0, -1).filter((e) => e.said);
+    if (earlier.length) {
+      lines.push("Earlier requests (oldest first):");
+      for (const e of earlier) lines.push(`- ${JSON.stringify(e.said)} -> ${e.commands.map((c) => `${JSON.stringify(c.cmd)} [${c.status}${c.note ? `: ${c.note.slice(0, 160)}` : ""}]`).join(", ") || "nothing"}`);
+    }
+    const cur = this.history.at(-1)?.commands.filter((c) => c.status !== "done" && c.status !== "queued");
+    if (cur?.length) lines.push(`Status of this request's commands: ${cur.map((c) => `${JSON.stringify(c.cmd)} [${c.status}${c.note ? `: ${c.note.slice(0, 160)}` : ""}]`).join(", ")}`);
+    if (this.lastResult) lines.push(`Last task result: ${this.lastResult}`);
+    return lines.join("\n");
+  }
+}

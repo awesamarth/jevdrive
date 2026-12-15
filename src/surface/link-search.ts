@@ -62,6 +62,8 @@ export interface PageLinkRef {
   url?: string;
   /** A field's current text (semantic reads). */
   value?: string | null;
+  /** AX reads only: on-screen frame (points, top-left origin). */
+  frame?: { x: number; y: number; w: number; h: number };
 }
 
 export const NEAR_VIEWPORT = new Set(["in_viewport", "near_viewport"]);

@@ -17,7 +17,7 @@ import { describeSuccess, normalizeSuccess, successMatches, type SuccessConditio
 import { acquireAppLock, acquireRunLock } from "./lock";
 import { NativeSurface } from "../surface/native";
 import { BrowserSurface, NeedsUserError } from "../surface/browser";
-import { PAGE_LOAD_BUDGET_MS, type BrowserMode, type Observation, type Surface, type SurfaceRef } from "../surface/types";
+import { PAGE_LOAD_BUDGET_MS, type BrowserMode, type Frame, type Observation, type Surface, type SurfaceRef } from "../surface/types";
 import type { Candidate } from "../candidates/tree";
 import { resolveBrowser } from "../surface/browsers";
 import { shortRole, visibleText } from "../candidates/tree";
@@ -200,6 +200,22 @@ export interface RunInput {
 
 const MAX_INPUTS = 10;
 
+/** Live progress for an in-process caller (the voice session). Optional; nothing changes without it. */
+export interface RunHooks {
+  /** The run exists (its id works with requestStop from here on). */
+  onStart?(runId: string): void;
+  /** Right before an action: what it is and, when the latest read knows, where (screen points, top-left origin). */
+  onAction?(info: { step: number; kind: Candidate["kind"]; label: string; frame?: Frame }): void;
+  /** After each step, what was done, in the words sent to Jev. */
+  onStep?(info: { step: number; text: string }): void;
+}
+
+/** In-process extras: run on a surface the caller already holds (a tab it opened), and live progress. */
+export interface RunExtras {
+  surface?: Surface;
+  hooks?: RunHooks;
+}
+
 /**
  * Typing options from the caller's unused inputs, for the fields visible now. Jev only chooses
  * where (and whether to press Enter); the text is always the caller's, typed at most once.
@@ -244,7 +260,7 @@ function namedInput(r: RunRecord, obs: Observation): Candidate | undefined {
   return undefined;
 }
 
-export async function startRun(input: StartInput): Promise<RunRecord> {
+export async function startRun(input: StartInput, extras: RunExtras = {}): Promise<RunRecord> {
   const browserMode: BrowserMode | undefined =
     input.browser ?? (input.url ? "isolated" : resolveBrowser(input.app) ? "mine" : undefined);
   if (!browserMode && !input.app) throw new Error("give an app (native runs) or a url / browser mode (browser runs)");
@@ -278,11 +294,13 @@ export async function startRun(input: StartInput): Promise<RunRecord> {
   const releaseRun = await acquireRunLock(locksDir(), runId);
   try {
     await save(r);
+    try { extras.hooks?.onStart?.(runId); } catch {}
     return await drive(r, async (claim) =>
-      browserMode
+      extras.surface ? extras.surface
+      : browserMode
         ? BrowserSurface.open(browserMode, { url: input.url, windowTitle: input.window, browser: input.app, claim })
         : NativeSurface.open(input.app!, input.window),
-    );
+    undefined, extras.hooks);
   } finally { await releaseRun(); }
 }
 
@@ -365,6 +383,7 @@ async function drive(
   r: RunRecord,
   open: (claim: (pid: number) => Promise<void>) => Promise<Surface>,
   prepare?: (surface: Surface) => Promise<"stopped" | "secret_entered" | void>,
+  hooks?: RunHooks,
 ): Promise<RunRecord> {
   const started = performance.now();
   const log = (obj: unknown) => appendFile(join(r.run_dir, "steps.jsonl"), JSON.stringify(obj) + "\n");
@@ -534,6 +553,9 @@ async function drive(
       }
 
       const cand = byId.get(d.choice)!;
+      if (hooks?.onAction) {
+        try { hooks.onAction({ step, kind: cand.kind, label: cand.label, frame: surface.frameOf?.(cand) }); } catch {}
+      }
       t = performance.now();
       const act = await surface.act(cand);
       const cuaMs = performance.now() - t;
@@ -586,6 +608,7 @@ async function drive(
         cand.kind !== "scroll_down" && cand.kind !== "scroll_up" && cand.kind !== "wait"
         ? " (the page was still loading and changing by itself, so it is unclear whether this took effect)" : "";
       r.history.push(`${verb}${entry.changed ? transition + unsure : unchanged}`);
+      try { hooks?.onStep?.({ step, text: r.history.at(-1)! }); } catch {}
       await record();
 
       // No progress: two no-op actions in a row, or the window returned to a state seen in the last 4 steps.

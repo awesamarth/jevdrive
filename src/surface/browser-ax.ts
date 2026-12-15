@@ -85,7 +85,7 @@ export function axSnapshot(read: AxRead, url?: string): BrowserSnapshot {
     const name = nameOf(e);
     if (role && (e.actions?.includes("AXPress") || TEXT_ROLES.has(e.role))) {
       const actions = [...(e.actions?.includes("AXPress") || role === "link" ? ["click"] : []), ...(TEXT_ROLES.has(e.role) ? ["type"] : [])];
-      refs.push({ ref: e.element_token, name: name || null, role, actions, visibility: vis, states: { disabled: e.enabled === false }, ...(e.url ? { url: e.url } : {}) });
+      refs.push({ ref: e.element_token, name: name || null, role, actions, visibility: vis, states: { disabled: e.enabled === false }, ...(e.url ? { url: e.url } : {}), ...(e.frame ? { frame: e.frame } : {}) });
     } else if (e.role === "AXHeading" || e.role === "AXStaticText") {
       content.push({ ref: e.element_token, role: e.role === "AXHeading" ? "heading" : "statictext", name: name || e.value, visibility: vis });
     }

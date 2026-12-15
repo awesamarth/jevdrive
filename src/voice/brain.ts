@@ -1,0 +1,157 @@
+// The voice session's "brain": any chat model, streamed, so each finished line can be acted on at once.
+//
+// Providers:
+//   openai     Responses API. Auth: an API key, or the user's ChatGPT plan (Sign in with ChatGPT, see signin.ts).
+//   compatible Any OpenAI-compatible /chat/completions endpoint (OpenRouter, Gemini, Groq, Ollama, LM Studio, ...).
+//   anthropic  Messages API with an API key.
+// Config: ~/.jevdrive/config.json `voice.brain` (see BrainConfig); env JEVDRIVE_BRAIN_* overrides.
+import { execFileSync } from "node:child_process";
+import { readConfig } from "../config";
+import { chatgptToken } from "./signin";
+
+export interface BrainConfig {
+  provider?: "openai" | "compatible" | "anthropic";
+  model?: string;
+  /** compatible: e.g. https://openrouter.ai/api/v1 ; openai/anthropic: override the default endpoint. */
+  base_url?: string;
+  api_key?: string;
+  /** A shell command that prints the key (password managers, `pi auth print-bearer-token ...`). */
+  api_key_cmd?: string;
+  /** openai: reasoning effort (default "low": fastest that every OpenAI model accepts). */
+  effort?: string;
+}
+
+export interface Brain {
+  readonly label: string;
+  /** Stream one reply; `onText` gets each delta. Resolves with the whole text. */
+  stream(system: string, user: string, onText: (delta: string) => void, signal?: AbortSignal): Promise<string>;
+}
+
+export function brainConfig(): BrainConfig {
+  const c: BrainConfig = { ...((readConfig() as any).voice?.brain ?? {}) };
+  const env = process.env;
+  if (env.JEVDRIVE_BRAIN_PROVIDER) c.provider = env.JEVDRIVE_BRAIN_PROVIDER as BrainConfig["provider"];
+  if (env.JEVDRIVE_BRAIN_MODEL) c.model = env.JEVDRIVE_BRAIN_MODEL;
+  if (env.JEVDRIVE_BRAIN_BASE_URL) c.base_url = env.JEVDRIVE_BRAIN_BASE_URL;
+  if (env.JEVDRIVE_BRAIN_API_KEY) c.api_key = env.JEVDRIVE_BRAIN_API_KEY;
+  if (env.JEVDRIVE_BRAIN_API_KEY_CMD) c.api_key_cmd = env.JEVDRIVE_BRAIN_API_KEY_CMD;
+  if (env.JEVDRIVE_BRAIN_EFFORT) c.effort = env.JEVDRIVE_BRAIN_EFFORT;
+  return c;
+}
+
+const DEFAULT_MODEL = { openai: "gpt-6.1-terra", compatible: "", anthropic: "claude-haiku-5-5" } as const;
+
+export function makeBrain(c: BrainConfig = brainConfig()): Brain {
+  const provider = c.provider ?? "openai";
+  const model = c.model || DEFAULT_MODEL[provider];
+  if (!model) throw new Error(`voice brain: set a model for provider "${provider}"`);
+  // A key command is re-run when its key may have expired (OAuth tokens last about an hour).
+  let cached: { key: string; at: number } | undefined;
+  const key = async (): Promise<string> => {
+    if (c.api_key) return c.api_key;
+    if (c.api_key_cmd) {
+      if (cached && Date.now() - cached.at < 10 * 60_000) return cached.key;
+      const k = execFileSync("/bin/sh", ["-c", c.api_key_cmd], { encoding: "utf8", timeout: 20_000 }).trim();
+      if (!k) throw new Error("voice brain: api_key_cmd printed nothing");
+      cached = { key: k, at: Date.now() };
+      return k;
+    }
+    if (provider === "openai") {
+      if (process.env.OPENAI_API_KEY) return process.env.OPENAI_API_KEY;
+      const t = await chatgptToken();
+      if (t) return t;
+      throw new Error("voice brain: sign in with ChatGPT (`jevdrive voice login`) or set an API key");
+    }
+    if (provider === "anthropic" && process.env.ANTHROPIC_API_KEY) return process.env.ANTHROPIC_API_KEY;
+    if (provider === "compatible") return ""; // local servers (Ollama) need none
+    throw new Error(`voice brain: no API key for ${provider}`);
+  };
+  const label = `${provider}/${model}`;
+  if (provider === "anthropic") return { label, stream: (s, u, on, sig) => anthropic(c, model, key, s, u, on, sig) };
+  if (provider === "compatible") return { label, stream: (s, u, on, sig) => compatible(c, model, key, s, u, on, sig) };
+  return { label, stream: (s, u, on, sig) => openai(c, model, key, s, u, on, sig) };
+}
+
+type Key = () => Promise<string>;
+
+/** Server-sent events: calls `onEvent` with each `data:` payload. */
+async function sse(res: Response, onEvent: (data: string) => void): Promise<void> {
+  if (!res.ok || !res.body) throw new Error(`voice brain: HTTP ${res.status}: ${(await res.text()).slice(0, 400)}`);
+  const dec = new TextDecoder();
+  let buf = "";
+  for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+    buf += dec.decode(chunk, { stream: true });
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, i).replace(/\r$/, "");
+      buf = buf.slice(i + 1);
+      if (line.startsWith("data:")) onEvent(line.slice(5).trimStart());
+    }
+  }
+}
+
+async function openai(c: BrainConfig, model: string, key: Key, system: string, user: string, on: (d: string) => void, signal?: AbortSignal) {
+  let out = "";
+  let failed: string | undefined;
+  const res = await fetch(`${c.base_url ?? "https://api.openai.com/v1"}/responses`, {
+    method: "POST",
+    signal,
+    redirect: "error",
+    headers: { authorization: `Bearer ${await key()}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      model,
+      instructions: system,
+      input: [{ role: "user", content: [{ type: "input_text", text: user }] }],
+      stream: true,
+      store: false,
+      reasoning: { effort: c.effort ?? "low" },
+    }),
+  });
+  await sse(res, (data) => {
+    if (data === "[DONE]") return;
+    const ev = JSON.parse(data);
+    if (ev.type === "response.output_text.delta") { out += ev.delta; on(ev.delta); }
+    else if (ev.type === "error" || ev.type === "response.failed") failed = JSON.stringify(ev.error ?? ev.response?.error ?? ev).slice(0, 400);
+  });
+  if (failed && !out) throw new Error(`voice brain: ${failed}`);
+  return out;
+}
+
+async function compatible(c: BrainConfig, model: string, key: Key, system: string, user: string, on: (d: string) => void, signal?: AbortSignal) {
+  if (!c.base_url) throw new Error("voice brain: provider \"compatible\" needs base_url");
+  const k = await key();
+  let out = "";
+  const res = await fetch(`${c.base_url.replace(/\/$/, "")}/chat/completions`, {
+    method: "POST",
+    signal,
+    redirect: "error",
+    headers: { ...(k ? { authorization: `Bearer ${k}` } : {}), "content-type": "application/json" },
+    body: JSON.stringify({ model, stream: true, temperature: 0, messages: [{ role: "system", content: system }, { role: "user", content: user }] }),
+  });
+  await sse(res, (data) => {
+    if (data === "[DONE]") return;
+    const d = JSON.parse(data).choices?.[0]?.delta?.content;
+    if (d) { out += d; on(d); }
+  });
+  return out;
+}
+
+async function anthropic(c: BrainConfig, model: string, key: Key, system: string, user: string, on: (d: string) => void, signal?: AbortSignal) {
+  let out = "";
+  const res = await fetch(`${c.base_url ?? "https://api.anthropic.com"}/v1/messages`, {
+    method: "POST",
+    signal,
+    redirect: "error",
+    headers: { "x-api-key": await key(), "anthropic-version": "2023-06-01", "content-type": "application/json" },
+    body: JSON.stringify({
+      model, max_tokens: 1024, stream: true, temperature: 0,
+      system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }],
+      messages: [{ role: "user", content: user }],
+    }),
+  });
+  await sse(res, (data) => {
+    const ev = JSON.parse(data);
+    if (ev.type === "content_block_delta" && ev.delta?.type === "text_delta") { out += ev.delta.text; on(ev.delta.text); }
+  });
+  return out;
+}

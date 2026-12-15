@@ -2,7 +2,7 @@
 import * as cua from "../driver/cua";
 import { sleep } from "../util/rt";
 import { buildCandidates, dropRows, editableFields, FIELD_ROLES, offscreenListRows, parseTree, scrollContainers, windowOnly, type Candidate, type Row } from "../candidates/tree";
-import type { ActOutcome, Observation, Surface, SurfaceRef, VisionShot } from "./types";
+import type { ActOutcome, Frame, Observation, Surface, SurfaceRef, VisionShot } from "./types";
 
 /** How long a click whose effect is not visible yet is re-read for (Cua's own post-action wait). */
 const SETTLE_MS = 300;
@@ -31,6 +31,8 @@ export class NativeSurface implements Surface {
   /** A read started while Jev was deciding; the next action waits for it (its tokens replace the older ones). */
   private pendingRead?: Promise<unknown>;
   private rows: Row[] = [];
+  /** On-screen frames of the latest read's rows, by row index. */
+  private frames = new Map<number, Frame>();
   /** Where the rows of the latest read are on screen: changes when a list scrolls. */
   private where = "";
   /** The latest read's window text, without a listed menu. */
@@ -69,6 +71,7 @@ export class NativeSurface implements Surface {
     this.win.title = String(state.window_title ?? this.win.title);
     // Only what is on screen in a list: items scrolled out of view are in the tree but can't be acted on.
     const frames = new Map((state.elements ?? []).map((e) => [e.element_index, e.frame] as const));
+    this.frames = new Map([...frames].filter((e): e is [number, Frame] => !!e[1]));
     const all = parseTree(text);
     const hidden = frames.size ? offscreenListRows(all, frames) : new Set<number>();
     if (hidden.size) text = dropRows(text, hidden);
@@ -111,6 +114,14 @@ export class NativeSurface implements Surface {
           ". Use it when the item the goal needs is not among the listed options.",
       }];
     }));
+  }
+
+  frameOf(c: Candidate): Frame | undefined {
+    if (c.kind === "type") {
+      const f = this.fieldRows.find((r) => r.name === c.label);
+      return f ? this.frames.get(f.index) : undefined;
+    }
+    return c.index >= 0 && c.kind !== "scroll_down" && c.kind !== "scroll_up" ? this.frames.get(c.index) : undefined;
   }
 
   /** The app's menus, offered when nothing in the window fits (see the run loop). */

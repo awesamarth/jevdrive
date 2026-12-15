@@ -8,6 +8,8 @@ import { loadKeyIntoEnv } from "./config";
 // and a second copy of the Cua driver module means a second session that exit cleanup never ends.
 import { setup } from "./setup";
 import { serveMcp } from "./mcp";
+import { serveVoice, simulate } from "./voice/serve";
+import { signIn, signedInAs } from "./voice/signin";
 
 loadKeyIntoEnv();
 
@@ -24,6 +26,10 @@ Usage:
                                      install/check Cua Driver, save your TypeSafe key, add jevdrive to your agents
   jevdrive clean [--older-than 7d]   delete finished runs (default: older than 7 days)
   jevdrive mcp                  start the MCP stdio server
+  jevdrive voice                the voice engine for a UI app (JSON lines on stdin/stdout)
+  jevdrive voice --say "<speech>" [--wps 2.5] [--typed] [--json]
+                                try it: speak the text word by word (simulated) and watch it work
+  jevdrive voice login          sign in with ChatGPT so your plan powers the voice brain
 
 Step limit: 12 by default, 1–50 per call. Use resume to continue a handoff or correct an unverified stop.
 Run accepts --expect-title <exact title> or --expect-url <exact browser URL> to verify completion,
@@ -65,6 +71,10 @@ const { values, positionals } = parseArgs({
     "dry-run": { type: "boolean" },
     "own-browser": { type: "boolean" },
     agents: { type: "string" },
+    say: { type: "string" },
+    wps: { type: "string" },
+    typed: { type: "boolean" },
+    json: { type: "boolean" },
   },
 });
 
@@ -135,6 +145,23 @@ async function main(): Promise<number> {
     case "mcp": {
       await serveMcp();
       return -1; // keep running
+    }
+    case "voice": {
+      if (arg === "login") {
+        const r = await signIn();
+        out({ signed_in: r.email ?? true, plan_usage: r.planUsage });
+        return r.planUsage ? 0 : 1;
+      }
+      if (arg === "status") {
+        out({ chatgpt: signedInAs() ?? "not signed in" });
+        return 0;
+      }
+      if (values.say !== undefined) {
+        await simulate(values.say, { wps: values.wps ? Number(values.wps) : undefined, typed: !!values.typed, json: !!values.json });
+        return 0;
+      }
+      await serveVoice();
+      return 0;
     }
     default:
       throw new Error(`unknown command: ${cmd}\n\n${USAGE}`);
