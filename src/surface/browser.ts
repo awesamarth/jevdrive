@@ -171,13 +171,9 @@ export class BrowserSurface implements Surface {
     let pid: number;
     let before: string[] | undefined; // the window's tab URLs, in order, before opening the url
     if (mode === "isolated") {
-      // Use the named browser's own executable when it is running; otherwise Cua's attested Chrome/Edge.
-      const running = named ? await runningPid(named) : undefined;
-      const prep = await cua.call("browser_prepare", {
-        allow_launch: true,
-        profile: { mode: "isolated_new" },
-        ...(running ? { pid: running } : {}),
-      });
+      // A fresh profile in a browser Cua launches. Never the user's running browser: passing its pid bound
+      // their own window, without the existing-profile consent (browser_consent_required, Dec 17).
+      const prep = await cua.call("browser_prepare", { allow_launch: true, profile: { mode: "isolated_new" } });
       pid = prep.prepared_pid;
       await opts.claim?.(pid);
       app = named ?? (await appOfPid(pid)) ?? CHROMIUM_BROWSERS[0]!;
@@ -1149,11 +1145,6 @@ async function runningBrowserWithWindow(b: BrowserApp): Promise<number | undefin
   if (procs.length !== 1) return undefined;
   const { windows } = await cua.call<{ windows: any[] }>("list_windows", { pid: procs[0]!.pid });
   return windows.some((w) => w.layer === 0) ? procs[0]!.pid : undefined;
-}
-
-async function runningPid(b: BrowserApp): Promise<number | undefined> {
-  const { windows } = await cua.call<{ windows: any[] }>("list_windows", {});
-  return windows.find((w) => w.layer === 0 && w.app_name === b.name)?.pid;
 }
 
 async function appOfPid(pid: number): Promise<BrowserApp | undefined> {

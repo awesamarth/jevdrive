@@ -184,7 +184,8 @@ export interface StartInput {
   url?: string;
   /** With a URL, use "current" only on explicit request. Implies browser "mine". */
   tab?: "new" | "current";
-  /** Browser runs: "isolated" (fresh profile, default with a url) or "mine" (your browser with its logins). */
+  /** Browser runs: "mine" (your browser with its logins; default when `app` names a browser) or "isolated"
+   * (fresh profile; default with a url and no browser named). */
   browser?: BrowserMode;
   success?: SuccessCondition;
   /** Text the task needs (search terms, form values). Offered to Jev as "type this into that field" once a field is visible. */
@@ -275,7 +276,7 @@ export async function startRun(input: StartInput, extras: RunExtras = {}): Promi
     if (input.tab === "current" && input.browser === "isolated") throw new Error("current tab requires browser mine");
   }
   const browserMode: BrowserMode | undefined =
-    input.browser ?? (input.tab === "current" ? "mine" : input.url ? "isolated" : resolveBrowser(input.app) ? "mine" : undefined);
+    input.browser ?? (input.tab === "current" || resolveBrowser(input.app) ? "mine" : input.url ? "isolated" : undefined);
   if (!browserMode && !input.app) throw new Error("give an app (native runs) or a url / browser mode (browser runs)");
   const options = resolveRunOptions(input.options);
   const success = input.success && normalizeSuccess(input.success, browserMode !== undefined);

@@ -40,7 +40,7 @@ const task = {
     .describe("The end state in plain words, not a list of clicks. Good: 'The Bluetooth page is open in System Settings'. Bad: 'Click Bluetooth'."),
   app: z.string().optional().describe("Native app name or bundle id. A Chromium browser name ('Chrome', 'Brave', 'Edge') means a browser run."),
   url: z.string().optional().describe("Browser runs: open this URL first (new tab by default). Give it whenever the task is on a known website; without it the run works on the current tab and cannot type an address."),
-  browser: z.enum(["isolated", "mine"]).optional().describe("'isolated' = fresh profile, no logins (default with url); 'mine' = the user's running browser."),
+  browser: z.enum(["isolated", "mine"]).optional().describe("'mine' = the user's running browser with its logins (default when app names a browser); 'isolated' = fresh profile, no logins (default with url and no browser app)."),
   tab: z.enum(["new", "current"]).optional().describe("Only with url. Use current ONLY when the user explicitly asks to navigate the same tab; implies browser mine. Otherwise open a new tab."),
   window: z.string().optional().describe("Part of the starting window's title, when the app has several windows."),
   success: z

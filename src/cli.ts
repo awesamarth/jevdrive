@@ -33,7 +33,7 @@ Usage:
 
 Step limit: 12 by default, 1–50 per call. Use resume to continue a handoff or correct an unverified stop.
 With --url, --tab current navigates the selected tab in your browser (implies --browser mine).
-Otherwise --url starts isolated, or opens a new tab with --browser mine.
+Otherwise --url opens a new tab in your browser when --app names one (Brave|Chrome|Edge), else starts isolated.
 Run accepts --expect-title <exact title> or --expect-url <exact browser URL> to verify completion,
 and --input <text> (repeatable) for text the task needs; Jev types it when a field is visible. Not for secrets.
 --fill "<field>=<text>" (repeatable) types <text> into the field with that visible name (split at the first =).
