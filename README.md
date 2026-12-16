@@ -2,20 +2,35 @@
 
 **Cheap, fast computer use for agents.** Your agent gives jevdrive a goal ("open the Bluetooth page in System Settings", "find the AbortController reference on MDN"), and jevdrive does the clicking. [TypeSafe](https://typesafe.ai)'s Jev model picks each step in about half a second for a fraction of a cent; [Cua Driver](https://cua.ai/docs/cua-driver) performs it in the background through the app's accessibility tree or the browser page. The agent only steps back in when it's needed: to supply text, or when Jev is unsure.
 
+It works in native apps and in your own browser, with your logins: jevdrive opens its own tab there and never touches your other tabs.
+
 > **Alpha.** macOS only so far. Expect rough edges; issues welcome.
 
 ## Why
 
-An agent that operates a GUI itself reads the screen, thinks, clicks, and repeats, paying a full model turn per click. jevdrive turns a click-heavy task into one tool call. In small matched spot checks (same agent, same tasks, only the GUI tool changed; each outcome verified in the app):
+An agent that operates a GUI itself reads the screen, thinks, clicks, and repeats, paying a full model turn per click. jevdrive turns a click-heavy task into one tool call. In a small spot check (same agent, same tasks, only the GUI tool changed; each outcome checked in the app; median of 5 runs, every run passed):
 
 | Task | jevdrive | ChatGPT Computer Use | Cua Driver, used directly |
 |---|---|---|---|
-| Wikipedia: follow a link in a named section | **42.9 s · $0.058** | 54.2 s · $0.485 | 60.1 s · $0.279 |
-| Finder: open a folder inside another | **22.0 s · $0.137** | 26.9 s · $0.238 | 34.6 s · $0.201 |
-| Finder: open a folder 6 levels deep | **33.3 s · $0.179** | 40.9 s · $0.232 | 37.7 s · $0.181 |
-| Calculator: 7 + 6 (5 runs each) | 29.2 s · **$0.147** | **28.2 s** · $0.208 | 36.1 s · $0.278 |
+| Wikipedia: follow one link | **16.7 s · $0.09** | 19.4 s · $0.36 | 38.1 s · $0.18 |
+| Local site: find a page through ~5 links | **13.5 s · $0.10** | 28.3 s · $0.19 | 46.6 s · $0.20 |
+| Order form: 3 choices, 4 pages | **14.3 s · $0.10** | 21.7 s · $0.17 | 48.6 s · $0.22 |
+| Finder: open a folder 6 levels deep | **14.4 s · $0.11** | 29.4 s · $0.14 | 34.9 s · $0.15 |
+| Wikipedia: follow 3 links in a row | **21.0 s · $0.10** | 32.2 s · $0.41 | 47.5 s · $0.18 |
+| Calculator: 1234 × 56 | **14.3 s · $0.07** | 14.7 s · $0.10 | 33.4 s · $0.15 |
 
-Agent: Codex with `gpt-6.2-astra`, medium reasoning. Times are end to end, including the agent's own thinking; cost is the estimated API list price for the agent plus Jev. Jev's own share is usually under $0.001 per task. These are a handful of runs on one Mac, not a benchmark.
+Agent: Codex with `gpt-6.3-astra`, medium reasoning. With Claude Code (Claude Opus 5.5, medium), jevdrive against Cua Driver used directly:
+
+| Task | jevdrive | Cua Driver, used directly |
+|---|---|---|
+| Wikipedia: follow one link | **10.1 s · $0.03** | 18.6 s · $0.13 |
+| Local site: find a page through ~5 links | **8.2 s · $0.02** | 25.8 s · $0.20 |
+| Order form: 3 choices, 4 pages | **8.8 s · $0.02** | 29.6 s · $0.28 |
+| Finder: open a folder 6 levels deep | **13.3 s · $0.03** | 17.7 s · $0.16 |
+| Wikipedia: follow 3 links in a row | **14.7 s · $0.03** | 24.7 s · $0.18 |
+| Calculator: 1234 × 56 | **8.0 s · $0.02** | 11.8 s · $0.07 |
+
+Times are end to end, including the agent's own thinking; cost is the estimated API list price for the agent plus Jev (Jev's own share is under $0.001 per task). One Mac, a handful of runs: a spot check, not a benchmark.
 
 ## Install
 
@@ -26,7 +41,7 @@ npm install -g jevdrive
 jevdrive setup
 ```
 
-`setup` installs or checks [Cua Driver](https://cua.ai/docs/cua-driver) (showing you the official install command first), walks you through its macOS permissions, saves your TypeSafe key to `~/.jevdrive/config.json`, and registers the jevdrive MCP server with the agents it finds (Claude Code, Codex / ChatGPT desktop, Pi), along with a skill that tells them when to use it. It's safe to re-run; `--dry-run` shows what it would change.
+`setup` installs or checks [Cua Driver](https://cua.ai/docs/cua-driver). On Apple Silicon it offers jevdrive's build of it: Cua 0.76.2 plus browser fixes ([source](https://github.com/awesamarth/cua/tree/jevdrive), MIT), downloaded from this repo's releases and checked against a pinned SHA-256. Otherwise it shows you Cua's official install command first. It then walks you through Cua's macOS permissions, saves your TypeSafe key to `~/.jevdrive/config.json`, and registers the jevdrive MCP server with the agents it finds (Claude Code, Codex / ChatGPT desktop, Pi), along with a skill that tells them when to use it. It's safe to re-run; `--dry-run` shows what it would change.
 
 To let jevdrive use your own browser and its logins, run `jevdrive setup --own-browser`. On macOS 27 and later, the first run on your browser can show an "access was blocked" notification for CuaDriver: click Manage, turn your browser on (this allows only that browser's folder, not Full Disk Access), then run `jevdrive setup --own-browser` again to restart the daemon.
 
@@ -47,7 +62,11 @@ Once set up, ask your agent to do a GUI task. It calls:
 jevdrive run "The Bluetooth page is open in System Settings" --app "System Settings"
 jevdrive run "The AbortController reference is open" --url https://developer.mozilla.org/en-US/ \
   --input AbortController --expect-url https://developer.mozilla.org/en-US/docs/Web/API/AbortController
+jevdrive run "Submit the signup form" --app Brave --browser mine --url https://example.com/signup \
+  --fill "Name=Ada Lovelace" --fill "Email=ada@example.com"
 ```
+
+`--fill "Field=text"` types the text straight into the visible field with that name, without asking Jev; `--input` leaves the choice of field to Jev. In your own browser, `--url` opens a new tab; add `--tab current` to load it in the tab you're on instead.
 
 Every command prints JSON.
 
@@ -64,24 +83,24 @@ await close();
 ## Results
 
 - `done`: the UI matched the `success` check you gave (an exact window title or page URL).
-- `unverified`: Jev judged the goal complete; `final_view` shows what's on screen so the agent can confirm without looking again.
+- `unverified`: Jev judged the goal complete; `final_view` shows what's on screen so the agent can confirm without looking again. Also returned when your success check matched but some of your `inputs` were never typed (`inputs_unused`), for example a form that submitted with an empty field.
 - `handoff`: Jev stopped (it needs text, is unsure, or made no progress). The result says why, what it saw and what it was considering; `resume` continues on the same window.
 
 ## Good goals
 
-Describe the end state, not the clicks: "The gym playlist is open in Spotify", not "click Home, then gym". Pass text the task needs as `inputs` (search terms, form values). Jev never makes up text; it only chooses where to type yours.
+Describe the end state, not the clicks: "The gym playlist is open in Spotify", not "click Home, then gym". Pass text the task needs as `inputs` (search terms, form values), with a `field` name when you know which field it goes in. Jev never makes up text; it only chooses where to type yours.
 
 ## Safety
 
 - Jev clicks without asking. Give it goals the user actually asked for; do anything destructive (deleting, sending, buying) yourself or confirm first.
 - One run per app at a time.
 - Don't pass passwords as `inputs`: they go to Jev and the run log. For `resume`, `type.secret` types without sending the result to Jev, but command-line arguments can still show up in your shell history.
-- Browser runs use a fresh, throwaway profile unless you choose your own browser.
+- Browser runs use a fresh, throwaway profile unless you choose your own browser. In your own browser, a run with a URL opens its own new tab and works only there, even if the same page is already open in another tab. Only `tab: "current"` (`--tab current`) loads the URL in the tab you're on.
 - Runs are logged locally in `~/.jevdrive/runs/` (`jevdrive clean` removes old ones).
 
 ## How it works
 
-Each step, jevdrive reads the window through Cua Driver (accessibility tree, or a semantic snapshot of the browser page), turns it into a list of actions, and asks Jev two questions in one request: which action comes next, and whether the goal is already reached. It performs the chosen action and reads the result in the same Cua call. When an app exposes nothing to click (Spotify, for example), Jev picks a point on a screenshot instead.
+Each step, jevdrive reads the window through Cua Driver (accessibility tree, or a semantic snapshot of the browser page), turns it into a list of actions, and asks Jev two questions in one request: which action comes next, and whether the goal is already reached. It performs the chosen action and reads the result in the same Cua call. In native apps, long lists scroll to items that aren't on screen yet, and when nothing in the window fits, Jev can use the app's menu bar (File > New Folder, for example). When an app exposes nothing to click (Spotify, for example), Jev picks a point on a screenshot instead. Drag and drop isn't supported yet.
 
 Built on [Cua Driver](https://github.com/trycua/cua) and [TypeSafe Jev](https://typesafe.ai).
 

@@ -1,5 +1,6 @@
 // `jevdrive setup`: one command from zero to working, safe to re-run.
-//  1. Cua Driver: find it (or install it with Cua's official installer, after showing the command).
+//  1. Cua Driver: find it, or install jevdrive's build of it (Apple Silicon: a pinned, checksummed
+//     GitHub release), or Cua's official installer (after showing the command).
 //  2. macOS permissions for CuaDriver.app (Cua's own `permissions grant` flow).
 //  3. The Cua daemon: running, optionally with the grant that lets jevdrive use your own browser.
 //  4. TypeSafe API key: checked with one tiny Jev call, saved to ~/.jevdrive/config.json (0600).
@@ -10,6 +11,9 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, symlinkSy
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createInterface } from "node:readline/promises";
 import { choice } from "@typesafe-ai/sdk";
 import { configPath, jevdriveHome, readConfig, writeConfig } from "./config";
@@ -81,6 +85,16 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
   try {
     // 1. Cua Driver -------------------------------------------------------------------------
     let cua = findCua();
+    // jevdrive's build of Cua (exact new tabs, one-call typing, selected-tab detection): Apple Silicon only.
+    if (process.platform === "darwin" && process.arch === "arm64" && !existsSync(LOCAL_APP)) {
+      say(`jevdrive works best with its own build of Cua Driver (Cua 0.76.2 plus browser fixes; MIT, source:\n  ${FORK.source}).\nIt installs to ${LOCAL_APP}; downloaded from GitHub and checked against a pinned SHA-256.\n`);
+      if (o.dryRun) record("Cua Driver (jevdrive build)", "would-change", `would install ${FORK.tag}`);
+      else if (await ask("Install it now?")) {
+        const r = await installFork();
+        record("Cua Driver (jevdrive build)", r.ok ? "changed" : "failed", r.message);
+        cua = findCua();
+      } else record("Cua Driver (jevdrive build)", "skipped", cua ? "using the Cua Driver already installed" : "not installed");
+    }
     if (!cua) {
       say(`Cua Driver is not installed. jevdrive is built on it. Cua's official installer is:\n\n    ${INSTALL_CMD}\n`);
       say("It installs CuaDriver.app, may add cua-driver to Claude Code / Codex / Cursor MCP configs, and has telemetry on by default (`cua-driver telemetry disable`).");
@@ -255,6 +269,41 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
 
 /** jevdrive's Cua build, when installed: jevdrive's driver talks to its daemon (driver/cua.ts). */
 const LOCAL_APP = "/Applications/CuaDriverLocal.app";
+
+const FORK = {
+  tag: "cua-0.76.2-jd.1",
+  url: "https://github.com/awesamarth/jevdrive/releases/download/cua-0.76.2-jd.1/CuaDriverLocal-macos-arm64.zip",
+  sha256: "5b8cb0c7b859a2a701bf3944c04f620eb0c712c1752510ef7bd5de86ff72fb2e",
+  source: "https://github.com/awesamarth/cua/tree/jevdrive",
+};
+
+/** Download jevdrive's Cua build, check its SHA-256 and signature, put it in /Applications. Never
+ * replaces an existing app. */
+async function installFork(): Promise<{ ok: boolean; message: string }> {
+  const dir = mkdtempSync(join(tmpdir(), "jevdrive-cua-"));
+  try {
+    const res = await fetch(FORK.url);
+    if (!res.ok) return { ok: false, message: `download failed (HTTP ${res.status}): ${FORK.url}` };
+    const zip = Buffer.from(await res.arrayBuffer());
+    const sum = createHash("sha256").update(zip).digest("hex");
+    if (sum !== FORK.sha256) return { ok: false, message: `checksum mismatch (got ${sum}); not installed` };
+    const file = join(dir, "cua.zip");
+    writeFileSync(file, zip);
+    if (run(["ditto", "-x", "-k", file, dir]).code !== 0) return { ok: false, message: "could not unpack the download" };
+    const app = join(dir, "CuaDriverLocal.app");
+    const sig = run(["codesign", "--verify", "--deep", "--strict", app]);
+    if (sig.code !== 0) return { ok: false, message: `the app's signature does not verify: ${sig.err.trim().slice(0, 200)}` };
+    if (existsSync(LOCAL_APP)) return { ok: false, message: `${LOCAL_APP} already exists; left alone` };
+    const copy = run(["ditto", app, LOCAL_APP]);
+    if (copy.code !== 0) return { ok: false, message: `could not write ${LOCAL_APP} (${copy.err.trim().slice(0, 160)}); copy it there yourself from ${FORK.url}` };
+    run(["/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", "-f", LOCAL_APP]);
+    return { ok: true, message: `installed ${FORK.tag} to ${LOCAL_APP}` };
+  } catch (e) {
+    return { ok: false, message: `download failed: ${e instanceof Error ? e.message : String(e)}` };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 function findCua(): string | undefined {
   const candidates = [
