@@ -48,6 +48,8 @@ const STALE = Symbol("stale");
 /** How long a stale AX read is read again before falling back to a semantic read. Chrome fills the tree
  * in within ~2 s of turning AX on; a semantic read of a long page costs ~10 s (Wikipedia, Dec 16). */
 const STALE_AX_WAIT_MS = 2500;
+/** Fewer AX elements than this: a semantic read is cheaper than waiting for the AX tree. */
+const SMALL_PAGE_ELEMENTS = 800;
 /** What a read returns meanwhile: not ready (read() polls again, then reads by tab id). */
 const NAVIGATING_SNAPSHOT: BrowserSnapshot = Object.freeze({ status: "loading", refs: [], content_refs: [], outline: "" }) as BrowserSnapshot;
 
@@ -293,11 +295,19 @@ export class BrowserSurface implements Surface {
     // page and ~2.5 s on every read of a long one. Semantic until AX is on, AX after.
     // Before AX is on, take whichever answers first: semantic, or AX once warmUp finishes (at once
     // when the browser already had accessibility on).
+    if (this.axWarm && !this.axLive && this.staleSize > 0 && this.staleSize < SMALL_PAGE_ELEMENTS) {
+      // Chrome's AX tree is still filling in (for ~2 s after it turns on, it lags pages and links have
+      // no AXPress), and this page is small: read it by tab id (~0.1 s). AX is checked alongside.
+      this.axCheck ??= this.axRead(false).then(() => {}, () => {}).finally(() => { this.axCheck = undefined; });
+      return this.semanticRead();
+    }
     if (this.axWarm) {
       let ax = await this.axRead(afterClick && waitNavigation);
       // Stale: read AX again shortly instead of a semantic read of the whole page.
       const until = performance.now() + STALE_AX_WAIT_MS;
-      while (ax === STALE && performance.now() < until) {
+      // A small page: its semantic read is ~0.1 s, waiting for AX costs up to ~2 s (47 elements: 12
+      // polls, Dec 16). Long pages keep waiting: their semantic read takes seconds.
+      while (ax === STALE && this.staleSize >= SMALL_PAGE_ELEMENTS && performance.now() < until) {
         await sleep(150);
         ax = await this.axRead(false);
       }
@@ -322,6 +332,11 @@ export class BrowserSurface implements Surface {
   }
 
   private axAfterWarm?: Promise<BrowserSnapshot>;
+  /** Elements in the last stale AX read: how big the page is. */
+  private staleSize = 0;
+  /** An AX read came back complete: the tree follows the page from here on. */
+  private axLive = false;
+  private axCheck?: Promise<void>;
   private axWarm = false;
   /** Turning on Chrome's accessibility costs ~2.4–4.6 s once per browser process, on any page (even
    * about:blank). Start it at attach, in the background, so it overlaps the page load and first read. */
@@ -373,7 +388,12 @@ export class BrowserSurface implements Surface {
     }
     // After a click, a stale read is a page still settling: poll again (read() falls back to the semantic
     // read only when its budget runs out). Elsewhere, read by tab id this time.
-    if (staleAx(ax.elements)) return probe ? NAVIGATING : STALE;
+    if (!staleAx(ax.elements)) this.axLive = true;
+    if (staleAx(ax.elements)) {
+      this.staleSize = ax.elements?.length ?? 0;
+      if (process.env.JEVDRIVE_TRACE) process.stderr.write(`ax stale: ${this.staleSize} elements\n`);
+      return probe ? NAVIGATING : STALE;
+    }
     return axSnapshot(ax, tab.url);
   }
 
