@@ -31,9 +31,16 @@ const PROBE_ELEMENTS = 200;
  * 45 checkboxes, 4 radios, all pressable). Right after AX turns on they come without it for ~1 s (the
  * order-form radios did): that read is stale. Links are checked separately, enabled or not. */
 const STALE_IF_UNPRESSABLE = new Set(["AXButton", "AXRadioButton", "AXCheckBox", "AXPopUpButton", "AXMenuButton"]);
-/** A page control without AXPress: the AX read is stale (see axRead). */
-const staleAx = (elements: AxRead["elements"]) => !!elements?.some((e) => e.in_web_content && !e.actions?.includes("AXPress") &&
-  (e.role === "AXLink" || (STALE_IF_UNPRESSABLE.has(e.role) && e.enabled !== false)));
+/** The AX read is stale (see axRead) when most page controls lack AXPress. A stale read lacks it on all
+ * of them (order form, fresh Chrome: 4 of 4 for ~2 s, then 0); a ready page can have a few that never
+ * get it (Gmail's side-panel tabs: 5 radios), and calling that stale cost a ~3 s semantic read on every
+ * Gmail read. */
+const staleAx = (elements: AxRead["elements"]) => {
+  const controls = (elements ?? []).filter((e) => e.in_web_content &&
+    (e.role === "AXLink" || (STALE_IF_UNPRESSABLE.has(e.role) && e.enabled !== false)));
+  const unpressable = controls.filter((e) => !e.actions?.includes("AXPress")).length;
+  return unpressable > 0 && unpressable * 2 >= controls.length;
+};
 /** axRead: the window still shows our tab's previous page while the tab navigates. */
 const NAVIGATING = Symbol("navigating");
 /** What a read returns meanwhile: not ready (read() polls again, then reads by tab id). */

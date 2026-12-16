@@ -191,7 +191,7 @@ export class VoiceSession {
           note = await this.execute(item.cmd, item.id);
         } catch (e) {
           ok = false;
-          note = e instanceof Error ? e.message : String(e);
+          note = plainError(e);
         }
         if (this.current.stopped) { item.entry.status = "stopped"; this.send({ type: "done", id: item.id, status: "stopped", ms: Math.round(performance.now() - started) }); continue; }
         const failed = !ok || note?.startsWith("FAILED:");
@@ -293,7 +293,7 @@ export class VoiceSession {
         // Attended: the user sees the result. Jev unsure whether to stop after progress is not a failure.
         if (r.status === "done" || r.status === "unverified" || (r.reason === "completion_uncertain" && r.steps_taken.length > 0)) return undefined;
         if (r.status === "stopped") return "stopped";
-        return `FAILED:${r.reason ?? r.status}${r.error ? `: ${r.error}` : ""}`;
+        return `FAILED:${r.reason ?? r.status}${r.error ? `: ${plainError(r.error)}` : ""}`;
       }
     }
     return undefined;
@@ -311,7 +311,7 @@ export class VoiceSession {
       brain: this.brain,
       system: () => this.system,
       history: () => this.turns(),
-      context: async () => `${await this.context()}\nThe last command failed: ${JSON.stringify(cmd)}: ${why}.\nNo new speech. Either issue commands that get the user's request done another way, or say in one sentence what went wrong and what they can do. Don't retry the same thing.`,
+      context: async () => `${await this.context()}\nThe last command failed: ${JSON.stringify(cmd)}: ${why}.\nNo new speech. What ran before it is done and still open (don't open it again). Either finish the request another way (not the same command again), or say in one sentence what went wrong and what the user can do.`,
       issue: (c) => this.issue(c, entry),
       log: (e) => this.send(e as VoiceEvent),
     }, this.utterances);
@@ -407,4 +407,12 @@ export class VoiceSession {
 /** How each command of a request went, in one line. */
 function resultsOf(e: Entry): string {
   return `Results: ${e.commands.map((c) => `${c.cmd.op} ${c.status}${c.note ? ` (${c.note.slice(0, 200)})` : ""}`).join("; ")}`;
+}
+
+/** An error in words the brain can use: Cua refusals carry agent hints ("use get_window_state ...")
+ * that mean nothing to it; keep their message. */
+function plainError(e: unknown): string {
+  const text = e instanceof Error ? e.message : String(e);
+  const refusal = /"refusal":\{[^}]*"message":"((?:[^"\\]|\\.)*)"/.exec(text)?.[1];
+  return refusal ? `${text.split(":")[0]}: ${refusal}` : text;
 }

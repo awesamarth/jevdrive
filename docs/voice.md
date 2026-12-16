@@ -10,11 +10,11 @@ It is the engine behind [Clicky that clicks](https://github.com/awesamarth/click
 jevdrive voice --say "open calculator and then multiply twelve by thirty four"
 ```
 
-`--say` speaks the text word by word (2.5 words a second, `--wps` to change), then lets go, and prints what happens with timings. `--typed` sends it all at once. `--json` prints the raw events.
+`--say` speaks the text word by word (2.5 words a second, `--wps` to change), then lets go, and prints what happens with timings. `...` in the text is a pause with the key still held. `--typed` sends it all at once. `--json` prints the raw events.
 
 ## Connect a model
 
-The model turns speech into commands. It only reads the transcript and a short description of what's on screen (the front window's title, the current tab, results of earlier commands); clicks are chosen by Jev.
+The model turns speech into commands. It reads the conversation so far, the live transcript and a short description of what's on screen (the front window's title, the current tab, results of its commands); clicks are chosen by Jev. It knows what it is: its model, the app it runs in, and how it sees and acts, so it can answer questions about itself.
 
 - **Your ChatGPT plan:** `jevdrive voice login` (Sign in with ChatGPT). Default model `gpt-6.1-terra`.
 - **A key**, in `~/.jevdrive/config.json`:
@@ -34,7 +34,8 @@ A faster model makes the last command start sooner after you stop talking. Earli
 ## How it works
 
 - The transcript is planned as it grows. A brain call starts when a new instruction begins ("... and then") and every half second otherwise, up to two at a time. Each finished command is run at once; commands that build on each other run in order.
-- While you're still talking, the model also drafts the instruction you're in the middle of. If you stop with exactly those words, the draft runs without waiting for another model call.
+- While you're still talking, the model also drafts the instruction you're in the middle of. When you pause (0.7 s without new words, key still held) or let go on exactly those words, the draft runs without waiting for another model call. So "open Brave … go to YouTube … search for cats", with pauses, acts at each pause.
+- Replies wait until you pause or let go.
 - A `task` runs jevdrive's normal loop on the current window or tab: Jev picks each click from the accessibility tree, and the task stops when its goal (an end state) is reached. Text that has to be typed always comes from your words, never from Jev.
 - Voice is attended: the window being worked on comes to the front.
 - If a command fails, later ones that built on it are dropped and the model gets one chance to fix it or tell you what went wrong.
@@ -68,3 +69,7 @@ Out (every event has `t`, ms since the request began):
 | `idle` | no work left |
 | `planned` | everything said in a request has been planned (`commands`: how many) |
 | `plan`, `plan_call`, `error` | timings and problems |
+
+Every message in and out is also appended, with the time, to `~/.jevdrive/voice.log`.
+
+The app can tell the model what it is running in with the environment variable `JEVDRIVE_VOICE_HOST` (for example "Clicky 1.0, a fork of Farza's Clicky that lives next to the user's cursor; replies show in a bubble"). The model's own name, the time and the macOS version are added by jevdrive.
