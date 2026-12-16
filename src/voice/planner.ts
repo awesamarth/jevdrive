@@ -113,6 +113,8 @@ interface Call {
   paused: boolean;
   /** Its draft was run (at a pause): never run it again. */
   draftUsed?: boolean;
+  /** Another call filled one of its slots with a different command: it planned on an outdated list. */
+  conflicted?: boolean;
   /** Commands issued when this call started: its n-th new line is command number base + n. */
   base: number;
   added: number;
@@ -223,7 +225,11 @@ export class Utterance {
   /** A call's next command goes in its slot; a slot another call already filled is skipped. */
   private place(call: Call, cmd: Command): void {
     const slot = call.base + call.added++;
-    if (slot < this.issued.length || this.closed) return;
+    if (slot < this.issued.length) {
+      if (JSON.stringify(this.issued[slot]) !== JSON.stringify(cmd)) call.conflicted = true;
+      return;
+    }
+    if (this.closed) return;
     this.issued.push(cmd);
     this.io.issue(cmd);
   }
@@ -274,6 +280,14 @@ export class Utterance {
     if (call.controller.signal.aborted || this.closed) return;
     this.io.log?.({ type: "plan_call", utterance: this.id, call: call.seq, finished: call.finished, ms: Math.round(performance.now() - started), lines, chars: call.text.length });
     if (!this.latest || call.seq > this.latest.seq) this.latest = call;
+    // Other calls issued commands while this one ran and it wrote something else in their place (say, one
+    // task for two instructions): what it wrote after them may be missing. The newest call plans again
+    // on the same words, with the list as it is now.
+    if (call.conflicted && call.seq === this.seq) {
+      this.io.log?.({ type: "plan", utterance: this.id, call: call.seq, note: "planned on an outdated list; again" });
+      this.start();
+      return;
+    }
     if (call.finished) return this.finish();
     if (this.finished) {
       if (this.awaiting !== call) return;
