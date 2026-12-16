@@ -312,6 +312,7 @@ export class VoiceSession {
         // `open` returns before a just-launched app has its window. Wait for it (bounded), so whatever
         // comes next finds the app running and attaches to it instead of launching it again.
         await this.windowOf(app.name, 3000);
+        if (resolveBrowser(app.name)) void this.checkBrowsers([app.name]);
         return undefined;
       }
       case "url": {
@@ -484,9 +485,14 @@ export class VoiceSession {
 
   /** Which running browsers jevdrive may work inside (attach only: no tab opened, no page changed). A
    * missing macOS grant is said up front, as a `permission` event the app can show with a fix. */
-  private async checkBrowsers(): Promise<void> {
-    for (const b of CHROMIUM_BROWSERS.filter((b) => this.apps.some((a) => a.bundle_id === b.bundleId && a.running))) {
+  private checked = new Set<string>();
+  private async checkBrowsers(only?: string[]): Promise<void> {
+    const { apps } = await cua.call<{ apps: App[] }>("list_apps").catch(() => ({ apps: this.apps }));
+    for (const b of CHROMIUM_BROWSERS.filter((b) => apps.some((a) => a.bundle_id === b.bundleId && a.running))) {
+      if (this.checked.has(b.name) || (only && !only.includes(b.name))) continue;
       const r = await checkOwnBrowser(b.name).catch(() => undefined);
+      // No window yet: checked when it is opened through us.
+      if (r && !/no open window/.test(r.message)) this.checked.add(b.name);
       if (!r || r.ok || !/blocking|not permitted|grant/i.test(r.message)) continue;
       this.blocked.add(b.name);
       this.send({ type: "permission", browser: b.name, message: `Allow ${b.name}: System Settings › Privacy & Security, turn on ${b.name} for Cua Driver Local, then run jevdrive setup --own-browser. Until then I can open pages in it but not click or type.` });
