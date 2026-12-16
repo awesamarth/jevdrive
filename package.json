@@ -43,5 +43,25 @@
   "engines": {
     "node": ">=22"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/awesamarth/jevdrive.git"
+  },
+  "homepage": "https://github.com/awesamarth/jevdrive#readme",
+  "bugs": {
+    "url": "https://github.com/awesamarth/jevdrive/issues"
+  },
+  "keywords": [
+    "computer-use",
+    "mcp",
+    "agent",
+    "macos",
+    "gui-automation",
+    "browser-automation",
+    "cua",
+    "jev",
+    "claude-code",
+    "codex"
+  ]
 }
