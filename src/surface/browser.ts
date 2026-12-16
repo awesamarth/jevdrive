@@ -977,7 +977,14 @@ async function attach(
         });
         const web = ax.elements?.find(e => e.role === "AXWebArea" && e.in_web_content);
         if (web?.url && /^https?:\/\//i.test(web.url)) tab = selectBrowserTab(tabs, web.url);
-        if (!tab && exact) throw new NeedsUserError(`I couldn't identify the selected ${browserName} tab. Select the intended tab and try again.`);
+        if (!tab && exact) {
+          if (process.env.JEVDRIVE_TRACE) {
+            const titles = tabs.filter(t => t.title && windowShowsTitle(win.title ?? "", t.title)).length;
+            const urls = web?.url ? tabs.filter(t => canonicalUrl(t.url) === canonicalUrl(web.url)).length : "unavailable";
+            process.stderr.write(`cua selection unresolved: ${tabs.length} tabs, title matches=${titles}, AX URL matches=${urls}\n`);
+          }
+          throw new NeedsUserError(`I couldn't identify the selected ${browserName} tab. I left the tabs unchanged.`);
+        }
       }
       if (!b.target_id || !tab?.tab_id) {
         throw new Error(pick
