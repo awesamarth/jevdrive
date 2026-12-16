@@ -9,7 +9,7 @@ import type { Brain, Turn } from "./brain";
 export type Command =
   | { op: "app"; name: string }
   | { op: "url"; url: string; browser?: string }
-  | { op: "task"; goal: string; app?: string; inputs?: { text: string; field?: string; submit?: boolean }[] }
+  | { op: "task"; goal: string; app?: string; inputs?: { text: string; field?: string; submit?: boolean }[]; reflex?: boolean }
   | { op: "keys"; keys: string }
   | { op: "say"; text: string }
   | { op: "ask"; question: string }

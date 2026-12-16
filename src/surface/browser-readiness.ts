@@ -14,6 +14,8 @@ export interface BrowserSnapshot {
   refs?: PageLinkRef[];
   content_refs?: ContentRef[];
   snapshot?: { id?: string; complete?: boolean; scope?: string; omitted?: { offscreen?: number } };
+  /** AX reads: the page viewport on screen (the frames of refs are in the same points). */
+  viewport?: { x: number; y: number; w: number; h: number };
 }
 
 /** Cua exposes rendered semantics, not document load state. A title or document root alone

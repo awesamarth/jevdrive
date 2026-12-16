@@ -70,11 +70,7 @@ export async function callWithImages<T = any>(
   const label = await getSession();
   const started = performance.now();
   let res = await getDriver().callTool(tool, JSON.stringify({ session: label, ...args }));
-  // JEVDRIVE_TRACE=1: one stderr line per Cua call (start offset, duration, tool, args head).
-  if (process.env.JEVDRIVE_TRACE) {
-    traceT0 ??= started;
-    process.stderr.write(`cua +${Math.round(started - traceT0)}ms ${tool} ${Math.round(performance.now() - started)}ms ${JSON.stringify(args).slice(0, 90)}\n`);
-  }
+  const ms = performance.now() - started;
   if (res.isError && res.errorCode === "session_ended") {
     // Idle sessions expire (long-lived MCP server); start a fresh one and retry once.
     session = undefined;
@@ -86,6 +82,14 @@ export async function callWithImages<T = any>(
     parsed = JSON.parse(body);
   } catch {
     parsed = { text: res.text, raw: body.slice(0, 500) };
+  }
+  // JEVDRIVE_TRACE=1: one stderr line per Cua call (start offset, duration, tool, args head, and for an
+  // action what it reported: its effect, or why it was refused).
+  if (process.env.JEVDRIVE_TRACE) {
+    traceT0 ??= started;
+    const p = parsed as { effect?: string; status?: string; error?: { code?: string } } | undefined;
+    const outcome = res.isError ? ` -> error ${res.errorCode ?? ""}` : p?.effect || p?.error?.code ? ` -> ${p.effect ?? ""}${p.error?.code ? ` ${p.error.code}` : ""}` : "";
+    process.stderr.write(`cua +${Math.round(started - traceT0)}ms ${tool} ${Math.round(ms)}ms ${JSON.stringify(args).slice(0, 90)}${outcome}\n`);
   }
   if (res.isError) throw new CuaError(tool, { code: res.errorCode, ...(parsed as object) });
   return { json: parsed as T, images: res.images as any };

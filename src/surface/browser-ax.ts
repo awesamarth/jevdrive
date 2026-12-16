@@ -107,6 +107,7 @@ export function axSnapshot(read: AxRead, url?: string): BrowserSnapshot {
     }
   }
   return {
+    viewport: view,
     status: "ok",
     page: { title: web.title || web.label, url },
     outline: lines.join("\n"),

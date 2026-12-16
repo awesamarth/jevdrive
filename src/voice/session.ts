@@ -18,6 +18,7 @@ import type { Surface } from "../surface/types";
 import { makeBrain, type Brain, type Turn } from "./brain";
 import pkg from "../../package.json";
 import { systemPrompt, Utterance, type Command } from "./planner";
+import { appAliases, appAt, clause, namedControl, words } from "./reflex";
 
 const run = promisify(execFile);
 
@@ -47,6 +48,11 @@ export class VoiceSession {
   private lastResult?: string;
   private t0 = performance.now();
   private followUps = 0;
+  private aliases = new Map<string, string>();
+  /** This request's reflexes: what fired, and what they did (told to the brain). */
+  private reflexes = { fired: new Set<string>(), apps: new Set<string>(), did: [] as string[], prev: [] as string[] };
+  /** Clickable labels of the window work happens in, read while idle (for click reflexes). */
+  private view?: { app: string; labels: string[] };
 
   constructor(private readonly emit: (e: VoiceEvent) => void, brain?: Brain) {
     loadKeyIntoEnv();
@@ -61,6 +67,7 @@ export class VoiceSession {
   async start(): Promise<void> {
     const { apps } = await cua.call<{ apps: App[] }>("list_apps");
     this.apps = apps.filter((a) => a.name);
+    this.aliases = appAliases(this.apps);
     const names = [...new Set(this.apps.map((a) => a.name))].sort((a, b) => a.localeCompare(b));
     const browsers = CHROMIUM_BROWSERS.filter((b) => this.apps.some((a) => a.bundle_id === b.bundleId)).map((b) => b.name);
     const os = await run("sw_vers", ["-productVersion"]).then((r) => `macOS ${r.stdout.trim()}`, () => "macOS");
@@ -88,6 +95,7 @@ export class VoiceSession {
     this.history.push(entry);
     if (this.history.length > 9) this.history.shift();
     this.followUps = 0;
+    this.reflexes = { fired: new Set(), apps: new Set(), did: [], prev: [] };
     const u = new Utterance({
       brain: this.brain,
       system: () => this.system,
@@ -99,20 +107,65 @@ export class VoiceSession {
     this.utterance = u;
     // Planning of this request is over (nothing more will be issued for it): lets a UI stop its spinner.
     void u.done.then(() => this.send({ type: "planned", utterance: id, commands: u.issued.length }));
-    void this.refreshFront();
+    void this.refreshFront().then(() => this.look());
     this.send({ type: "listening", utterance: id });
   }
 
   partial(text: string): void {
     if (!this.utterance) this.begin();
     this.history.at(-1)!.said = text;
+    this.reflex(text);
     this.utterance!.partial(text);
+  }
+
+  /** Act on the words just said, before the brain answers (reflex.ts). */
+  private reflex(text: string): void {
+    const w = words(text);
+    const r = this.reflexes;
+    const app = appAt(w, this.aliases);
+    if (app && !r.apps.has(app)) {
+      r.apps.add(app);
+      r.did.push(`opened ${app}`);
+      this.send({ type: "reflex", kind: "app", app });
+      this.issue({ op: "app", name: app }, this.history.at(-1)!, true);
+      return;
+    }
+    // A click waits until the word is settled: the recognizer often rewrites the newest word ("sound"
+    // -> "soundcloud"). Settled = the same in two partials in a row, or followed by another word.
+    let n = 0;
+    while (n < w.length && n < r.prev.length && w[n] === r.prev[n]) n++;
+    r.prev = w;
+    const view = this.view;
+    if (!view || !this.idle || view.app !== (this.target?.app ?? this.front?.app)) return;
+    const said = clause(w.slice(0, n));
+    const label = namedControl(said, view.labels);
+    if (!label || r.fired.has(label)) return;
+    r.fired.add(label);
+    this.send({ type: "reflex", kind: "click", label });
+    this.issue({ op: "task", goal: said.join(" "), reflex: true }, this.history.at(-1)!, true);
+  }
+
+  /** Read the clickable labels of the window work happens in (idle only: never under a running task). */
+  private async look(): Promise<void> {
+    // Test mode: only the isolated browser already open (never open one just to look).
+    if (!this.idle || (ISOLATED && !this.target?.surface)) return;
+    try {
+      const s = await this.surfaceFor();
+      if (!this.idle) return;
+      const obs = await s.observe();
+      this.view = { app: s.appName, labels: obs.candidates.filter((c) => c.kind === "click" || c.kind === "open").map((c) => c.label) };
+    } catch {
+      this.view = undefined;
+    }
   }
 
   final(text?: string): void {
     if (!this.utterance) this.begin();
     if (text !== undefined) this.history.at(-1)!.said = text;
     this.send({ type: "heard", text: this.history.at(-1)!.said });
+    // Every word is final now.
+    this.reflexes.prev = words(this.history.at(-1)!.said);
+    this.reflex(this.history.at(-1)!.said);
     this.utterance!.final(text);
   }
 
@@ -146,7 +199,12 @@ export class VoiceSession {
 
   // ---- commands -------------------------------------------------------------------------------
 
-  private issue(cmd: Command, entry: Entry): void {
+  private issue(cmd: Command, entry: Entry, fromReflex = false): void {
+    // An app a reflex already opened for this request: done.
+    if (cmd.op === "app" && !fromReflex && this.reflexes.apps.has(this.appNamed(cmd.name)?.name ?? cmd.name)) {
+      entry.commands.push({ cmd, status: "done", note: "already opened" });
+      return;
+    }
     const id = ++this.commands;
     this.send({ type: "command", id, cmd });
     if (cmd.op === "stop") {
@@ -193,6 +251,14 @@ export class VoiceSession {
           ok = false;
           note = plainError(e);
         }
+        if (item.cmd.op === "task" && item.cmd.reflex) {
+          // A reflex that didn't act (Jev unsure) is not a failure: the brain's plan follows.
+          const acted = !!note?.startsWith("acted");
+          item.entry.status = acted ? "done" : "skipped";
+          if (acted) this.reflexes.did.push(`clicked: ${JSON.stringify(item.cmd.goal)}`);
+          this.send({ type: "done", id: item.id, status: item.entry.status, ms: Math.round(performance.now() - started) });
+          continue;
+        }
         if (this.current.stopped) { item.entry.status = "stopped"; this.send({ type: "done", id: item.id, status: "stopped", ms: Math.round(performance.now() - started) }); continue; }
         const failed = !ok || note?.startsWith("FAILED:");
         if (failed) note = note?.replace(/^FAILED:/, "");
@@ -211,6 +277,7 @@ export class VoiceSession {
       this.current = undefined;
       this.busy = false;
       this.send({ type: "idle" });
+      void this.look();
     }
   }
 
@@ -286,8 +353,10 @@ export class VoiceSession {
           onAction: (a) => this.send({ type: "point", id, label: a.label, kind: a.kind, ...(a.frame ? { frame: a.frame } : {}) }),
           onStep: (s) => this.send({ type: "step", id, text: s.text }),
         };
-        const r = await startRun({ goal: cmd.goal, app: surface.appName, inputs: cmd.inputs, options: { maxSteps: 15 } }, { surface, hooks })
+        const options = cmd.reflex ? { maxSteps: 1, minConfidence: 0.8 } : { maxSteps: 15 };
+        const r = await startRun({ goal: cmd.goal, app: surface.appName, inputs: cmd.inputs, options }, { surface, hooks })
           .then(summarize);
+        if (cmd.reflex) return r.steps_taken.length ? "acted" : "nothing";
         this.lastResult = `task ${JSON.stringify(cmd.goal)}: ${r.status}${r.reason ? ` (${r.reason})` : ""}${r.error ? `: ${r.error}` : ""}. ` +
           `Screen now: ${(r.final_view ?? []).slice(0, 12).join(" | ").slice(0, 1200)}`;
         // Attended: the user sees the result. Jev unsure whether to stop after progress is not a failure.
@@ -400,6 +469,7 @@ export class VoiceSession {
     const cur = this.history.at(-1)?.commands.filter((c) => c.status !== "done" && c.status !== "queued");
     if (cur?.length) lines.push(`Status of this request's commands: ${cur.map((c) => `${JSON.stringify(c.cmd)} [${c.status}${c.note ? `: ${c.note.slice(0, 160)}` : ""}]`).join(", ")}`);
     if (this.lastResult) lines.push(`Last task result: ${this.lastResult}`);
+    if (this.reflexes.did.length) lines.push(`Already done for this request as the user spoke (don't do again): ${this.reflexes.did.join("; ")}`);
     return lines.join("\n");
   }
 }

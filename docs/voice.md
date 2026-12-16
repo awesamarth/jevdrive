@@ -36,6 +36,7 @@ A faster model makes the last command start sooner after you stop talking. Earli
 - The transcript is planned as it grows. A brain call starts when a new instruction begins ("... and then") and every half second otherwise, up to two at a time. Each finished command is run at once; commands that build on each other run in order.
 - While you're still talking, the model also drafts the instruction you're in the middle of. When you pause (0.7 s without new words, key still held) or let go on exactly those words, the draft runs without waiting for another model call. So "open Brave … go to YouTube … search for cats", with pauses, acts at each pause.
 - Replies wait until you pause or let go.
+- Reflexes act before the model answers. "Open <app>" (or launch, switch to, go to) opens the app the moment its name is said, for any installed app. When the words just said name something clickable in the window being worked on ("… go to the displays page"), Jev decides in one step, from the window itself, whether to click it now; it acts only when sure. A clause about typing ("search for …") is left to the model, which writes the text. The model is told what the reflexes did.
 - A `task` runs jevdrive's normal loop on the current window or tab: Jev picks each click from the accessibility tree, and the task stops when its goal (an end state) is reached. Text that has to be typed always comes from your words, never from Jev.
 - Voice is attended: the window being worked on comes to the front.
 - If a command fails, later ones that built on it are dropped and the model gets one chance to fix it or tell you what went wrong.
@@ -68,6 +69,7 @@ Out (every event has `t`, ms since the request began):
 | `say` | something to say out loud |
 | `idle` | no work left |
 | `planned` | everything said in a request has been planned (`commands`: how many) |
+| `reflex` | a reflex fired before the model: `kind` `app` (with `app`) or `click` (with `label`) |
 | `plan`, `plan_call`, `error` | timings and problems |
 
 Every message in and out is also appended, with the time, to `~/.jevdrive/voice.log`.

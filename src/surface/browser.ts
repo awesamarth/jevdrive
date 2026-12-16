@@ -399,6 +399,7 @@ export class BrowserSurface implements Surface {
   /** Turn a snapshot into what Jev sees. Uses the current scroll position / end-of-page state. */
   private build(snap: BrowserSnapshot): Observation {
     this.refs = snap.refs ?? [];
+    this.viewport = snap.viewport;
     if (snap.page?.url !== this.page.url) {
       this.screensDown = 0; // a new page starts at the top
       this.atBottom = false;
@@ -714,11 +715,34 @@ export class BrowserSurface implements Surface {
   }
 
   /** Type caller-supplied text into the one visible field with this name (as listed in `fields`). */
+  /** The page viewport on screen, from the last AX read (refs' frames are in the same points). */
+  private viewport?: { x: number; y: number; w: number; h: number };
+
+  /** Type into the field found by the AX read, addressed by where it is: one call, no semantic query
+   * (that costs ~2 s on a logged-in YouTube). jevdrive's Cua build only (browser_type `at`); undefined
+   * when it can't be used here, so the caller takes the longer path. */
+  private async typeAt(ref: Ref, text: string, submit: boolean): Promise<"done" | undefined> {
+    const f = ref.frame, v = this.viewport;
+    if (!f || !v || !this.isAxRef(ref.ref) || f.w <= 1 || f.h <= 1) return undefined;
+    const at = { x: f.x + f.w / 2 - v.x, y: f.y + f.h / 2 - v.y, viewport_width: v.w };
+    if (at.x < 0 || at.y < 0 || at.x > v.w || at.y > v.h) return undefined;
+    const r = await cua.call<{ effect?: string; enter_pressed?: boolean }>("browser_type", { ...this.tab, at, text: submit ? `${text}\n` : text, replace: true })
+      .catch(() => undefined);
+    if (r?.effect === "confirmed") return "done";
+    if (r?.effect === "suspected_noop") throw new Error(`typed into the field, but it does not show the text afterwards; nothing was submitted`);
+    return undefined;
+  }
+
   private async fill(field: string, text: string, submit: boolean): Promise<ActOutcome> {
     const matches = this.refs.filter((r) => r.actions?.includes("type") && NEAR_VIEWPORT.has(r.visibility ?? "") &&
       (clean(r.name ?? "") || "(unnamed)") === field);
     if (matches.length !== 1) {
       return { ok: false, message: matches.length ? `several visible text fields are named "${field}"` : `the text field "${field}" is no longer on the page` };
+    }
+    try {
+      if (await this.typeAt(matches[0]!, text, submit)) return { ok: true, obs: await this.observeAfterClick() };
+    } catch (e) {
+      return { ok: false, message: e instanceof Error ? e.message.slice(0, 300) : String(e) };
     }
     const ref = this.isAxRef(matches[0]!.ref) ? (await this.semanticField(field))?.ref : matches[0]!.ref;
     if (!ref) return { ok: false, message: `the text field "${field}" could not be addressed for typing` };
@@ -771,7 +795,7 @@ export class BrowserSurface implements Surface {
       });
     if (fast?.effect === "suspected_noop") throw new Error(`typed into the field "${name}", but it does not show the text afterwards; nothing was submitted`);
     if (fast?.effect === "confirmed") {
-      if (submit) await cua.call("browser_type", { ...this.tab, ref, text: "\n", mode: "keystrokes" });
+      if (submit) refused(await cua.call("browser_type", { ...this.tab, ref, text: "\n", mode: "keystrokes" }), name);
       return;
     }
     // The click focuses the field (browser_type types at the caret). A focused search box can stop
@@ -784,7 +808,7 @@ export class BrowserSurface implements Surface {
     });
     // Every read mints new refs and retires the old ones, so each call uses the ref of the read before it.
     let live = name ? (await this.semanticField(name))?.ref ?? ref : ref;
-    await cua.call("browser_type", { ...this.tab, ref: live, text, replace: true });
+    refused(await cua.call("browser_type", { ...this.tab, ref: live, text, replace: true }), name);
     if (name) {
       const after = await this.semanticField(name);
       if (typeof after?.value === "string" && !after.value.includes(text)) {
@@ -792,7 +816,7 @@ export class BrowserSurface implements Surface {
       }
       live = after?.ref ?? live;
     }
-    if (submit) await cua.call("browser_type", { ...this.tab, ref: live, text: "\n", mode: "keystrokes" });
+    if (submit) refused(await cua.call("browser_type", { ...this.tab, ref: live, text: "\n", mode: "keystrokes" }), name);
   }
 
   async screenshot(path: string): Promise<string | undefined> {
@@ -1079,4 +1103,10 @@ export function windowShowsTitle(windowTitle: string, tabTitle: string): boolean
   if (cut === -1) return w === t;
   const [head, tail] = [w.slice(0, cut), w.slice(cut + 1)];
   return t.length > head.length + tail.length && t.startsWith(head) && t.endsWith(tail);
+}
+
+/** Cua can answer an action without an error but with effect "refused" (a stale ref, a field that
+ * won't take focus): nothing was typed. That is a failure, never "typed". */
+function refused(r: { effect?: string; error?: { code?: string } } | undefined, field: string): void {
+  if (r?.effect === "refused") throw new Error(`could not type into the field "${field}" (${r.error?.code ?? "refused"}); nothing was typed`);
 }
