@@ -966,7 +966,19 @@ async function attach(
         tabs?: { tab_id: string; url?: string; title?: string; active?: boolean | null }[];
       }>("get_browser_state", { pid, window_id: win.window_id });
       if (b.status !== "ok" || !b.mutation_allowed) throw new CuaError("get_browser_state", b);
-      const tab = pick ? pick(b.tabs ?? []) : selectBrowserTab(b.tabs ?? [], wantUrl, win.title);
+      const tabs = b.tabs ?? [];
+      let tab = pick ? pick(tabs) : selectBrowserTab(tabs, wantUrl, win.title);
+      if (!pick && !wantUrl && !tab && tabs.length && tabs.every(t => t.active == null)) {
+        // Cua infers selection from window titles. When those aren't unique, use the
+        // visible web area's full URL in this exact window, never the first tab.
+        const ax = await cua.call<AxRead>("get_window_state", {
+          pid, window_id: win.window_id, include_screenshot: false, tree_format: "elements",
+          max_elements: PROBE_ELEMENTS, timeout_ms: 1000,
+        });
+        const web = ax.elements?.find(e => e.role === "AXWebArea" && e.in_web_content);
+        if (web?.url && /^https?:\/\//i.test(web.url)) tab = selectBrowserTab(tabs, web.url);
+        if (!tab && exact) throw new NeedsUserError(`I couldn't identify the selected ${browserName} tab. Select the intended tab and try again.`);
+      }
       if (!b.target_id || !tab?.tab_id) {
         throw new Error(pick
           ? "the opened page could not be told apart from another tab already showing it; select that tab in the browser and run without url (the current tab)"
@@ -974,6 +986,7 @@ async function attach(
       }
       return { win, tab: { target_id: b.target_id, tab_id: tab.tab_id }, tabs: b.tabs ?? [] };
     } catch (e) {
+      if (e instanceof NeedsUserError) throw e;
       const payload: any = e instanceof CuaError ? e.payload : undefined;
       if (!exact && payload?.refusal?.code === "browser_wrong_target_refused" && !notBrowser.has(win.window_id)) {
         // A popup ("Translate this page?") is not a page window: try the next window. With no other

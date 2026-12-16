@@ -85,11 +85,13 @@ export function namedControl(clauseWords: string[], labels: string[]): string | 
   const words = UI_NOUNS.has(clauseWords.at(-1) ?? "") ? clauseWords.slice(0, -1) : clauseWords;
   const last = words.at(-1);
   if (!last || STOP.has(last)) return undefined;
-  const said = new Set(words);
   const hits = new Set<string>();
   for (const label of labels) {
-    const t = tokens(label).filter((w) => !STOP.has(w));
-    if (!t.length || t.length > 4 || t.at(-1) !== last || !t.every((w) => said.has(w))) continue;
+    const t = tokens(label);
+    if (!t.length || t.length > 4 || t.length > words.length || t.at(-1) !== last) continue;
+    if (t.length === 1 && last === "you" && /^(can|could|would|will)$/.test(words.at(-2) ?? "")) continue;
+    // Match the full label as spoken, not a bag of keywords ("can you" ≠ "For you").
+    if (!t.every((w, i) => words[words.length - t.length + i] === w)) continue;
     hits.add(label);
   }
   return hits.size === 1 ? [...hits][0] : undefined;

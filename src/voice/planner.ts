@@ -329,8 +329,13 @@ export class Utterance {
       if (p.cmd.op === "url") {
         const same = SAME_TAB.test(norm(call.text));
         if (same !== SAME_TAB.test(norm(this.text))) return;
-        if (p.cmd.tab === "current" && !same) return;
         if (!call.finished && !call.paused && /\bin(?: the| a)?(?: same| current| this| new)?$/.test(norm(this.text))) return;
+        if (p.cmd.tab === "current" && !same) {
+          // Don't silently discard a navigation when speech recognition lost the tab qualifier.
+          if (norm(call.text) !== norm(this.text)) return;
+          p.cmd = { op: "say", text: "Did you mean the current tab or a new tab?" };
+          p.draft = !call.finished && !call.paused;
+        }
       }
       const search = searchQuery(p.cmd);
       // A partial may have ended at a conjunction inside a title. A newer transcript owns
