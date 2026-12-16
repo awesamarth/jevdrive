@@ -85,8 +85,6 @@ export class VoiceSession {
     });
     const cleared = await clearDeadLocks(join(homedir(), ".jevdrive", "locks"));
     if (cleared.length) this.send({ type: "note", message: `removed ${cleared.length} lock(s) left by an engine that was killed` });
-    // Clicky draws its own cursor for every action; Cua's agent cursor would be a second one.
-    await cua.call("set_agent_cursor_enabled", { enabled: false }).catch(() => {});
     await this.refreshFront();
     this.send({ type: "ready", brain: this.brain.label, apps: names.length });
     void this.checkBrowsers();
@@ -334,6 +332,16 @@ export class VoiceSession {
 
   /** Runs one command. Returns a short note for the brain; a note starting "FAILED:" marks a failure. */
   private async execute(cmd: Command, id: number): Promise<string | undefined> {
+    // Cua silently recreates idle sessions with default cursor settings under the same label.
+    // Clicky supplies the visible action cursor. Reassert this session's setting before input.
+    if (cmd.op === "task" || cmd.op === "keys" || cmd.op === "url") {
+      try {
+        const state = await cua.call("set_agent_cursor_enabled", { enabled: false });
+        if (state.enabled !== false) this.send({ type: "note", message: "Cua did not confirm cursor setting" });
+      } catch (e) {
+        this.send({ type: "note", message: `Cua cursor: ${plainError(e)}` });
+      }
+    }
     switch (cmd.op) {
       case "app": {
         const app = this.appNamed(cmd.name);
@@ -527,6 +535,8 @@ export class VoiceSession {
 
   private async toFront(s: Surface): Promise<void> {
     const ref = s.ref();
+    await this.refreshFront();
+    if (this.front?.pid === ref.pid && this.front.windowId === ref.window_id) return;
     await cua.call("bring_to_front", { pid: ref.pid, window_id: ref.window_id }).catch(() => {});
   }
 
