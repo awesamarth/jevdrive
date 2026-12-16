@@ -6,7 +6,7 @@ import { decideNext, HANDOFF } from "../src/decide/completion";
 import * as jev from "../src/decide/jev";
 import { loadRun, resumeRun, startRun, summarize } from "../src/loop/run";
 import { NativeSurface } from "../src/surface/native";
-import type { Observation } from "../src/surface/types";
+import type { Observation, Surface } from "../src/surface/types";
 
 const candidate = { id: "image:Archive", label: "Archive", role: "AXImage", index: 1, kind: "open" } as const;
 const project: Observation = { snapshotId: "projects", title: "Projects", text: 'AXWindow "Projects"\nAXImage "Archive"', candidates: [candidate] };
@@ -72,7 +72,42 @@ test("verified completion uses the existing last action observation, even at the
   });
 });
 
-test("even confident model completion is unverified and correctable on the exact original window", async () => {
+test("completion is correctable on the original surface without replaying a dismissed selection", async () => {
+  await withFixture(async () => {
+    const url = "https://example.test/document";
+    const open = { id: "button:Labels", label: "Labels", role: "button", kind: "click", index: 0 } as const;
+    const item = { id: "menuitem:Review", label: "Review", role: "menuitem", kind: "click", index: 1 } as const;
+    const page: Observation = { snapshotId: "a", title: "Document", url, text: "Document", candidates: [open] };
+    const menu = { ...page, snapshotId: "b", text: "Document labels", candidates: [open, item] };
+    let current = page;
+    const clicks: string[] = [];
+    const surface: Surface = {
+      kind: "browser", pid: process.pid, appName: "Fixture",
+      ref: () => ({ kind: "browser", browser: "com.google.Chrome", mode: "mine", pid: process.pid, window_id: 1, title: page.title, url }),
+      alive: async () => true, observe: async () => current,
+      act: async c => {
+        clicks.push(c.id);
+        current = c.id === open.id ? menu : { ...page, text: "Document 12:01" };
+        return { ok: true, obs: current };
+      },
+      awaitChange: async () => current = { ...page, text: 'Document 12:02\n- text "Label applied"' },
+      type: async () => { throw Error("unexpected input"); },
+      screenshot: async () => { throw Error("unexpected screenshot"); },
+    };
+    const decide = spyOn(jev, "decide").mockResolvedValueOnce(modelChoice(open.id, 1))
+      .mockResolvedValueOnce(modelChoice(item.id, 1)).mockResolvedValueOnce(modelChoice(open.id, 0.57))
+      .mockResolvedValueOnce(modelChoice(HANDOFF, 1, { verdict: "complete", probability: 0.98 }))
+      .mockResolvedValue(modelChoice(item.id, 1));
+    try {
+      const r = await startRun({ url, goal: "Apply Review" }, { surface });
+      expect(r.final_view?.[1]).toBe("Label applied");
+      expect(r.status).toBe("unverified");
+      current = menu; // stale selection is visible again at resume
+      const resumed = await resumeRun(r.run_id, { guidance: "Check Review" });
+      expect(resumed.reason).toBe("completion_uncertain");
+      expect(clicks).toEqual([open.id, item.id]);
+    } finally { decide.mockRestore(); }
+  });
   await withFixture(async (events) => {
     const complete = modelChoice(HANDOFF, 0.95, { verdict: "complete", probability: 0.96 });
     const decide = spyOn(jev, "decide").mockResolvedValueOnce(complete)

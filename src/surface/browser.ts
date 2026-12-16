@@ -116,6 +116,7 @@ export class BrowserSurface implements Surface {
   /** Pages (URL without #fragment) where a wait ended with no change: not offered there again. */
   private waitedInVain = new Set<string>();
   private pendingRead?: Promise<BrowserSnapshot | "failed">;
+  private watchChange?: Observation;
   /** Off-screen links offered as find_link options in the latest AX read: label key → element token. */
   private readonly offscreenLinks = new Map<string, string>();
 
@@ -414,6 +415,9 @@ export class BrowserSurface implements Surface {
    * clicked through a valid ref.
    */
   async watch(seen: Observation, until: Promise<unknown>): Promise<"same" | "grew" | "changed"> {
+    this.watchChange = undefined;
+    this.pendingRead = undefined;
+    const before = { page: this.page, outline: this.lastOutline };
     let decided = false;
     const arrived = until.then(() => { decided = true; }, () => { decided = true; });
     let latest: BrowserSnapshot | undefined;
@@ -433,7 +437,11 @@ export class BrowserSurface implements Surface {
       latest = snap;
       if (!decided) await Promise.race([sleep(performance.now() - started), arrived]);
     }
-    if (latest) this.build(latest);
+    if (latest) {
+      const observed = this.build(latest);
+      // A static confirmation can arrive during inference without changing any controls.
+      if (clickViewChanged(before, latest)) this.watchChange = observed;
+    }
     return grew ? "grew" : "same";
   }
 
@@ -612,14 +620,26 @@ export class BrowserSurface implements Surface {
   async awaitChange(budgetMs: number): Promise<Observation | undefined> {
     const before: BrowserSnapshot = { page: this.page, outline: this.lastOutline };
     const started = performance.now();
-    let backoff = 100;
+    const changed = this.watchChange;
+    this.watchChange = undefined;
+    if (changed) {
+      this.pendingRead = undefined;
+      return changed;
+    }
+    // Consume the in-flight watch read before issuing newer reads or dispatching a click.
+    const pending = this.pendingRead;
+    this.pendingRead = undefined;
+    if (pending) {
+      const snap = await pending;
+      if (snap !== "failed" && clickViewChanged(before, snap)) return this.build(snap);
+    }
+    // Brief confirmations can disappear between samples with exponential backoff.
     for (;;) {
       const left = budgetMs - (performance.now() - started);
       if (left <= 0) return undefined;
-      await sleep(Math.min(backoff, left));
+      await sleep(Math.min(100, left));
       const snap = await this.snapshot();
       if (clickViewChanged(before, snap)) return this.build(snap);
-      backoff = Math.min(backoff * 2, 400);
     }
   }
 
@@ -644,8 +664,10 @@ export class BrowserSurface implements Surface {
   async act(c: Candidate): Promise<ActOutcome> {
     // A click uses refs from the latest read: let a watch read still in flight finish first (an AX read
     // is fast; a semantic one is waited for only by clicks).
-    if (c.kind === "click" || (c.kind === "find_link" && this.axWarm)) await this.settleWatch();
-    else this.pendingRead = undefined;
+    this.watchChange = undefined;
+    if (c.kind === "click" || (c.kind === "find_link" && this.axWarm)) {
+      if (!(await this.settleWatch())) return { ok: false, retryable: true, message: "page changed before the click" };
+    } else this.pendingRead = undefined;
     if (c.kind === "wait") return this.waitForPage();
     if (c.kind === "scroll_down" || c.kind === "scroll_up") {
       await cua.call("browser_pointer", {
@@ -667,7 +689,9 @@ export class BrowserSurface implements Surface {
     if (c.kind === "type" && c.input) return this.fill(c.label, c.input.text, c.input.submit);
     // The page may have been re-read since this candidate was built (watch); use the current ref.
     try {
-      await this.clickRef(this.current.get(c.id)?.ref ?? c.ref!);
+      const ref = this.current.get(c.id)?.ref;
+      if (!ref) return { ok: false, retryable: true, message: `"${c.label}" is no longer on the page` };
+      await this.clickRef(ref);
     } catch (e) {
       // AX tokens belong to the window's latest read; after any newer read, re-resolve the same option once.
       if (!(e instanceof CuaError) || !/stale_element_token/.test(JSON.stringify(e.payload))) throw e;
@@ -689,12 +713,14 @@ export class BrowserSurface implements Surface {
   }
 
   /** A watch read still in flight when Jev decided becomes the window's latest AX read; use it. */
-  private async settleWatch(): Promise<void> {
+  private async settleWatch(): Promise<boolean> {
     const pending = this.pendingRead;
     this.pendingRead = undefined;
-    if (!pending) return;
+    if (!pending) return true;
     const snap = await pending;
-    if (snap !== "failed" && snap.page?.url === this.page.url) this.build(snap);
+    if (snap === "failed" || snap.page?.url !== this.page.url) return false;
+    this.build(snap);
+    return true;
   }
 
   /** AX element tokens look like `s0000004b:1069`; semantic page refs like `p76:0`. */

@@ -83,6 +83,8 @@ export interface RunRecord {
   reason?: StopReason;
   error?: string;
   options: RunOptions;
+  /** Path into a browser menu, retained across resume so a dismissed selection isn't replayed. */
+  menuPath?: { url: string; ids: string[]; dismissed: boolean };
   history: string[]; // what has been done so far, in plain words; also sent to Jev
   steps: StepLog[];
   snapshot_id?: string;
@@ -202,9 +204,22 @@ export interface RunInput {
 }
 
 const MAX_INPUTS = 10;
-/** How long to watch for an action's follow-up (a confirmation) before handing off unsure: YouTube's
- * playlist toast shows ~3 s after the click (a server round trip). Returns at the first change. */
-const AFTER_ACTION_SETTLE_MS = PAGE_LOAD_BUDGET_MS;
+const QUIET_AFTER_NAV_MS = 1000;
+
+const isMenuItem = (c: Candidate) => /^menuitem(checkbox|radio)?$/.test(c.role);
+
+/** A menu can disappear before the server acknowledges a selection. Track the controls that
+ * led into it, not the fingerprint of the entire page (unrelated content keeps changing). */
+function trackMenu(r: RunRecord, before: Observation, c: Candidate, after: Observation) {
+  const previous = r.menuPath;
+  if (!before.url || before.url !== after.url) { delete r.menuPath; return; }
+  if (c.kind !== "click") return;
+  const appeared = after.candidates.some(item => isMenuItem(item) && !before.candidates.some(old => old.id === item.id));
+  const dismissed = isMenuItem(c) && !after.candidates.some(item => item.id === c.id);
+  if (!appeared && !dismissed) { delete r.menuPath; return; }
+  const prefix = isMenuItem(c) && previous?.url === before.url && !previous.dismissed ? previous.ids : [];
+  r.menuPath = { url: before.url, ids: [...prefix, c.id], dismissed: dismissed && !appeared };
+}
 
 /** Live progress for an in-process caller (the voice session). Optional; nothing changes without it. */
 export interface RunHooks {
@@ -413,6 +428,7 @@ async function drive(
   let surface: Surface | undefined;
   let stepsThisCall = 0;
   let lastObs: Observation | undefined;
+  let preAction: Observation | undefined; // the view the last action was taken on
   const visionClicks: [number, number][] = []; // fractions of the window, for repeat detection
   const visionPrev: { png?: Uint8Array; retried?: boolean } = {}; // screenshot before the last vision click
   let retriedStale = false; // one fresh read + new decision per click when the element token went stale
@@ -441,7 +457,7 @@ async function drive(
       if (r.secret_entry) live.delete(r.run_id);
       else {
         if (lastObs) {
-          r.final_view = finalView(lastObs);
+          r.final_view = finalView(lastObs, FINAL_VIEW_LINES, preAction);
           r.snapshot_id = lastObs.snapshotId;
           r.editable_fields = lastObs.fields;
         }
@@ -477,7 +493,9 @@ async function drive(
     }
     r.totals.cua_ms += performance.now() - t;
 
-    let justActed = false; // the last step acted, and the view has not been re-checked since
+    let navigatedAt = r.steps.length ? -Infinity : performance.now();
+    let obsAt = performance.now(); // when `obs` was read
+    let settleUntil = 0; // until when an action's follow-up (a confirmation) may still arrive
     while (true) {
       if (existsSync(join(r.run_dir, "STOP"))) return finish("stopped", "stopped");
       lastObs = obs;
@@ -494,7 +512,6 @@ async function drive(
       const ask = (o: Observation) =>
         decide({ goal: r.goal, app: surface!.appName, title: o.title, url: o.url, expected, tree: o.text, history: r.history, candidates: o.candidates });
       let d: Decision | undefined;
-      let discarded = 0; // decisions overtaken by the page changing on its own, this step
       const settleBy = performance.now() + PAGE_LOAD_BUDGET_MS;
       let loading = false; // the page was seen changing by itself during this step's decisions
       let view = { ...obs, candidates: [...obs.candidates, ...inputOptions(r, obs)] };
@@ -514,19 +531,31 @@ async function drive(
         // New elements alone don't invalidate pressing one Jev saw. They do invalidate a judgment
         // about what is missing: stopping, handing off, or scrolling to look further.
         const chosen = view.candidates.find((c) => c.id === answer.choice);
+        const outcome = decideNext(answer, r.options.minConfidence);
         const aboutAbsence = !chosen || chosen.kind === "scroll_down" || chosen.kind === "scroll_up" || chosen.kind === "wait" ||
-          decideNext(answer, r.options.minConfidence) !== "act";
-        if (moved === "same" || (moved === "grew" && !aboutAbsence)) { d = answer; break; }
-        // The page changed while Jev was deciding (loading, hydrating): that answer is about a view
-        // that is gone. Count its cost, look again, decide again. Bounded for pages that never settle.
-        discarded++;
+          outcome !== "act";
+        let later: Observation | undefined;
+        if (moved === "same" || (moved === "grew" && !aboutAbsence)) {
+          // Only a fresh navigation needs extra settling. Re-decide on any change, never
+          // apply an old choice to a new snapshot just because its label still exists.
+          const now = performance.now();
+          const left = Math.min(obsAt + QUIET_AFTER_NAV_MS, navigatedAt + PAGE_LOAD_BUDGET_MS, settleBy) - now;
+          if (left > 0 && (aboutAbsence || loading) && outcome !== "model_complete" && surface.awaitChange) {
+            t = performance.now();
+            later = await surface.awaitChange(left);
+            r.totals.cua_ms += performance.now() - t;
+          }
+          if (!later) { d = answer; break; }
+          loading = true;
+        }
         r.totals.jev_ms += answer.ms;
         r.totals.input_tokens += answer.inputTokens;
         r.totals.cost_usd += answer.costUsd;
         await log({ discarded: answer.choice, snapshot_id: obs.snapshotId, reason: "the page changed while Jev was deciding" });
         t = performance.now();
-        obs = lastObs = await surface.observe();
-        r.totals.cua_ms += performance.now() - t;
+        obs = lastObs = later ?? await surface.observe();
+        obsAt = performance.now();
+        r.totals.cua_ms += obsAt - t;
         if (successMatches(r.success, obs)) return matched();
         view = { ...obs, candidates: [...obs.candidates, ...inputOptions(r, obs)] };
       }
@@ -566,20 +595,24 @@ async function drive(
         await save(r);
       };
 
-      const outcome = decideNext(d, r.options.minConfidence);
-      // Unsure right after an action: its confirmation can still be on the way (YouTube's "Saved to
-      // randoms" toast shows after the dialog closes; Jev read the page before it and handed off, Dec 17).
-      // Look again once before handing off; if the view moved, decide on the new view.
-      if (outcome !== "act" && outcome !== "model_complete" && justActed && surface.awaitChange) {
-        justActed = false;
+      const decision = decideNext(d, r.options.minConfidence);
+      const menu = r.menuPath;
+      const replay = decision === "act" && menu?.dismissed && menu.url === obs.url && menu.ids.includes(d.choice);
+      // A proposed replay is not evidence of failure. Wait read-only for confirmation;
+      // if nothing arrives, report uncertainty rather than toggling the selection again.
+      const outcome = replay ? "completion_uncertain" : decision;
+      const left = settleUntil - performance.now();
+      if (outcome !== "act" && outcome !== "model_complete" && left > 0 && surface.awaitChange) {
         t = performance.now();
-        const later = await surface.awaitChange(AFTER_ACTION_SETTLE_MS);
+        const later = await surface.awaitChange(left);
         r.totals.cua_ms += performance.now() - t;
         if (later) {
           await record();
           obs = later;
+          obsAt = performance.now();
           continue;
         }
+        settleUntil = 0;
       }
       if (outcome !== "act") {
         await record();
@@ -592,7 +625,6 @@ async function drive(
         await record();
         return finish("handoff", "no_progress");
       }
-      tried.set(fp, fromHere.add(cand.id));
       if (hooks?.onAction) {
         try { hooks.onAction({ step, kind: cand.kind, label: cand.label, frame: surface.frameOf?.(cand) }); } catch {}
       }
@@ -623,13 +655,18 @@ async function drive(
         await record();
         return finish("handoff", "action_failed");
       }
-      justActed = true;
+      tried.set(fp, fromHere.add(cand.id));
+      if (surface.kind === "browser") trackMenu(r, obs, cand, act.obs);
+      settleUntil = cand.kind === "click" ? performance.now() + PAGE_LOAD_BUDGET_MS : 0;
 
       const oldTitle = obs.title;
       const oldUrl = obs.url;
       const before = obs;
+      preAction = before;
       obs = act.obs;
       lastObs = obs;
+      obsAt = performance.now();
+      if (obs.url !== oldUrl || (!!obs.title && obs.title !== oldTitle)) navigatedAt = obsAt;
       retriedStale = false;
       const next = fingerprint(obs.text, volatile, surface.kind === "browser");
       const titleChanged = !!obs.title && obs.title !== oldTitle;
@@ -803,7 +840,7 @@ const NEXT: Record<StopReason, string> = {
   // Callers with a second GUI tool re-checked the window with it (2 extra calls, ~6–10 s) although
   // final_view already showed the result. final_view is a fresh read of the window, not Jev's opinion.
   inputs_unused: "The success condition matched, but some of your inputs were never typed (see inputs_unused): the task may have finished without them, e.g. a form submitted with empty fields. Check final_view.",
-  model_complete: "Jev judged the goal complete (no success check was given). final_view is a fresh read of the window after the last step: if it shows the goal, you are done; no further check is needed. If something is missing, resume this run_id with guidance.",
+  model_complete: "Jev judged the goal complete (no success check was given). final_view is the window after the last step, with text that appeared after the last action listed right after the title (e.g. a Saved confirmation): if it shows the goal, you are done; do not re-check or reopen anything. If something is missing, resume this run_id with guidance.",
   completion_uncertain: `Jev could not confidently choose between stopping and continuing. Use final_view and top_candidates. ${ACT_YOURSELF}`,
   low_confidence: `Jev was unsure; see top_candidates and the screenshot. ${ACT_YOURSELF}`,
   model_abstained: `Jev found no suitable element; the next step may need typed text. ${ACT_YOURSELF}`,
@@ -827,13 +864,24 @@ export function screenText(o: Observation, lines = 150): string[] {
   return [`${o.title} (${o.url})`, ...dedupe(named)].slice(0, lines);
 }
 
-function finalView(o: Observation, lines = FINAL_VIEW_LINES): string[] {
+function viewLines(o: Observation): string[] {
   if (o.url !== undefined) {
     // Browser: the page and its visible headings / text (outline rows with a quoted name).
     const grab = (role: string) => [...o.text.matchAll(new RegExp(`^\\s*- ${role} "([^"]+)"`, "gm"))].map((m) => m[1]!.trim());
-    return [`${o.title} (${o.url})`, ...dedupe([...grab("heading"), ...grab("statictext"), ...grab("text")])].slice(0, lines);
+    return [`${o.title} (${o.url})`, ...dedupe([...grab("heading"), ...grab("statictext"), ...grab("text")])];
   }
-  return [o.title, ...dedupe(visibleText(o.text).map((t) => t.trim()).filter(Boolean))].slice(0, lines);
+  return [o.title, ...dedupe(visibleText(o.text).map((t) => t.trim()).filter(Boolean))];
+}
+
+/** The window's text, title first. Text that appeared since the last action comes next: the evidence of
+ * what it did (YouTube's "Saved to randoms" toast sat past the first 40 lines of a watch page, so the
+ * agent saw no proof and checked again, Dec 17). */
+function finalView(o: Observation, lines = FINAL_VIEW_LINES, before?: Observation): string[] {
+  const [title, ...rest] = viewLines(o);
+  if (!before) return [title!, ...rest].slice(0, lines);
+  const seen = new Set(viewLines(before));
+  const fresh = rest.filter((l) => !seen.has(l) && l.length <= 120).slice(0, 8);
+  return dedupe([title!, ...fresh, ...rest]).slice(0, lines);
 }
 
 const dedupe = (xs: string[]) => [...new Set(xs)];
@@ -845,6 +893,9 @@ function unusedInputs(r: RunRecord): RunInput[] {
 /** Compact, structured result for the calling agent (MCP tool result / CLI stdout). */
 export function summarize(r: RunRecord) {
   let next = r.secret_entry ? NEXT.secret_entered : r.status === "done" && !r.success ? NEXT.model_complete : r.reason ? NEXT[r.reason] : "Run in progress; call status again.";
+  if (r.menuPath?.dismissed && r.reason === "completion_uncertain") {
+    next = "A menu selection was attempted and the menu closed. Check final_view for confirmation. Do not repeat the action or reopen the menu; if the result is unclear, report it as unconfirmed.";
+  }
   if (r.reason === "error" && !r.surface) next = "Failed before any window was opened (see error). Fix it, then start a new run_task; this run cannot resume.";
   if (r.status === "handoff" && !r.secret_entry && r.editable_fields) {
     next += r.editable_fields.length === 0

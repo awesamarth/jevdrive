@@ -3,7 +3,7 @@ import { createTypeSafeClient } from "./client";
 import type { Candidate } from "../candidates/tree";
 import { completionQuestion, HANDOFF, readCompletion, type CompletionJudgment } from "./completion";
 
-export const JEV_MODEL = "jev-1.14.0";
+export const JEV_MODEL = "jev-1.16.0";
 const PRICE_PER_INPUT_TOKEN = 0.042 / 1_000_000; // USD: TypeSafe lists $42 per billion input tokens; output tokens are free
 // Jev's Choice takes at most 255 options.
 const MAX_CANDIDATES_PER_QUESTION = 250;
