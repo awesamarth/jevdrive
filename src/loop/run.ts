@@ -400,7 +400,10 @@ async function drive(
 ): Promise<RunRecord> {
   const started = performance.now();
   const log = (obj: unknown) => appendFile(join(r.run_dir, "steps.jsonl"), JSON.stringify(obj) + "\n");
-  const recent: string[] = []; // fingerprints seen in this drive, for cycle detection
+  // Actions taken from each state seen in this drive. Coming back to an earlier state is not a cycle
+  // (a playlist tick closes YouTube's dialog: the results page again, Dec 16); taking the same action
+  // from it again is.
+  const tried = new Map<string, Set<string>>();
   let volatile = new Set<string>();
   let release: (() => Promise<void>) | undefined;
   let surface: Surface | undefined;
@@ -536,7 +539,6 @@ async function drive(
         view = { ...view, candidates: menus };
       }
       const fp = fingerprint(obs.text, volatile, surface.kind === "browser");
-      recent.push(fp);
       r.snapshot_id = obs.snapshotId;
       const candidates = view.candidates;
       const step = ++r.totals.steps;
@@ -566,6 +568,12 @@ async function drive(
       }
 
       const cand = byId.get(d.choice)!;
+      const fromHere = tried.get(fp) ?? new Set<string>();
+      if (fromHere.has(cand.id) && cand.kind !== "scroll_down" && cand.kind !== "scroll_up" && !successMatches(r.success, obs)) {
+        await record();
+        return finish("handoff", "no_progress");
+      }
+      tried.set(fp, fromHere.add(cand.id));
       if (hooks?.onAction) {
         try { hooks.onAction({ step, kind: cand.kind, label: cand.label, frame: surface.frameOf?.(cand) }); } catch {}
       }
@@ -626,10 +634,10 @@ async function drive(
 
       if (!r.success && hooks?.matchesAfter?.(before, cand, obs)) return matched();
 
-      // No progress: two no-op actions in a row, or the window returned to a state seen in the last 4 steps.
+      // No progress: two no-op actions in a row. (A cycle, the same action again from a state already
+      // acted on, is caught before acting, above.)
       const noops = r.steps.slice(-2).filter((s) => s.changed === false).length;
-      // A list that scrolled over items it already lists reads the same; that is not a cycle.
-      if ((noops >= 2 || (entry.changed && !act.moved && recent.slice(-4, -1).includes(next))) && !successMatches(r.success, obs)) {
+      if (noops >= 2 && !successMatches(r.success, obs)) {
         return finish("handoff", "no_progress");
       }
     }

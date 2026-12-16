@@ -101,6 +101,16 @@ export async function listTools(): Promise<string[]> {
   return (inventory.tools ?? []).map((t) => t.name);
 }
 
+let inputs: Promise<Map<string, Set<string>>> | undefined;
+/** Whether the daemon's `tool` takes the argument `name` (its input schema lists it). */
+export async function accepts(tool: string, name: string): Promise<boolean> {
+  inputs ??= getDriver().listToolsJson().then((s) => {
+    const tools = (JSON.parse(s) as { tools?: { name: string; input_schema?: any; inputSchema?: any }[] }).tools ?? [];
+    return new Map(tools.map((t) => [t.name, new Set(Object.keys((t.input_schema ?? t.inputSchema)?.properties ?? {}))]));
+  }).catch(() => new Map());
+  return (await inputs).get(tool)?.has(name) ?? false;
+}
+
 export async function shutdown(): Promise<void> {
   if (driver && session) {
     const label = await session.catch(() => undefined);
@@ -109,6 +119,7 @@ export async function shutdown(): Promise<void> {
   await driver?.shutdown();
   driver = undefined;
   session = undefined;
+  inputs = undefined;
 }
 
 export interface WindowRef {

@@ -694,6 +694,9 @@ export class BrowserSurface implements Surface {
 
   private async clickRef(ref: string, offscreen = false): Promise<void> {
     if (this.isAxRef(ref)) {
+      // In view: a trusted click where it is drawn. Pages that act on pointer events ignore AXPress
+      // (YouTube's "Save to playlist" closed its menu and opened nothing, Dec 16).
+      if (!offscreen && await this.pointerClick(ref)) return;
       // AXPress through the window: background, works on off-screen elements too.
       await cua.call("click", { pid: this.pid, window_id: this.windowId, element_token: ref, post_action_wait: "none" }); // we read the page next
       return;
@@ -709,6 +712,25 @@ export class BrowserSurface implements Surface {
     }
     // Off-screen links require the explicit background route. No direct URL navigation and no foreground input.
     await cua.call("browser_click", { ...this.tab, ref, input_route: "dom_event" });
+  }
+
+  /** Trusted click at the centre of an AX element in the viewport. Cua scales the point to CSS px
+   * (browser_click `viewport_width`, jevdrive's build; a daemon without it would click off by the page
+   * zoom, so it is not used there). False when it can't be used here; the caller presses it. */
+  private async pointerClick(token: string): Promise<boolean> {
+    const f = this.refs.find((r) => r.ref === token)?.frame, v = this.viewport;
+    if (!f || !v || f.w <= 1 || f.h <= 1 || !(await cua.accepts("browser_click", "viewport_width"))) return false;
+    const x = f.x + f.w / 2 - v.x, y = f.y + f.h / 2 - v.y;
+    if (x < 0 || y < 0 || x > v.w || y > v.h) return false;
+    try {
+      if (process.env.JEVDRIVE_TRACE) process.stderr.write(`pointer click ${token} at ${Math.round(x)},${Math.round(y)} (frame ${f.x},${f.y} ${f.w}x${f.h})\n`);
+      await cua.call("browser_click", { ...this.tab, x, y, viewport_width: v.w });
+      return true;
+    } catch (e) {
+      // Trusted input refuses when it can't stay in the background, or for a page-owned dialog.
+      if (e instanceof CuaError) return false;
+      throw e;
+    }
   }
 
   /** Element token of the link named `label` in the page (and section), or undefined to fall back.
