@@ -609,6 +609,20 @@ export class BrowserSurface implements Surface {
     return `Page: ${this.page.title ?? ""} (${this.page.url ?? ""})\nScroll position: ${pos}${this.atBottom ? " (reached the end of the page)" : ""}\n`;
   }
 
+  async awaitChange(budgetMs: number): Promise<Observation | undefined> {
+    const before: BrowserSnapshot = { page: this.page, outline: this.lastOutline };
+    const started = performance.now();
+    let backoff = 100;
+    for (;;) {
+      const left = budgetMs - (performance.now() - started);
+      if (left <= 0) return undefined;
+      await sleep(Math.min(backoff, left));
+      const snap = await this.snapshot();
+      if (clickViewChanged(before, snap)) return this.build(snap);
+      backoff = Math.min(backoff * 2, 400);
+    }
+  }
+
   /** Re-read with backoff until the page's URL, title or content changes (focus alone doesn't count). */
   private async waitForPage(): Promise<ActOutcome> {
     const before: BrowserSnapshot = { page: this.page, outline: this.lastOutline };

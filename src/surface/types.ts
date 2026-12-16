@@ -58,6 +58,9 @@ export interface Surface {
   /** Vision fallback (native windows): a screenshot to decide from, and a pixel click on it. */
   visionShot?(): Promise<VisionShot>;
   clickAt?(x: number, y: number, captureId: string): Promise<ActOutcome>;
+  /** The view once it changes again, within budgetMs, or undefined if it holds still (what an action
+   * sets off after its first effect: a confirmation toast after a dialog closes). */
+  awaitChange?(budgetMs: number): Promise<Observation | undefined>;
   alive(): Promise<boolean>;
   ref(): SurfaceRef;
   /** Where an option's element is on screen (points, top-left origin), when the latest read knows. */

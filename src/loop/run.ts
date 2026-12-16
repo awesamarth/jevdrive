@@ -202,6 +202,9 @@ export interface RunInput {
 }
 
 const MAX_INPUTS = 10;
+/** How long to watch for an action's follow-up (a confirmation) before handing off unsure: YouTube's
+ * playlist toast shows ~3 s after the click (a server round trip). Returns at the first change. */
+const AFTER_ACTION_SETTLE_MS = PAGE_LOAD_BUDGET_MS;
 
 /** Live progress for an in-process caller (the voice session). Optional; nothing changes without it. */
 export interface RunHooks {
@@ -474,6 +477,7 @@ async function drive(
     }
     r.totals.cua_ms += performance.now() - t;
 
+    let justActed = false; // the last step acted, and the view has not been re-checked since
     while (true) {
       if (existsSync(join(r.run_dir, "STOP"))) return finish("stopped", "stopped");
       lastObs = obs;
@@ -563,6 +567,20 @@ async function drive(
       };
 
       const outcome = decideNext(d, r.options.minConfidence);
+      // Unsure right after an action: its confirmation can still be on the way (YouTube's "Saved to
+      // randoms" toast shows after the dialog closes; Jev read the page before it and handed off, Dec 17).
+      // Look again once before handing off; if the view moved, decide on the new view.
+      if (outcome !== "act" && outcome !== "model_complete" && justActed && surface.awaitChange) {
+        justActed = false;
+        t = performance.now();
+        const later = await surface.awaitChange(AFTER_ACTION_SETTLE_MS);
+        r.totals.cua_ms += performance.now() - t;
+        if (later) {
+          await record();
+          obs = later;
+          continue;
+        }
+      }
       if (outcome !== "act") {
         await record();
         return finish(outcome === "model_complete" ? "unverified" : "handoff", outcome);
@@ -605,6 +623,7 @@ async function drive(
         await record();
         return finish("handoff", "action_failed");
       }
+      justActed = true;
 
       const oldTitle = obs.title;
       const oldUrl = obs.url;
