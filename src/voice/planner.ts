@@ -8,7 +8,7 @@ import type { Brain, Turn } from "./brain";
 
 export type Command =
   | { op: "app"; name: string }
-  | { op: "url"; url: string; browser?: string }
+  | { op: "url"; url: string; browser?: string; tab?: "new" | "current" }
   | { op: "task"; goal: string; app?: string; inputs?: { text: string; field?: string; submit?: boolean }[]; reflex?: boolean }
   | { op: "keys"; keys: string }
   | { op: "say"; text: string }
@@ -48,7 +48,7 @@ About you (answer honestly when asked):
 
 Reply with commands, one JSON object per line, nothing else:
 {"op":"app","name":"<app>"}  open or switch to an app
-{"op":"url","url":"https://...","browser":"<app, if named>"}  open a site in a new tab
+{"op":"url","url":"https://...","browser":"<app, if named>","tab":"new"}  navigate directly. Use "tab":"current" ONLY if explicitly asked for this/same/current tab. Never type a destination URL into a page field or use keys for navigation.
 {"op":"search","query":"<query>"}  search the current site or app, nothing further. Correct obvious speech recognition errors in names.
 {"op":"task","goal":"<end state>","inputs":[{"text":"<exact text>","submit":true}]}  clicks and typing in the current app or tab, done by the UI agent. goal: the end state the user asked for, no further ("search results for cat videos are showing"). inputs only when typing: the user's words, or text you write for them; submit presses Enter. Add "app" for another app.
 {"op":"keys","keys":"cmd+t"}  a key or shortcut in the current app
@@ -83,6 +83,7 @@ export function parseLine(line: string): { cmd: Command; draft: boolean } | unde
   if (!c || typeof c !== "object" || !OPS.has(c.op)) return undefined;
   if (c.op === "app" && typeof c.name !== "string") return undefined;
   if (c.op === "url" && (typeof c.url !== "string" || !/^https?:\/\//.test(c.url))) return undefined;
+  if (c.op === "url" && c.tab !== undefined && c.tab !== "new" && c.tab !== "current") return undefined;
   if (c.op === "task" && typeof c.goal !== "string") return undefined;
   if (c.op === "task" && c.inputs !== undefined) {
     if (!Array.isArray(c.inputs)) return undefined;
@@ -117,6 +118,7 @@ const MIN_GAP_MS = Number(process.env.JEVDRIVE_VOICE_GAP_MS ?? 500);
 /** The user just started a new instruction ("... and then"): the one before it is finished. Plan at once,
  * past the gap and the cap: this is the moment a command becomes ready. Other moments still get calls. */
 const BOUNDARY = /(?:^|\s)(?:and|then|also|after that|next|phir|fir|aur|uske baad)$/i;
+const SAME_TAB = /\b(?:same|current|this|existing|active) tab\b|\b(?:isi|issi) tab (?:me|mein)\b/i;
 /** No new words for this long while the key is held: the user paused, so what they said so far is finished. */
 const PAUSE_MS = Number(process.env.JEVDRIVE_VOICE_PAUSE_MS ?? 700);
 
@@ -322,6 +324,14 @@ export class Utterance {
     const onLine = (line: string, p = parseLine(line)) => {
       if (!p || call.controller.signal.aborted) return;
       lines++;
+      // A site name can be followed by a tab qualifier. An earlier partial cannot choose
+      // a new tab after the speaker has specified the current one (or vice versa).
+      if (p.cmd.op === "url") {
+        const same = SAME_TAB.test(norm(call.text));
+        if (same !== SAME_TAB.test(norm(this.text))) return;
+        if (p.cmd.tab === "current" && !same) return;
+        if (!call.finished && !call.paused && /\bin(?: the| a)?(?: same| current| this| new)?$/.test(norm(this.text))) return;
+      }
       const search = searchQuery(p.cmd);
       // A partial may have ended at a conjunction inside a title. A newer transcript owns
       // the query; an older call may still supply the navigation preceding it.

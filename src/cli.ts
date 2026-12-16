@@ -17,7 +17,7 @@ const USAGE = `jevdrive: cheap, fast computer use. Jev decides, Cua Driver acts.
 
 Usage:
   jevdrive run <goal> --app <name|bundle-id> [--window <title part>] [--max-steps N]
-  jevdrive run <goal> --url <url> [--app Brave|Chrome|Edge] [--browser isolated|mine] [--max-steps N]
+  jevdrive run <goal> --url <url> [--app Brave|Chrome|Edge] [--browser isolated|mine] [--tab new|current] [--max-steps N]
   jevdrive run <goal> --app Brave                    (your Brave, current tab; same for Chrome/Edge)
   jevdrive resume <run_id> [--guidance <text>] [--type <text> [--field <name>] [--submit] [--secret]] [--max-steps N]
   jevdrive status [run_id]
@@ -32,6 +32,8 @@ Usage:
   jevdrive voice login          sign in with ChatGPT so your plan powers the voice brain
 
 Step limit: 12 by default, 1–50 per call. Use resume to continue a handoff or correct an unverified stop.
+With --url, --tab current navigates the selected tab in your browser (implies --browser mine).
+Otherwise --url starts isolated, or opens a new tab with --browser mine.
 Run accepts --expect-title <exact title> or --expect-url <exact browser URL> to verify completion,
 and --input <text> (repeatable) for text the task needs; Jev types it when a field is visible. Not for secrets.
 --fill "<field>=<text>" (repeatable) types <text> into the field with that visible name (split at the first =).
@@ -62,6 +64,7 @@ const { values, positionals } = parseArgs({
     guidance: { type: "string" },
     url: { type: "string" },
     browser: { type: "string" },
+    tab: { type: "string" },
     type: { type: "string" },
     field: { type: "string" },
     submit: { type: "boolean" },
@@ -97,6 +100,7 @@ async function main(): Promise<number> {
     case "run": {
       if (!arg || !(values.app || values.url || values.browser)) throw new Error("usage: jevdrive run <goal> --app <name> | --url <url> | --browser isolated|mine");
       if (values.browser && values.browser !== "isolated" && values.browser !== "mine") throw new Error("--browser must be isolated or mine");
+      if (values.tab !== undefined && values.tab !== "new" && values.tab !== "current") throw new Error("--tab must be new or current");
       const title = values["expect-title"], url = values["expect-url"];
       if (title !== undefined && url !== undefined) throw new Error("supply only one of --expect-title and --expect-url");
       const r = await startRun({
@@ -104,6 +108,7 @@ async function main(): Promise<number> {
         app: values.app,
         window: values.window,
         url: values.url,
+        tab: values.tab,
         browser: values.browser as "isolated" | "mine" | undefined,
         success: title !== undefined ? { window_title_is: title } : url !== undefined ? { url_is: url } : undefined,
         inputs: [...(values.input ?? []).map((text) => ({ text })), ...(values.fill ?? []).map(fieldInput)],

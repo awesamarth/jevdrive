@@ -152,8 +152,12 @@ export class BrowserSurface implements Surface {
   /** Open (or attach to) a browser and optionally go to `url`. */
   static async open(
     mode: BrowserMode,
-    opts: { url?: string; windowTitle?: string; browser?: string; claim?: (pid: number) => Promise<void> } = {},
+    opts: { url?: string; tab?: "new" | "current"; windowTitle?: string; browser?: string; claim?: (pid: number) => Promise<void> } = {},
   ): Promise<BrowserSurface> {
+    const current = opts.tab === "current";
+    if (current && (mode !== "mine" || !opts.url || !/^https?:\/\//i.test(opts.url) || !URL.canParse(opts.url))) {
+      throw new Error("current tab requires an HTTP(S) URL and browser mine");
+    }
     const named = resolveBrowser(opts.browser);
     if (opts.browser && !named) {
       throw new Error(
@@ -176,6 +180,23 @@ export class BrowserSurface implements Surface {
       await opts.claim?.(pid);
       app = named ?? (await appOfPid(pid)) ?? CHROMIUM_BROWSERS[0]!;
     } else {
+      if (current) {
+        // Choose an existing visible browser window once. Bind that exact window or fail;
+        // never launch, switch windows on refusal, or select a tab by the destination URL.
+        const { windows } = await cua.call<{ windows: any[] }>("list_windows", {});
+        const matches = windows.filter(w => w.layer === 0 && w.is_on_screen && w.on_current_space !== false &&
+          w.title && w.kind !== "window_sharing_indicator" && resolveBrowser(w.app_name) &&
+          (!named || named.name === w.app_name) && (!opts.windowTitle || w.title.toLowerCase().includes(opts.windowTitle.toLowerCase())));
+        const win = cua.pickWindow(matches);
+        if (!win || (matches.length > 1 && matches.some(w => w !== win &&
+            (!Number.isInteger(w.z_index) || !Number.isInteger(win.z_index) || w.z_index === win.z_index)))) {
+          throw new Error("cannot identify the current browser window; select it first");
+        }
+        await opts.claim?.(win.pid);
+        const s = await BrowserSurface.selected(resolveBrowser(win.app_name)!, win.pid, win.window_id);
+        await s.navigate(opts.url!);
+        return s;
+      }
       app = named ?? (await frontmostRunningBrowser()) ?? CHROMIUM_BROWSERS[0]!;
       // Identify and claim the process before opening a new tab in it.
       const launchArgs = { bundle_id: app.bundleId };
@@ -241,7 +262,8 @@ export class BrowserSurface implements Surface {
   }
 
   async navigate(url: string): Promise<void> {
-    await cua.call("browser_navigate", { ...this.tab, url });
+    const r = await cua.call<{ status: string }>("browser_navigate", { ...this.tab, url });
+    if (r.status !== "ok") throw new CuaError("browser_navigate", r);
   }
 
   setGoal(goal: string): void {

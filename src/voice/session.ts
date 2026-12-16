@@ -49,8 +49,6 @@ export class VoiceSession {
   private lastResult?: string;
   private t0 = performance.now();
   private aliases = new Map<string, string>();
-  /** Tabs this session opened: a later site may replace their page (never a tab of the user's). */
-  private ownTabs = new WeakSet<Surface>();
   /** Browsers macOS doesn't let Cua work inside (no per-app grant yet). */
   private blocked = new Set<string>();
   /** This request's reflexes: what fired, and what they did (told to the brain). */
@@ -358,9 +356,18 @@ export class VoiceSession {
       case "url": {
         if (ISOLATED) {
           const cur = this.target?.surface;
-          if (cur instanceof BrowserSurface && cur.mode === "isolated" && (await cur.alive())) await cur.navigate(cmd.url);
-          else this.target = { app: "Google Chrome", surface: await BrowserSurface.open("isolated", { url: cmd.url }) };
+          if (cmd.tab === "current") {
+            if (!(cur instanceof BrowserSurface) || cur.mode !== "isolated" || !(await cur.alive())) return "FAILED:no current isolated tab";
+            await cur.navigate(cmd.url);
+          } else this.target = { app: "Google Chrome", surface: await BrowserSurface.open("isolated", { url: cmd.url }) };
           await this.toFront(this.target!.surface!);
+          return undefined;
+        }
+        if (cmd.tab === "current") {
+          // Bind the selected tab now, not a stale task's tab. Never fall back to macOS open.
+          const surface = await BrowserSurface.open("mine", { browser: cmd.browser, tab: "current", url: cmd.url });
+          this.target = { app: surface.appName, surface };
+          await this.toFront(surface);
           return undefined;
         }
         const browser = this.browserFor(cmd.browser);
@@ -382,22 +389,7 @@ export class VoiceSession {
           return `opened, but can't work inside ${chromium.name} until the user allows it (they were told how)`;
         }
         try {
-          const host = hostOf(cmd.url);
-          // Already there: the tab we work in, or the tab the user is looking at, is on that site.
-          const cur = this.target?.surface;
-          if (cur instanceof BrowserSurface && cur.appName === chromium.name && (await cur.alive())) {
-            if (hostOf((cur.ref() as { url?: string }).url) === host) { await this.toFront(cur); return "already open"; }
-            // A tab we opened: go there in it instead of stacking another tab.
-            if (this.ownTabs.has(cur)) { await cur.navigate(cmd.url); await this.toFront(cur); return undefined; }
-          }
-          const seen = await BrowserSurface.open("mine", { browser: chromium.name });
-          if (hostOf((seen.ref() as { url?: string }).url) === host) {
-            this.target = { app: chromium.name, surface: seen };
-            await this.toFront(seen);
-            return "already open in the tab in front";
-          }
-          const s = await BrowserSurface.open("mine", { url: cmd.url, browser: chromium.name });
-          this.ownTabs.add(s);
+          const s = await BrowserSurface.open("mine", { url: cmd.url, browser: chromium.name, tab: "new" });
           this.target = { app: chromium.name, surface: s };
           await this.toFront(s);
           return undefined;
@@ -619,8 +611,4 @@ function plainError(e: unknown): string {
 function searchField(fields: string[] = []): string | undefined {
   const matches = fields.filter(f => /^search(?: box| field)?$/i.test(f.trim()));
   return matches.length === 1 ? matches[0] : undefined;
-}
-
-function hostOf(url?: string): string {
-  try { return new URL(url ?? "").host.replace(/^(www|m)\./, ""); } catch { return ""; }
 }

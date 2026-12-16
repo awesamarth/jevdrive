@@ -17,11 +17,13 @@ Use the MCP tools (`run_task`, `run_tasks`, `resume`, `status`, `stop`) when the
 | Web page, fresh browser profile (no logins) | `{goal, url}` | `jevdrive run "<goal>" --url https://...` |
 | Web page in the user's own browser (logins) | `{goal, app: "Brave", browser: "mine", url?}` | `jevdrive run "<goal>" --app Brave --browser mine [--url ...]` |
 
+Only when explicitly asked to navigate the **same tab**, pass `{goal, app: "Brave", browser: "mine", url, tab: "current"}` or `jevdrive run "<goal>" --app Brave --browser mine --url https://example.com --tab current`. This replaces the selected tab's page. If selection fails, don't retry on a different tab. `tab` requires `url`; `current` implies `mine` and is incompatible with `isolated`.
+
 Optional: `window` (initial window title substring), `max_steps` (default 12), and `success` (`{window_title_is: "…"}` or `{url_is: "https://…"}`; CLI: `--expect-title` / `--expect-url`). When you know the final window title or URL exactly (a folder, page or article name), pass it: the run stops the moment it matches and returns `done`, with no completion guesswork or extra turn. Give one only if matching it is enough to prove the goal. An expected URL is checked, not opened directly.
 
 **Text the task needs:** if you already know it (a search term, form values), pass it up front in `inputs`, e.g. `[{"text": "AbortController"}]` (optional `field`, `submit`; CLI: `--input <text>`, or `--fill "<field>=<text>"` to name the field). Each text is typed exactly as given: pass only the value (`https://example.com`, not `Website: https://example.com`) and name the field in `field`. Jev types each one once, into the right field when it appears, so there is no handoff for it. Not for passwords: inputs go to Jev and the run log.
 
-Describe the end state, not a list of clicks: "The Bluetooth page is open in System Settings", "Calculator shows the completed result of 6 + 9". Distinguish opening an item from seeing it listed. Jev decides each step. With `browser: "mine"` a `url` opens in a new tab; the user's other tabs are left alone. For any task on a known website, pass its `url` (e.g. `https://news.ycombinator.com`): without one, the run works on whatever the current tab shows and cannot type an address.
+Describe the end state, not a list of clicks: "The Bluetooth page is open in System Settings", "Calculator shows the completed result of 6 + 9". Distinguish opening an item from seeing it listed. Jev decides each step. With `browser: "mine"` a `url` opens in a new tab by default (`tab: "new"`); the user's other tabs are left alone. For any task on a known website, pass its `url` (e.g. `https://news.ycombinator.com`): without one, the run works on whatever the current tab shows and cannot type an address.
 
 ## Read the result
 

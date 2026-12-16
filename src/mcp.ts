@@ -39,8 +39,9 @@ const task = {
     .min(1)
     .describe("The end state in plain words, not a list of clicks. Good: 'The Bluetooth page is open in System Settings'. Bad: 'Click Bluetooth'."),
   app: z.string().optional().describe("Native app name or bundle id. A Chromium browser name ('Chrome', 'Brave', 'Edge') means a browser run."),
-  url: z.string().optional().describe("Browser runs: open this URL first (in a new tab). Give it whenever the task is on a known website; without it the run works on the current tab and cannot type an address."),
-  browser: z.enum(["isolated", "mine"]).optional().describe("'isolated' = fresh profile, no logins (default with url); 'mine' = the user's running browser (url opens in a new tab)."),
+  url: z.string().optional().describe("Browser runs: open this URL first (new tab by default). Give it whenever the task is on a known website; without it the run works on the current tab and cannot type an address."),
+  browser: z.enum(["isolated", "mine"]).optional().describe("'isolated' = fresh profile, no logins (default with url); 'mine' = the user's running browser."),
+  tab: z.enum(["new", "current"]).optional().describe("Only with url. Use current ONLY when the user explicitly asks to navigate the same tab; implies browser mine. Otherwise open a new tab."),
   window: z.string().optional().describe("Part of the starting window's title, when the app has several windows."),
   success: z
     .object({
@@ -80,8 +81,8 @@ function successOf(s: TaskArgs["success"]): SuccessCondition | undefined {
   return title !== undefined ? { window_title_is: title } : { url_is: url! };
 }
 
-const runOne = async ({ goal, app, url, browser, window, success, inputs, max_steps }: TaskArgs) =>
-  summarize(await startRun({ goal, app, url, browser, window, success: successOf(success), inputs, options: { maxSteps: capSteps(max_steps) } }));
+const runOne = async ({ goal, app, url, tab, browser, window, success, inputs, max_steps }: TaskArgs) =>
+  summarize(await startRun({ goal, app, url, tab, browser, window, success: successOf(success), inputs, options: { maxSteps: capSteps(max_steps) } }));
 
 export async function serveMcp(): Promise<void> {
   const server = new McpServer({ name: "jevdrive", version: "0.0.0" }, { instructions: INSTRUCTIONS });

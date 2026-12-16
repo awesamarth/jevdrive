@@ -1,6 +1,6 @@
 # jevdrive voice
 
-Talk, and the work starts while you're still talking. `jevdrive voice` takes a live transcript, has a model of your choice turn it into commands as the words come in, and runs each command as soon as it is complete: open an app, open a site in a new tab, click and type in the current window (Jev picks each click), press keys, or answer out loud.
+Talk, and the work starts while you're still talking. `jevdrive voice` takes a live transcript, has a model of your choice turn it into commands as the words come in, and runs each command as soon as it is complete: open an app, navigate a browser tab, click and type in the current window (Jev picks each click), press keys, or answer out loud.
 
 It is the engine behind [Clicky that clicks](https://github.com/awesamarth/clicky), a fork of Farza's Clicky. Any app can use it.
 
@@ -38,6 +38,7 @@ A faster model makes the last command start sooner after you stop talking. Earli
 - Replies wait until you pause or let go.
 - Reflexes act before the model answers. "Open <app>" (or launch, switch to, go to) opens the app the moment its name is said, for any installed app. When the words just said name something clickable in the window being worked on ("… go to the displays page"), Jev decides in one step, from the window itself, whether to click it now; it acts only when sure. The model is told what the reflexes did.
 - On an HTTPS page with a clearly labelled search field, a simple “search for …” can run locally at pause or release. The exact words come from the transcript. Voice checks the selected page and resolves the field again before typing. Compound requests and corrections still go to the planner. For a search-only command, a changed title containing the query can establish completion without another click or scroll.
+- A site opens in a new tab by default. Say “open example.com in the same tab” to navigate the selected tab instead. This uses Cua's browser navigation, not a page search field. If the tab can't be identified or navigation is refused, Clicky stops rather than opening another tab.
 - A `task` runs jevdrive's normal loop on the current window or tab: Jev picks each click from the accessibility tree, and the task stops when its goal (an end state) is reached. Text that has to be typed always comes from your words, never from Jev.
 - Voice is attended: the window being worked on comes to the front.
 - If a command fails, voice stops that plan and reports the failure. It does not ask the model to retry the request on whatever tab is now selected.

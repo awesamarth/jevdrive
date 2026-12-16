@@ -182,6 +182,8 @@ export interface StartInput {
   window?: string;
   /** Browser runs: start at this URL. */
   url?: string;
+  /** With a URL, use "current" only on explicit request. Implies browser "mine". */
+  tab?: "new" | "current";
   /** Browser runs: "isolated" (fresh profile, default with a url) or "mine" (your browser with its logins). */
   browser?: BrowserMode;
   success?: SuccessCondition;
@@ -267,8 +269,13 @@ function namedInput(r: RunRecord, obs: Observation, resolve?: RunHooks["inputFie
 }
 
 export async function startRun(input: StartInput, extras: RunExtras = {}): Promise<RunRecord> {
+  if (input.tab !== undefined) {
+    if (input.tab !== "current" && input.tab !== "new") throw new Error("tab must be new or current");
+    if (!input.url || extras.surface) throw new Error("tab requires a URL and no pre-bound surface");
+    if (input.tab === "current" && input.browser === "isolated") throw new Error("current tab requires browser mine");
+  }
   const browserMode: BrowserMode | undefined =
-    input.browser ?? (input.url ? "isolated" : resolveBrowser(input.app) ? "mine" : undefined);
+    input.browser ?? (input.tab === "current" ? "mine" : input.url ? "isolated" : resolveBrowser(input.app) ? "mine" : undefined);
   if (!browserMode && !input.app) throw new Error("give an app (native runs) or a url / browser mode (browser runs)");
   const options = resolveRunOptions(input.options);
   const success = input.success && normalizeSuccess(input.success, browserMode !== undefined);
@@ -304,7 +311,7 @@ export async function startRun(input: StartInput, extras: RunExtras = {}): Promi
     return await drive(r, async (claim) =>
       extras.surface ? extras.surface
       : browserMode
-        ? BrowserSurface.open(browserMode, { url: input.url, windowTitle: input.window, browser: input.app, claim })
+        ? BrowserSurface.open(browserMode, { url: input.url, tab: input.tab, windowTitle: input.window, browser: input.app, claim })
         : NativeSurface.open(input.app!, input.window),
     undefined, extras.hooks);
   } finally { await releaseRun(); }
