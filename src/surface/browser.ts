@@ -43,6 +43,11 @@ const staleAx = (elements: AxRead["elements"]) => {
 };
 /** axRead: the window still shows our tab's previous page while the tab navigates. */
 const NAVIGATING = Symbol("navigating");
+/** axRead: our tab's page, but its AX tree is still filling in (controls without AXPress). */
+const STALE = Symbol("stale");
+/** How long a stale AX read is read again before falling back to a semantic read. Chrome fills the tree
+ * in within ~2 s of turning AX on; a semantic read of a long page costs ~10 s (Wikipedia, Dec 16). */
+const STALE_AX_WAIT_MS = 2500;
 /** What a read returns meanwhile: not ready (read() polls again, then reads by tab id). */
 const NAVIGATING_SNAPSHOT: BrowserSnapshot = Object.freeze({ status: "loading", refs: [], content_refs: [], outline: "" }) as BrowserSnapshot;
 
@@ -249,7 +254,14 @@ export class BrowserSurface implements Surface {
     // Before AX is on, take whichever answers first: semantic, or AX once warmUp finishes (at once
     // when the browser already had accessibility on).
     if (this.axWarm) {
-      const ax = await this.axRead(afterClick && waitNavigation);
+      let ax = await this.axRead(afterClick && waitNavigation);
+      // Stale: read AX again shortly instead of a semantic read of the whole page.
+      const until = performance.now() + STALE_AX_WAIT_MS;
+      while (ax === STALE && performance.now() < until) {
+        await sleep(150);
+        ax = await this.axRead(false);
+      }
+      if (ax === STALE) return this.semanticRead();
       if (ax !== NAVIGATING) return ax ?? this.semanticRead();
       // Our tab is on its way to a new page and the window still shows the old one: not ready yet.
       // read() polls again, and reads by tab id (semantic) only when this outlasts its budget.
@@ -263,7 +275,7 @@ export class BrowserSurface implements Surface {
     this.axAfterWarm ??= this.warming
       .then(async () => {
         const ax = this.axWarm ? await this.axRead() : undefined;
-        return ax && ax !== NAVIGATING ? ax : semantic;
+        return ax && ax !== NAVIGATING && ax !== STALE ? ax : semantic;
       })
       .finally(() => { this.axAfterWarm = undefined; });
     return Promise.any([semantic, this.axAfterWarm]).catch(() => semantic);
@@ -289,7 +301,7 @@ export class BrowserSurface implements Surface {
   /** Undefined when the AX read is stale: for up to ~2 s after Chrome's accessibility turns on, Cua
    * 0.73 returns page links without AXPress (cached), and they can't be pressed (suspected_noop). A
    * ready Chrome link always has AXPress, so one without it means: use the semantic read this time. */
-  private async axRead(probe = false): Promise<BrowserSnapshot | typeof NAVIGATING | undefined> {
+  private async axRead(probe = false): Promise<BrowserSnapshot | typeof NAVIGATING | typeof STALE | undefined> {
     // After a click, a full read of a long page (0.4–1.1 s on Wikipedia) mostly finds the old page while
     // the new one loads. The window's AXWebArea comes within the first ~70 nodes of the walk: reading only
     // those (~25 ms) says whether the old page is still drawn. Full read once it is not, or when unsure.
@@ -321,7 +333,7 @@ export class BrowserSurface implements Surface {
     }
     // After a click, a stale read is a page still settling: poll again (read() falls back to the semantic
     // read only when its budget runs out). Elsewhere, read by tab id this time.
-    if (staleAx(ax.elements)) return probe ? NAVIGATING : undefined;
+    if (staleAx(ax.elements)) return probe ? NAVIGATING : STALE;
     return axSnapshot(ax, tab.url);
   }
 
