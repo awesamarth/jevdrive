@@ -17,7 +17,7 @@ import { CHROMIUM_BROWSERS, resolveBrowser } from "../surface/browsers";
 import type { Surface } from "../surface/types";
 import { makeBrain, type Brain, type Turn } from "./brain";
 import pkg from "../../package.json";
-import { searchTask, systemPrompt, Utterance, type Command } from "./planner";
+import { searchQuery, searchTask, systemPrompt, Utterance, type Command } from "./planner";
 import { appAliases, appAt, clause, literalSearch, namedControl, searchResult, words } from "./reflex";
 
 const run = promisify(execFile);
@@ -454,9 +454,8 @@ export class VoiceSession {
           onAction: (a) => this.send({ type: "point", id, label: a.label, kind: a.kind, ...(a.frame ? { frame: a.frame } : {}) }),
           onStep: (s) => this.send({ type: "step", id, text: s.text }),
         };
-        const query = cmd.inputs?.[0]?.text;
-        if (surface.kind === "browser" && query && cmd.inputs?.length === 1 && cmd.inputs[0]?.submit &&
-            cmd.goal === searchTask(query).goal) {
+        const query = searchQuery(cmd);
+        if (surface.kind === "browser" && query) {
           hooks.inputField = obs => {
             const field = searchField(obs.fields);
             if (local && (obs.url !== local.url || !field)) throw new Error("the search page or field changed");
@@ -535,9 +534,13 @@ export class VoiceSession {
 
   private async toFront(s: Surface): Promise<void> {
     const ref = s.ref();
-    await this.refreshFront();
+    const windows = await this.refreshFront();
     if (this.front?.pid === ref.pid && this.front.windowId === ref.window_id) return;
-    await cua.call("bring_to_front", { pid: ref.pid, window_id: ref.window_id }).catch(() => {});
+    // With a single visible browser window already selected, activate the app. Exact AX
+    // focus verification can time out even though the browser tab is usable via Cua.
+    const visible = windows.filter(w => w.pid === ref.pid);
+    const single = ref.kind === "browser" && visible.length === 1 && visible[0].window_id === ref.window_id;
+    await cua.call("bring_to_front", single ? { pid: ref.pid } : { pid: ref.pid, window_id: ref.window_id }).catch(() => {});
   }
 
   private async targetPid(): Promise<number | undefined> {
@@ -573,13 +576,15 @@ export class VoiceSession {
     }
   }
 
-  private async refreshFront(): Promise<void> {
+  private async refreshFront(): Promise<any[]> {
     try {
       const { windows } = await cua.call<{ windows: any[] }>("list_windows", {});
-      const w = windows.filter((x) => x.layer === 0 && x.is_on_screen && x.on_current_space !== false)
-        .sort((a, b) => (b.z_index ?? -1) - (a.z_index ?? -1))[0];
+      const visible = windows.filter((x) => x.is_on_screen && x.on_current_space !== false && x.kind !== "window_sharing_indicator");
+      const w = visible.filter(x => x.layer === 0 && Number.isInteger(x.z_index))
+        .sort((a, b) => b.z_index - a.z_index)[0];
       this.front = w ? { app: w.app_name, title: w.title, pid: w.pid, windowId: w.window_id } : undefined;
-    } catch { this.front = undefined; }
+      return visible;
+    } catch { this.front = undefined; return []; }
   }
 
   /** Earlier requests as conversation turns: what was said, the commands written, and (in the next user

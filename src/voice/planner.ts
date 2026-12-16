@@ -19,6 +19,12 @@ export function searchTask(query: string): Extract<Command, { op: "task" }> {
   return { op: "task", goal: `Search results for ${query} are showing`, inputs: [{ text: query, submit: true }] };
 }
 
+export function searchQuery(cmd: Command): string | undefined {
+  if (cmd.op !== "task" || cmd.inputs?.length !== 1) return;
+  const input = cmd.inputs[0];
+  if (input?.submit && cmd.goal === searchTask(input.text).goal) return input.text;
+}
+
 export interface PromptEnv {
   /** What the user is talking to, said by the host app (JEVDRIVE_VOICE_HOST). */
   host: string;
@@ -52,6 +58,7 @@ Reply with commands, one JSON object per line, nothing else:
 {"op":"draft","cmd":{...}}  the instruction the user is in the middle of, if already clear (not run)
 
 Rules:
+- A spoken search query can contain “and”. While still talking, draft the full query so far, even if tentative; never submit a fragment ending at “and”.
 - The transcript is live speech and grows. An instruction is finished when the user moves on to the next one, pauses, or the transcript is final: write it then. Otherwise end with at most one draft. A reply (say) waits until the user pauses or the transcript is final: draft it until then.
 - Never repeat what was already issued for this request. Nothing new: write nothing.
 - Fewest commands: "open chrome, go to youtube, search cats" = app, url, search. A site is a url, not a task.
@@ -178,9 +185,20 @@ export class Utterance {
     const newest = this.newest();
     if (newest && norm(newest.text) === this.pausedText) {
       if (newest.draft && !newest.draftUsed && !newest.conflicted) this.useDraft(newest, "paused during stream");
+      else this.planPausedSearch();
       return;
     }
     if (this.latest && norm(this.latest.text) === this.pausedText && (!newest || newest.seq < this.latest.seq)) return this.settlePause(this.latest);
+    clearTimeout(this.timer);
+    this.start();
+  }
+
+  /** A speculative call can return nothing because it was told the user is still talking.
+   * Use a free slot at the pause instead of serially waiting for that empty reply. */
+  private planPausedSearch(): void {
+    const pending = this.newest();
+    if (!pending || pending.paused || pending.draft || pending.added || this.calls.size >= MAX_IN_FLIGHT ||
+        this.pausedText !== norm(pending.text) || !/\bsearch\s+\S/.test(this.pausedText)) return;
     clearTimeout(this.timer);
     this.start();
   }
@@ -298,7 +316,25 @@ export class Utterance {
     const onLine = (line: string, p = parseLine(line)) => {
       if (!p || call.controller.signal.aborted) return;
       lines++;
-      if (p.draft) {
+      const search = searchQuery(p.cmd);
+      // A partial may have ended at a conjunction inside a title. A newer transcript owns
+      // the query; an older call may still supply the navigation preceding it.
+      if (search && norm(call.text) !== norm(this.text)) return;
+      if (search && this.pausedText === norm(call.text) && call.base + call.added === this.issued.length) {
+        // The first answer on these exact words wins. Don't wait for the other in-flight
+        // draft or let its different capitalization trigger another planning pass.
+        for (const other of this.calls) {
+          if (other !== call && other.base === call.base && norm(other.text) === this.pausedText && !other.added) {
+            other.controller.abort();
+            this.calls.delete(other);
+            if (this.awaiting === other) this.awaiting = call;
+          }
+        }
+        call.draft = p.cmd;
+        this.useDraft(call, "search settled at pause");
+        return;
+      }
+      if (p.draft || (search && !call.finished && !call.paused && BOUNDARY.test(norm(call.text)))) {
         call.draft = p.cmd;
         if (!call.draftUsed && !call.conflicted && call.seq === this.seq &&
             (this.pausedText === norm(call.text) || this.awaiting === call)) this.useDraft(call, "settled while streaming");
@@ -346,6 +382,7 @@ export class Utterance {
     }
     // Ended on the words the user paused on: what it drafted is finished now.
     if (this.pausedText === norm(call.text) && this.latest === call && !this.newest()) return this.settlePause(call);
+    this.planPausedSearch();
     this.schedule();
   }
 
