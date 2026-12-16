@@ -496,9 +496,19 @@ export class BrowserSurface implements Surface {
     // "logarithms" links and handed off. Its other names stay in the description (Hacker News: "6 hours
     // ago" and "59 comments" both open the discussion; offering only the first hid the comments link).
     const byUrl = new Map<string, Candidate>();
+    // Same name, same place: one control drawn as nested elements (a Gmail row is two links with the
+    // row's text, no URL). Offered twice, Jev split 0.47/0.48 between them and handed off.
+    const placed = new Map<string, Frame[]>();
+    const overlaps = (a: Frame, b: Frame) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
     for (const r of refs) {
       if (!clickable(r) || !(NEAR_VIEWPORT.has(r.visibility ?? "") || (WHOLE_PAGE && this.isAxRef(r.ref)))) continue;
       const label = clean(r.name!);
+      if (r.frame) {
+        const key = `${r.role}:${label}`;
+        const seen = placed.get(key) ?? [];
+        if (seen.some((f) => overlaps(f, r.frame!))) continue;
+        placed.set(key, [...seen, r.frame]);
+      }
       const link = r.role === "link" && r.url && /^https?:/.test(r.url) ? r.url : undefined;
       const same = link && byUrl.get(link);
       if (same) {

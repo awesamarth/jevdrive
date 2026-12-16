@@ -11,7 +11,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { clearDeadLocks } from "../loop/lock";
 import { requestStop, screenText, startRun, summarize, type RunHooks } from "../loop/run";
-import { BrowserSurface } from "../surface/browser";
+import { BrowserSurface, checkOwnBrowser } from "../surface/browser";
 import { NativeSurface } from "../surface/native";
 import { CHROMIUM_BROWSERS, resolveBrowser } from "../surface/browsers";
 import type { Surface } from "../surface/types";
@@ -40,7 +40,7 @@ export class VoiceSession {
   private front?: { app: string; title?: string };
   private queue: { cmd: Command; entry: Entry["commands"][number]; id: number }[] = [];
   private busy = false;
-  private current?: { id: number; runId?: string; stopped?: boolean };
+  private current?: { id: number; runId?: string; stopped?: boolean; reflex?: boolean };
   private utterance?: Utterance;
   private utterances = 0;
   private commands = 0;
@@ -49,6 +49,10 @@ export class VoiceSession {
   private t0 = performance.now();
   private followUps = 0;
   private aliases = new Map<string, string>();
+  /** Tabs this session opened: a later site may replace their page (never a tab of the user's). */
+  private ownTabs = new WeakSet<Surface>();
+  /** Browsers macOS doesn't let Cua work inside (no per-app grant yet). */
+  private blocked = new Set<string>();
   /** This request's reflexes: what fired, and what they did (told to the brain). */
   private reflexes = { fired: new Set<string>(), apps: new Set<string>(), did: [] as string[], prev: [] as string[] };
   /** Clickable labels of the window work happens in, read while idle (for click reflexes). */
@@ -79,8 +83,11 @@ export class VoiceSession {
     });
     const cleared = await clearDeadLocks(join(homedir(), ".jevdrive", "locks"));
     if (cleared.length) this.send({ type: "note", message: `removed ${cleared.length} lock(s) left by an engine that was killed` });
+    // Clicky draws its own cursor for every action; Cua's agent cursor would be a second one.
+    await cua.call("set_agent_cursor_enabled", { enabled: false }).catch(() => {});
     await this.refreshFront();
     this.send({ type: "ready", brain: this.brain.label, apps: names.length });
+    void this.checkBrowsers();
   }
 
   // ---- speech in ----------------------------------------------------------------------------
@@ -150,8 +157,15 @@ export class VoiceSession {
     // Test mode: only the isolated browser already open (never open one just to look).
     if (!this.idle || (ISOLATED && !this.target?.surface)) return;
     try {
-      const s = await this.surfaceFor();
-      if (!this.idle) return;
+      // Only look at what is already there: never launch or attach to an app just to look (attaching to
+      // a browser that was just opened launched it again through Cua, in the background).
+      const t = this.target;
+      let s: Surface | undefined = t?.surface && (await t.surface.alive()) ? t.surface : undefined;
+      const front = this.front?.app;
+      // The front app has an on-screen window (refreshFront), so attaching never launches it.
+      if (!s && front && (!t || t.app === front)) s = resolveBrowser(front) ? await BrowserSurface.open("mine", { browser: front }) : await NativeSurface.open(front);
+      if (s && this.target?.app === s.appName) this.target.surface ??= s;
+      if (!s || !this.idle) return;
       const obs = await s.observe();
       this.view = { app: s.appName, labels: obs.candidates.filter((c) => c.kind === "click" || c.kind === "open").map((c) => c.label) };
     } catch {
@@ -205,6 +219,11 @@ export class VoiceSession {
       entry.commands.push({ cmd, status: "done", note: "already opened" });
       return;
     }
+    // The brain's plan arrived: a reflex still deciding gives way (it acts only when sure, and the
+    // brain now knows what the user meant).
+    if (!fromReflex && cmd.op !== "say" && this.current?.reflex && this.current.runId) void requestStop(this.current.runId).catch(() => {});
+    for (const q of fromReflex ? [] : this.queue.filter((q) => q.cmd.op === "task" && q.cmd.reflex)) q.entry.status = "skipped";
+    if (!fromReflex) this.queue = this.queue.filter((q) => !(q.cmd.op === "task" && q.cmd.reflex));
     const id = ++this.commands;
     this.send({ type: "command", id, cmd });
     if (cmd.op === "stop") {
@@ -239,7 +258,7 @@ export class VoiceSession {
     try {
       while (this.queue.length) {
         const item = this.queue.shift()!;
-        this.current = { id: item.id };
+        this.current = { id: item.id, reflex: item.cmd.op === "task" && !!item.cmd.reflex };
         item.entry.status = "running";
         const started = performance.now();
         this.send({ type: "start", id: item.id, cmd: item.cmd });
@@ -290,6 +309,9 @@ export class VoiceSession {
         if (ISOLATED && resolveBrowser(app.name)) { this.target = { app: app.name }; return "(test mode: the isolated browser stands in)"; }
         await run("open", ["-a", app.name]);
         this.target = { app: app.name };
+        // `open` returns before a just-launched app has its window. Wait for it (bounded), so whatever
+        // comes next finds the app running and attaches to it instead of launching it again.
+        await this.windowOf(app.name, 3000);
         return undefined;
       }
       case "url": {
@@ -312,16 +334,42 @@ export class VoiceSession {
           this.target = { app: browser };
           return undefined;
         }
+        if (this.blocked.has(chromium.name)) {
+          // No permission to work inside it: show the page once, don't stack tabs.
+          await run("open", ["-a", chromium.name, cmd.url]);
+          this.target = { app: chromium.name };
+          return `opened, but can't work inside ${chromium.name} until the user allows it (they were told how)`;
+        }
         try {
+          const host = hostOf(cmd.url);
+          // Already there: the tab we work in, or the tab the user is looking at, is on that site.
+          const cur = this.target?.surface;
+          if (cur instanceof BrowserSurface && cur.appName === chromium.name && (await cur.alive())) {
+            if (hostOf((cur.ref() as { url?: string }).url) === host) { await this.toFront(cur); return "already open"; }
+            // A tab we opened: go there in it instead of stacking another tab.
+            if (this.ownTabs.has(cur)) { await cur.navigate(cmd.url); await this.toFront(cur); return undefined; }
+          }
+          const seen = await BrowserSurface.open("mine", { browser: chromium.name });
+          if (hostOf((seen.ref() as { url?: string }).url) === host) {
+            this.target = { app: chromium.name, surface: seen };
+            await this.toFront(seen);
+            return "already open in the tab in front";
+          }
           const s = await BrowserSurface.open("mine", { url: cmd.url, browser: chromium.name });
+          this.ownTabs.add(s);
           this.target = { app: chromium.name, surface: s };
           await this.toFront(s);
           return undefined;
         } catch (e) {
-          // Show the page anyway; clicking inside it needs the browser's permission first.
+          const message = e instanceof Error ? e.message : String(e);
           await run("open", ["-a", chromium.name, cmd.url]);
           this.target = { app: chromium.name };
-          return `opened, but can't work inside ${chromium.name}: ${e instanceof Error ? e.message : String(e)}`;
+          if (/blocking|not permitted|grant/i.test(message)) {
+            this.blocked.add(chromium.name);
+            this.send({ type: "say", id, text: `I can open pages in ${chromium.name} but can't click in it yet. Allow it once: System Settings › Privacy & Security, turn on ${chromium.name} for Cua Driver Local, then run jevdrive setup --own-browser.` });
+            return `FAILED:no permission to work inside ${chromium.name} (the user was told how to allow it; don't retry or reopen the page)`;
+          }
+          return `opened, but can't work inside ${chromium.name}: ${message}`;
         }
       }
       case "keys": {
@@ -434,6 +482,27 @@ export class VoiceSession {
     return apps.find((a) => a.running && a.name === name)?.pid;
   }
 
+  /** Which running browsers jevdrive may work inside (attach only: no tab opened, no page changed). A
+   * missing macOS grant is said up front, as a `permission` event the app can show with a fix. */
+  private async checkBrowsers(): Promise<void> {
+    for (const b of CHROMIUM_BROWSERS.filter((b) => this.apps.some((a) => a.bundle_id === b.bundleId && a.running))) {
+      const r = await checkOwnBrowser(b.name).catch(() => undefined);
+      if (!r || r.ok || !/blocking|not permitted|grant/i.test(r.message)) continue;
+      this.blocked.add(b.name);
+      this.send({ type: "permission", browser: b.name, message: `Allow ${b.name}: System Settings › Privacy & Security, turn on ${b.name} for Cua Driver Local, then run jevdrive setup --own-browser. Until then I can open pages in it but not click or type.` });
+    }
+  }
+
+  /** Resolves when `app` has an on-screen window, or after `ms`. */
+  private async windowOf(app: string, ms: number): Promise<void> {
+    const until = performance.now() + ms;
+    while (performance.now() < until) {
+      const { windows } = await cua.call<{ windows: any[] }>("list_windows", {}).catch(() => ({ windows: [] as any[] }));
+      if (windows.some((w) => w.app_name === app && w.layer === 0 && w.is_on_screen)) return;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+
   private async refreshFront(): Promise<void> {
     try {
       const { windows } = await cua.call<{ windows: any[] }>("list_windows", {});
@@ -469,6 +538,7 @@ export class VoiceSession {
     const cur = this.history.at(-1)?.commands.filter((c) => c.status !== "done" && c.status !== "queued");
     if (cur?.length) lines.push(`Status of this request's commands: ${cur.map((c) => `${JSON.stringify(c.cmd)} [${c.status}${c.note ? `: ${c.note.slice(0, 160)}` : ""}]`).join(", ")}`);
     if (this.lastResult) lines.push(`Last task result: ${this.lastResult}`);
+    if (this.blocked.size) lines.push(`Browsers you can't work inside yet (macOS permission missing; the user knows how to allow it): ${[...this.blocked].join(", ")}. Prefer another browser for clicks and typing.`);
     if (this.reflexes.did.length) lines.push(`Already done for this request as the user spoke (don't do again): ${this.reflexes.did.join("; ")}`);
     return lines.join("\n");
   }
@@ -485,4 +555,8 @@ function plainError(e: unknown): string {
   const text = e instanceof Error ? e.message : String(e);
   const refusal = /"refusal":\{[^}]*"message":"((?:[^"\\]|\\.)*)"/.exec(text)?.[1];
   return refusal ? `${text.split(":")[0]}: ${refusal}` : text;
+}
+
+function hostOf(url?: string): string {
+  try { return new URL(url ?? "").host.replace(/^(www|m)\./, ""); } catch { return ""; }
 }
