@@ -56,6 +56,9 @@ async function ask(input: DecideInput, groups: Candidate[][], note?: string) {
         "An item that is only listed has not been opened yet." +
         (cands.some((c) => c.kind === "find_link") ? " If a page-wide link lookup names the intended link, prefer it to scrolling to look for that link." : "") +
         (groups.length > 1 ? " Only some of the window's elements are listed as options here; if the right one is not listed, pick none_of_these." : "") +
+        // Browser pages: Jev split ~50/50 between opening a result and its own action menu when the goal could be
+        // finished in place (Dec 17). With this line: action menu 0.97-0.99 vs 0.86-0.93 without, same steps on the bench.
+        (input.url !== undefined ? " If the goal can be finished from the current page, prefer an option that keeps this page over a link that leaves it." : "") +
         (note ? ` ${note}` : ""),
       optionsFor(cands),
     );
