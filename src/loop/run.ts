@@ -677,15 +677,18 @@ async function drive(
       // Without a navigation, say what actually changed. A press that a not-yet-ready page ignored can
       // still be followed by the page's own changes, so "something changed" proves nothing; the elements
       // that came and went let Jev judge whether this action did what it should.
+      const menuDismissed = surface.kind === "browser" && isMenuItem(cand) && r.menuPath?.dismissed &&
+        !obs.candidates.some(isMenuItem);
       const transition = titleChanged ? ` (window title changed from ${JSON.stringify(oldTitle)} to ${JSON.stringify(obs.title)})`
         : surface.kind === "browser" && obs.url === oldUrl && cand.kind !== "scroll_down" && cand.kind !== "scroll_up" ? describeChange(before, obs) : "";
       // A page still changing by itself (loading, hydrating) can drop a press, and its own changes
       // then look like the press's effect. Say so, so Jev doesn't count it as done. A navigation
       // (new URL or title) is its own evidence.
-      const unsure = loading && entry.changed && !titleChanged && obs.url === oldUrl &&
+      const unsure = loading && !menuDismissed && entry.changed && !titleChanged && obs.url === oldUrl &&
         cand.kind !== "scroll_down" && cand.kind !== "scroll_up" && cand.kind !== "wait"
         ? " (the page was still loading and changing by itself, so it is unclear whether this took effect)" : "";
-      r.history.push(`${verb}${entry.changed ? transition + unsure : unchanged}`);
+      const effect = menuDismissed ? " (the menu closed after this selection)" : "";
+      r.history.push(`${verb}${effect}${entry.changed ? transition + unsure : effect ? "" : unchanged}`);
       try { hooks?.onStep?.({ step, text: r.history.at(-1)! }); } catch {}
       await record();
 
@@ -840,7 +843,7 @@ const NEXT: Record<StopReason, string> = {
   // Callers with a second GUI tool re-checked the window with it (2 extra calls, ~6–10 s) although
   // final_view already showed the result. final_view is a fresh read of the window, not Jev's opinion.
   inputs_unused: "The success condition matched, but some of your inputs were never typed (see inputs_unused): the task may have finished without them, e.g. a form submitted with empty fields. Check final_view.",
-  model_complete: "Jev judged the goal complete (no success check was given). final_view is the window after the last step, with text that appeared after the last action listed right after the title (e.g. a Saved confirmation): if it shows the goal, you are done; do not re-check or reopen anything. If something is missing, resume this run_id with guidance.",
+  model_complete: "Jev judged the goal complete (no independent success check). Use steps_taken and final_view together. If the requested final action produced the expected UI change, don't reopen it just to check. If evidence contradicts completion or work remains, resume with guidance.",
   completion_uncertain: `Jev could not confidently choose between stopping and continuing. Use final_view and top_candidates. ${ACT_YOURSELF}`,
   low_confidence: `Jev was unsure; see top_candidates and the screenshot. ${ACT_YOURSELF}`,
   model_abstained: `Jev found no suitable element; the next step may need typed text. ${ACT_YOURSELF}`,

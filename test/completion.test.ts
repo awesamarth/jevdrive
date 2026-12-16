@@ -100,6 +100,8 @@ test("completion is correctable on the original surface without replaying a dism
       .mockResolvedValue(modelChoice(item.id, 1));
     try {
       const r = await startRun({ url, goal: "Apply Review" }, { surface });
+      // The decision before the delayed confirmation already has the selection's effect.
+      expect(decide.mock.calls[2]?.[0].history.at(-1)).toContain('pressed "Review" (the menu closed after this selection)');
       expect(r.final_view?.[1]).toBe("Label applied");
       expect(r.status).toBe("unverified");
       current = menu; // stale selection is visible again at resume
