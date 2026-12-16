@@ -39,7 +39,7 @@ export class VoiceSession {
   private target?: { app: string; surface?: Surface };
   private front?: { app: string; title?: string; pid: number; windowId: number };
   private readonly localPages = new WeakMap<Command, { surface: BrowserSurface; url: string }>();
-  private queue: { cmd: Command; entry: Entry["commands"][number]; id: number }[] = [];
+  private queue: { cmd: Command; request: Entry; entry: Entry["commands"][number]; id: number }[] = [];
   private busy = false;
   private current?: { id: number; runId?: string; stopped?: boolean; reflex?: boolean };
   private utterance?: Utterance;
@@ -48,7 +48,6 @@ export class VoiceSession {
   private history: Entry[] = [];
   private lastResult?: string;
   private t0 = performance.now();
-  private followUps = 0;
   private aliases = new Map<string, string>();
   /** Tabs this session opened: a later site may replace their page (never a tab of the user's). */
   private ownTabs = new WeakSet<Surface>();
@@ -101,7 +100,6 @@ export class VoiceSession {
     const entry: Entry = { said: "", commands: [] };
     this.history.push(entry);
     if (this.history.length > 9) this.history.shift();
-    this.followUps = 0;
     this.view = undefined;
     this.readVersion++;
     this.reflexes = { fired: new Set(), apps: new Set(), did: [], prev: [] };
@@ -179,7 +177,8 @@ export class VoiceSession {
     const version = ++this.readVersion;
     try {
       const t = this.target;
-      let s: Surface | undefined = t?.surface && (await t.surface.alive()) ? t.surface : undefined;
+      let s = t?.surface;
+      if (s && !(await s.alive())) return;
       const front = this.front;
       if (!s && front && (!t || t.app === front.app)) {
         const browser = resolveBrowser(front.app);
@@ -265,7 +264,7 @@ export class VoiceSession {
     if (cmd.op === "app" || cmd.op === "url") entry.navigation = entry.said.trim();
     this.view = undefined;
     this.readVersion++;
-    const item = { cmd, entry: { cmd, status: "queued" }, id };
+    const item = { cmd, entry: { cmd, status: "queued" }, id, request: entry };
     entry.commands.push(item.entry);
     this.queue.push(item);
     void this.pump();
@@ -313,12 +312,13 @@ export class VoiceSession {
         item.entry.note = note;
         this.send({ type: "done", id: item.id, status: failed ? "failed" : "done", ms: Math.round(performance.now() - started), ...(note ? { note } : {}) });
         if (failed) {
-          // Later commands built on this one: drop them, and let the brain decide what to do or say.
+          // End this plan. Never turn a failed action into a fresh request against the front tab.
+          if (this.history.at(-1) === item.request) this.utterance?.close();
           for (const q of this.queue) q.entry.status = "cancelled";
           this.queue = [];
-          if (this.localPages.has(item.cmd)) {
-            this.send({ type: "say", id: item.id, text: "I couldn't confirm that search. I stopped rather than retry in a different tab." });
-          } else this.followUp(item.cmd, note ?? "failed");
+          this.send({ type: "say", id: item.id, text: searchQuery(item.cmd)
+            ? "I couldn’t confirm the search, so I stopped."
+            : `I stopped: ${(note || "the action failed").slice(0, 180)}` });
         }
         void this.refreshFront();
       }
@@ -478,25 +478,6 @@ export class VoiceSession {
     return undefined;
   }
 
-  /** After a failure: one brain call (no new speech) to try another way or tell the user. */
-  private followUp(cmd: Command, why: string): void {
-    if (this.followUps >= 1) {
-      this.send({ type: "say", text: `I couldn't finish that: ${why.split(/[.:]/)[0]}.` });
-      return;
-    }
-    this.followUps++;
-    const entry = this.history.at(-1)!;
-    const u = new Utterance({
-      brain: this.brain,
-      system: () => this.system,
-      history: () => this.turns(),
-      context: async () => `${await this.context()}\nThe last command failed: ${JSON.stringify(cmd)}: ${why}.\nNo new speech. What ran before it is done and still open (don't open it again). Either finish the request another way (not the same command again), or say in one sentence what went wrong and what the user can do.`,
-      issue: (c) => this.issue(c, entry),
-      log: (e) => this.send(e as VoiceEvent),
-    }, this.utterances);
-    u.final(entry.said);
-  }
-
   // ---- where work happens -------------------------------------------------------------------
 
   private appNamed(name: string): App | undefined {
@@ -519,7 +500,10 @@ export class VoiceSession {
     const want = app ? this.appNamed(app)?.name ?? app : this.target?.app ?? this.front?.app;
     if (!want) throw new Error("no app to work in");
     const t = this.target;
-    if (t?.surface && t.app === want && (await t.surface.alive())) return t.surface;
+    if (t?.surface && t.app === want) {
+      if (await t.surface.alive()) return t.surface;
+      if (t.surface.kind === "browser") throw new Error("The original tab is no longer available.");
+    }
     const chromium = resolveBrowser(want);
     if (ISOLATED && chromium) {
       if (t?.surface instanceof BrowserSurface && (await t.surface.alive())) return t.surface;

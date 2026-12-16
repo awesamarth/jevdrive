@@ -40,7 +40,7 @@ A faster model makes the last command start sooner after you stop talking. Earli
 - On an HTTPS page with a clearly labelled search field, a simple “search for …” can run locally at pause or release. The exact words come from the transcript. Voice checks the selected page and resolves the field again before typing. Compound requests and corrections still go to the planner. For a search-only command, a changed title containing the query can establish completion without another click or scroll.
 - A `task` runs jevdrive's normal loop on the current window or tab: Jev picks each click from the accessibility tree, and the task stops when its goal (an end state) is reached. Text that has to be typed always comes from your words, never from Jev.
 - Voice is attended: the window being worked on comes to the front.
-- If a command fails, later ones that built on it are dropped and the model gets one chance to fix it or tell you what went wrong.
+- If a command fails, voice stops that plan and reports the failure. It does not ask the model to retry the request on whatever tab is now selected.
 - "Stop", "cancel" or a correction ("no, in Brave") stops running and queued work.
 
 ## Protocol (for apps)

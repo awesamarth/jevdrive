@@ -279,10 +279,16 @@ export class Utterance {
   private place(call: Call, cmd: Command): void {
     const slot = call.base + call.added++;
     if (slot < this.issued.length) {
+      if (searchQuery(cmd) && searchQuery(this.issued[slot]!)) return;
       if (JSON.stringify(this.issued[slot]) !== JSON.stringify(cmd)) call.conflicted = true;
       return;
     }
     if (this.closed) return;
+    // A recognizer rewriting the same query isn't a second spoken search instruction.
+    if (searchQuery(cmd)) {
+      const spoken = norm(call.text).match(/\bsearch\b/g)?.length ?? 0;
+      if (this.issued.filter(searchQuery).length >= Math.max(1, spoken)) return;
+    }
     this.issued.push(cmd);
     this.io.issue(cmd);
   }
