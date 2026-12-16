@@ -111,14 +111,13 @@ export class VoiceSession {
       log: (e) => this.send(e as VoiceEvent),
     }, id);
     this.utterance = u;
-    // Planning of this request is over (nothing more will be issued for it): lets a UI stop its spinner.
-    void u.done.then(() => this.send({ type: "planned", utterance: id, commands: u.issued.length }));
     void this.refreshFront().then(() => this.look());
     this.send({ type: "listening", utterance: id });
   }
 
   partial(text: string): void {
     if (!this.utterance) this.begin();
+    if (this.utterance!.isClosed) return;
     this.history.at(-1)!.said = text;
     this.reflex(text);
     this.utterance!.partial(text);
@@ -197,12 +196,17 @@ export class VoiceSession {
 
   final(text?: string): void {
     if (!this.utterance) this.begin();
-    if (text !== undefined) this.history.at(-1)!.said = text;
-    this.send({ type: "heard", text: this.history.at(-1)!.said });
-    // Every word is final now.
-    this.reflexes.prev = words(this.history.at(-1)!.said);
-    this.reflex(this.history.at(-1)!.said);
-    this.utterance!.final(text);
+    const u = this.utterance!;
+    const entry = this.history.at(-1)!;
+    this.send({ type: "heard", text: text ?? entry.said });
+    // Clicky starts waiting at key release. A failed command can close the planner
+    // while the key is held; acknowledge final even then, without replaying input.
+    void u.done.then(() => this.send({ type: "planned", utterance: u.id, commands: u.issued.length }));
+    if (u.isClosed) return;
+    if (text !== undefined) entry.said = text;
+    this.reflexes.prev = words(entry.said);
+    this.reflex(entry.said);
+    u.final(text);
   }
 
   /** Typed request: the whole text at once. */

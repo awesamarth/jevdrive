@@ -158,6 +158,7 @@ export class Utterance {
   private awaiting?: Call;
   readonly issued: Command[] = [];
   private closed = false;
+  get isClosed(): boolean { return this.closed; }
 
   /** The user let go: only planning of what they said is left. */
   get heard(): boolean {
