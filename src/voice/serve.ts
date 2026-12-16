@@ -11,10 +11,27 @@
 //      utterance began.
 // Stdio, not a local port: nothing else on the machine (no web page) can reach it.
 import { createInterface } from "node:readline";
+import { appendFileSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { VoiceSession, type VoiceEvent } from "./session";
 
+/** Every message in and out, with wall-clock time, in ~/.jevdrive/voice.log (to see what happened when). */
+const LOG = join(homedir(), ".jevdrive", "voice.log");
+function logLine(dir: "in" | "out", line: string): void {
+  try {
+    mkdirSync(join(homedir(), ".jevdrive"), { recursive: true });
+    appendFileSync(LOG, `${new Date().toISOString()} ${dir} ${line}\n`);
+  } catch {}
+}
+
 export async function serveVoice(): Promise<void> {
-  const write = (e: VoiceEvent) => process.stdout.write(JSON.stringify(e) + "\n");
+  const write = (e: VoiceEvent) => {
+    const line = JSON.stringify(e);
+    logLine("out", line);
+    process.stdout.write(line + "\n");
+  };
+  logLine("in", JSON.stringify({ type: "engine_start", pid: process.pid }));
   const s = new VoiceSession(write);
   try {
     await s.start();
@@ -23,6 +40,7 @@ export async function serveVoice(): Promise<void> {
   }
   const rl = createInterface({ input: process.stdin });
   rl.on("line", (line) => {
+    logLine("in", line);
     let m: any;
     try { m = JSON.parse(line); } catch { return write({ type: "error", where: "input", message: "not JSON" }); }
     try {
@@ -66,13 +84,16 @@ export async function simulate(text: string, opts: { wps?: number; typed?: boole
   if (opts.typed) s.text(text);
   else {
     s.begin();
-    const words = text.split(/\s+/).filter(Boolean);
+    // "..." is a pause (2.5 s, the key still held).
     const gap = 1000 / (opts.wps ?? 2.5);
-    for (let i = 1; i <= words.length; i++) {
-      s.partial(words.slice(0, i).join(" "));
+    const said: string[] = [];
+    for (const w of text.split(/\s+/).filter(Boolean)) {
+      if (w === "...") { await new Promise((r) => setTimeout(r, 2500)); continue; }
+      said.push(w);
+      s.partial(said.join(" "));
       await new Promise((r) => setTimeout(r, gap));
     }
-    s.final(text);
+    s.final(said.join(" "));
   }
   await s.settled();
   await s.close();

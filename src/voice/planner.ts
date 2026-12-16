@@ -1,12 +1,10 @@
 // Live speech → commands. The brain reads the transcript as it grows and writes one command per line;
 // each line is acted on as soon as it is complete, so work starts while the user is still talking.
 //
-// One brain call at a time. A new partial transcript while a call runs marks it stale: the next call
-// starts when it ends. The final transcript cancels a running call and starts its own at once (commands
-// the cancelled call already wrote stay issued and are listed to the next call, so nothing repeats).
-// The brain may write a `draft` of the clause still being spoken; if the final transcript is what that
-// call saw, the draft runs without another brain call.
-import type { Brain } from "./brain";
+// Calls on the growing transcript overlap (up to MAX_IN_FLIGHT); each command goes in its slot, so two
+// calls never issue the same one. The brain may write a `draft` of the instruction still being spoken:
+// when the user pauses, or lets go, on the words that call saw, the draft runs without another call.
+import type { Brain, Turn } from "./brain";
 
 export type Command =
   | { op: "app"; name: string }
@@ -17,30 +15,46 @@ export type Command =
   | { op: "ask"; question: string }
   | { op: "stop" };
 
-export function systemPrompt(apps: string[], browsers: string[]): string {
-  return `You are the hands of a voice assistant on the user's Mac. The user talks; you turn their words into computer commands, which run immediately, while they keep talking.
+export interface PromptEnv {
+  /** What the user is talking to, said by the host app (JEVDRIVE_VOICE_HOST). */
+  host: string;
+  /** The brain's own description (Brain.about). */
+  brain: string;
+  engine: string;
+  os: string;
+  apps: string[];
+  browsers: string[];
+}
 
-Write one JSON object per line and nothing else (no prose, no code fences). Commands:
-{"op":"app","name":"<app>"}  open or switch to an app. Use the exact name from the app list.
-{"op":"url","url":"https://..."}  open a website in a new tab of the current browser. Add "browser":"<app>" when the user names a browser. Use the site's real address (youtube -> https://www.youtube.com).
-{"op":"task","goal":"<the end state>","inputs":[{"text":"<exact text to type>","submit":true}]}  clicks and typing inside the current app or tab, done by a fast UI agent that sees the window and stops as soon as the goal is reached. Write the goal as the end state the user asked for, no further: "search results for funny cat videos are showing", "the first video in the results is playing", "Bluetooth is turned on". Add "inputs" only when text has to be typed: the text is the user's own words (or text you write for them, like an email body); "submit": true presses Enter after it. Add "app" to work in a different app than the current one.
-{"op":"keys","keys":"cmd+t"}  press a key or shortcut in the current app ("escape", "cmd+w", "space").
-{"op":"ask","question":"<the user's question>"}  a question about what is on screen ("what does this page say", "what's the top story", "how much is it"): after the commands before it finish, the current window is read and the answer is spoken.
-{"op":"say","text":"<one short sentence>"}  answer a question that doesn't need the screen, or tell the user something they need to know. Not for acknowledging commands.
-{"op":"stop"}  stop the running and pending work (the user says stop, cancel, or corrects themselves: "no, in Brave"). Then write the corrected commands.
-{"op":"draft","cmd":{...}}  the command the user is still in the middle of saying (see rules).
+export function systemPrompt(e: PromptEnv): string {
+  return `You are ${e.host}. The user holds a key and talks; you act on their Mac while they are still talking.
+
+About you (answer honestly when asked):
+- Your model: ${e.brain}.
+- Your hands: ${e.engine}. Inside a window, TypeSafe's Jev model picks each click and Cua Driver performs it.
+- What you see: the front window's name, the results of your commands, and the current window's text when you use "ask". No screenshots.
+- Memory: this conversation since the app started (the turns above). Nothing older.
+- Computer: ${e.os}. Each message has the time.
+
+Reply with commands, one JSON object per line, nothing else:
+{"op":"app","name":"<app>"}  open or switch to an app
+{"op":"url","url":"https://...","browser":"<app, if named>"}  open a site in a new tab
+{"op":"task","goal":"<end state>","inputs":[{"text":"<exact text>","submit":true}]}  clicks and typing in the current app or tab, done by the UI agent. goal: the end state the user asked for, no further ("search results for cat videos are showing"). inputs only when typing: the user's words, or text you write for them; submit presses Enter. Add "app" for another app.
+{"op":"keys","keys":"cmd+t"}  a key or shortcut in the current app
+{"op":"ask","question":"..."}  a question about the screen, answered from the window's text once earlier commands finish
+{"op":"say","text":"..."}  your reply in a sentence or two: chat, questions about you or anything off-screen, or a problem. Not to acknowledge commands.
+{"op":"stop"}  stop running and queued work (stop, cancel, or a correction: "no, in Brave"), then the corrected commands
+{"op":"draft","cmd":{...}}  the instruction the user is in the middle of, if already clear (not run)
 
 Rules:
-- The transcript is live speech recognition: it grows, and its last words can still change. A command is finished when the user has moved on to the next instruction (said "and", "then", or started a new one) or the transcript is marked finished. Write finished commands only.
-- While the user is still talking, end with at most one draft line for the instruction they are in the middle of, if you can already tell what it will be. Never act on a guess: drafts are not run.
-- Never repeat a command listed under "Already issued"; continue after them. If they already cover everything, write nothing (or only a draft).
-- Split the speech into the fewest commands that do it: "open chrome and go to youtube and search for cats" = app, url, task. Opening a site is a url command, not a task. One task can cover several clicks on the same screen.
-- Questions about the screen are "ask"; other questions are "say", in one sentence. Do not narrate what you are doing.
-- Only do what the user asked. Nothing that sends, posts, buys, deletes or pays unless they clearly said so.
-- Speech recognition mishears names: map them to the closest app in the list ("google crow" -> Google Chrome).
+- The transcript is live speech and grows. An instruction is finished when the user moves on to the next one, pauses, or the transcript is final: write it then. Otherwise end with at most one draft. A reply (say) waits until the user pauses or the transcript is final: draft it until then.
+- Never repeat what was already issued for this request. Nothing new: write nothing.
+- Fewest commands: "open chrome, go to youtube, search cats" = app, url, task. A site is a url, not a task.
+- Do only what was asked; nothing that sends, posts, buys, deletes or pays unless clearly asked.
+- Speech recognition mishears: map names to the closest app ("google crow" = Google Chrome).
 
-Apps on this Mac: ${apps.join(", ")}
-Browsers the UI agent can work inside: ${browsers.join(", ") || "(none running yet)"}`;
+Apps: ${e.apps.join(", ")}
+Browsers the UI agent can work inside: ${e.browsers.join(", ") || "none running"}`;
 }
 
 const OPS = new Set(["app", "url", "task", "keys", "say", "ask", "stop"]);
@@ -73,7 +87,9 @@ const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").tri
 export interface PlannerIO {
   brain: Brain;
   system: () => string;
-  /** What the brain is told besides the transcript (screen, earlier work), fresh for each call. */
+  /** Earlier turns of the conversation. */
+  history?: () => Turn[];
+  /** The state of things now (time, screen, work), fresh for each call. */
   context: () => Promise<string>;
   issue: (cmd: Command) => void;
   log?: (event: Record<string, unknown>) => void;
@@ -86,11 +102,17 @@ const MIN_GAP_MS = Number(process.env.JEVDRIVE_VOICE_GAP_MS ?? 500);
 /** The user just started a new instruction ("... and then"): the one before it is finished. Plan at once,
  * past the gap and the cap: this is the moment a command becomes ready. Other moments still get calls. */
 const BOUNDARY = /(?:^|\s)(?:and|then|also|after that|next|phir|fir|aur|uske baad)$/i;
+/** No new words for this long while the key is held: the user paused, so what they said so far is finished. */
+const PAUSE_MS = Number(process.env.JEVDRIVE_VOICE_PAUSE_MS ?? 700);
 
 interface Call {
   seq: number;
   text: string;
   finished: boolean;
+  /** Started after the user paused on these words. */
+  paused: boolean;
+  /** Its draft was run (at a pause): never run it again. */
+  draftUsed?: boolean;
   /** Commands issued when this call started: its n-th new line is command number base + n. */
   base: number;
   added: number;
@@ -107,6 +129,9 @@ export class Utterance {
   private lastStart = 0;
   private lastStartedText = "";
   private timer?: ReturnType<typeof setTimeout>;
+  private pauseTimer?: ReturnType<typeof setTimeout>;
+  /** The words the user paused on. */
+  private pausedText?: string;
   /** The newest call that has ended. */
   private latest?: Call;
   /** After the final transcript: the running call on the same words whose end decides. */
@@ -127,7 +152,38 @@ export class Utterance {
   partial(text: string): void {
     if (this.finished || this.closed || norm(text) === norm(this.text)) return;
     this.text = text;
+    this.pausedText = undefined;
     this.schedule();
+    clearTimeout(this.pauseTimer);
+    this.pauseTimer = setTimeout(() => this.pause(), PAUSE_MS);
+  }
+
+  /** The user paused mid-speech: the newest call on these words decides (its draft runs now), else a call
+   * that is told they paused. */
+  private pause(): void {
+    if (this.finished || this.closed) return;
+    this.pausedText = norm(this.text);
+    const newest = this.newest();
+    if (newest && norm(newest.text) === this.pausedText) return; // its end decides
+    if (this.latest && norm(this.latest.text) === this.pausedText && (!newest || newest.seq < this.latest.seq)) return this.settlePause(this.latest);
+    clearTimeout(this.timer);
+    this.start();
+  }
+
+  /** The newest call saw the words the user paused on: run its draft, or ask once more, told they paused. */
+  private settlePause(call: Call): void {
+    if (call.draft) { if (!call.draftUsed) this.useDraft(call, "paused: ran its draft"); }
+    else if (!call.paused) this.start();
+  }
+
+  private newest(): Call | undefined {
+    return [...this.calls].sort((a, b) => b.seq - a.seq)[0];
+  }
+
+  private useDraft(call: Call, note: string): void {
+    call.draftUsed = true;
+    this.io.log?.({ type: "plan", utterance: this.id, call: call.seq, note });
+    this.place(call, call.draft!);
   }
 
   final(text?: string): void {
@@ -135,13 +191,14 @@ export class Utterance {
     if (text !== undefined) this.text = text;
     this.finished = true;
     clearTimeout(this.timer);
+    clearTimeout(this.pauseTimer);
     if (!norm(this.text)) return this.finish();
     const same = (c?: Call) => !!c && norm(c.text) === norm(this.text);
-    const newest = [...this.calls].sort((a, b) => b.seq - a.seq)[0];
-    // The newest finished call saw exactly these words and drafted the last clause: run it now.
-    if (same(this.latest) && this.latest!.draft && (!newest || newest.seq < this.latest!.seq)) {
-      this.io.log?.({ type: "plan", utterance: this.id, note: "final = last partial; ran its draft" });
-      this.place(this.latest!, this.latest!.draft!);
+    const newest = this.newest();
+    // The newest finished call saw exactly these words and drafted the last clause (or that draft already
+    // ran at a pause): nothing is left to plan.
+    if (same(this.latest) && (this.latest!.draft || this.latest!.paused) && (!newest || newest.seq < this.latest!.seq)) {
+      if (this.latest!.draft && !this.latest!.draftUsed) this.useDraft(this.latest!, "final = last partial; ran its draft");
       return this.finish();
     }
     // A call on these words is running: its end decides (its draft, or one more call).
@@ -159,6 +216,7 @@ export class Utterance {
     if (this.closed) return;
     this.closed = true;
     clearTimeout(this.timer);
+    clearTimeout(this.pauseTimer);
     this.resolveDone();
   }
 
@@ -182,7 +240,7 @@ export class Utterance {
 
   private start(): void {
     if (this.closed) return;
-    const call: Call = { seq: ++this.seq, text: this.text, finished: this.finished, base: this.issued.length, added: 0, controller: new AbortController() };
+    const call: Call = { seq: ++this.seq, text: this.text, finished: this.finished, paused: !this.finished && this.pausedText === norm(this.text), base: this.issued.length, added: 0, controller: new AbortController() };
     this.calls.add(call);
     this.lastStart = performance.now();
     this.lastStartedText = call.text;
@@ -220,18 +278,20 @@ export class Utterance {
     if (this.finished) {
       if (this.awaiting !== call) return;
       // The final transcript arrived during this call, with the same words: its draft is the last command.
-      if (call.draft) { this.place(call, call.draft); return this.finish(); }
+      if (call.draft && !call.draftUsed) { this.useDraft(call, "final during call; ran its draft"); return this.finish(); }
+      if (call.paused || call.draftUsed) return this.finish();
       this.start();
       return;
     }
+    // Ended on the words the user paused on: what it drafted is finished now.
+    if (this.pausedText === norm(call.text) && this.latest === call && !this.newest()) return this.settlePause(call);
     this.schedule();
   }
 
-  private async userPrompt(call: Call): Promise<string> {
+  private async userPrompt(call: Call): Promise<Turn[]> {
     const issued = this.issued.slice(0, call.base);
-    const list = issued.length
-      ? `Already issued for this request (do not repeat):\n${issued.map((c) => JSON.stringify(c)).join("\n")}`
-      : "Already issued for this request: nothing yet.";
-    return `${await this.io.context()}\n\n${list}\n\nTranscript (${call.finished ? "finished: the user stopped talking" : "the user is still talking"}): ${JSON.stringify(call.text)}`;
+    const list = issued.length ? `Already issued for this request:\n${issued.map((c) => JSON.stringify(c)).join("\n")}` : "Already issued for this request: nothing.";
+    const state = call.finished ? "final" : call.paused ? "the user paused, still holding the key" : "still talking";
+    return [...(this.io.history?.() ?? []), { role: "user", text: `${await this.io.context()}\n${list}\nTranscript (${state}): ${JSON.stringify(call.text)}` }];
   }
 }

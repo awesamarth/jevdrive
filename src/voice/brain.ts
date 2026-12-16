@@ -21,11 +21,18 @@ export interface BrainConfig {
   effort?: string;
 }
 
+/** A conversation turn. The last one is the user's. */
+export interface Turn { role: "user" | "assistant"; text: string }
+
 export interface Brain {
   readonly label: string;
+  /** Who this brain is, for the model itself: model, API, effort, who pays. */
+  about(): Promise<string>;
   /** Stream one reply; `onText` gets each delta. Resolves with the whole text. */
-  stream(system: string, user: string, onText: (delta: string) => void, signal?: AbortSignal): Promise<string>;
+  stream(system: string, input: string | Turn[], onText: (delta: string) => void, signal?: AbortSignal): Promise<string>;
 }
+
+const turns = (input: string | Turn[]): Turn[] => typeof input === "string" ? [{ role: "user", text: input }] : input;
 
 export function brainConfig(): BrainConfig {
   const c: BrainConfig = { ...((readConfig() as any).voice?.brain ?? {}) };
@@ -67,9 +74,19 @@ export function makeBrain(c: BrainConfig = brainConfig()): Brain {
     throw new Error(`voice brain: no API key for ${provider}`);
   };
   const label = `${provider}/${model}`;
-  if (provider === "anthropic") return { label, stream: (s, u, on, sig) => anthropic(c, model, key, s, u, on, sig) };
-  if (provider === "compatible") return { label, stream: (s, u, on, sig) => compatible(c, model, key, s, u, on, sig) };
-  return { label, stream: (s, u, on, sig) => openai(c, model, key, s, u, on, sig) };
+  const about = async () => {
+    const api = { openai: "OpenAI Responses API", compatible: `an OpenAI-compatible API at ${c.base_url}`, anthropic: "Anthropic Messages API" }[provider];
+    let paid = "";
+    try {
+      const k = await key();
+      // ChatGPT sign-in tokens are JWTs; platform keys start with sk-.
+      paid = k.startsWith("eyJ") ? ", on the user's ChatGPT plan (Sign in with ChatGPT)" : k ? ", with the user's API key" : "";
+    } catch {}
+    return `${model} via the ${api}${provider === "openai" ? `, reasoning effort ${c.effort ?? "low"}` : ""}${paid}`;
+  };
+  if (provider === "anthropic") return { label, about, stream: (s, u, on, sig) => anthropic(c, model, key, s, turns(u), on, sig) };
+  if (provider === "compatible") return { label, about, stream: (s, u, on, sig) => compatible(c, model, key, s, turns(u), on, sig) };
+  return { label, about, stream: (s, u, on, sig) => openai(c, model, key, s, turns(u), on, sig) };
 }
 
 type Key = () => Promise<string>;
@@ -90,7 +107,7 @@ async function sse(res: Response, onEvent: (data: string) => void): Promise<void
   }
 }
 
-async function openai(c: BrainConfig, model: string, key: Key, system: string, user: string, on: (d: string) => void, signal?: AbortSignal) {
+async function openai(c: BrainConfig, model: string, key: Key, system: string, input: Turn[], on: (d: string) => void, signal?: AbortSignal) {
   let out = "";
   let failed: string | undefined;
   const res = await fetch(`${c.base_url ?? "https://api.openai.com/v1"}/responses`, {
@@ -101,7 +118,7 @@ async function openai(c: BrainConfig, model: string, key: Key, system: string, u
     body: JSON.stringify({
       model,
       instructions: system,
-      input: [{ role: "user", content: [{ type: "input_text", text: user }] }],
+      input: input.map((t) => ({ role: t.role, content: [{ type: t.role === "user" ? "input_text" : "output_text", text: t.text }] })),
       stream: true,
       store: false,
       reasoning: { effort: c.effort ?? "low" },
@@ -117,7 +134,7 @@ async function openai(c: BrainConfig, model: string, key: Key, system: string, u
   return out;
 }
 
-async function compatible(c: BrainConfig, model: string, key: Key, system: string, user: string, on: (d: string) => void, signal?: AbortSignal) {
+async function compatible(c: BrainConfig, model: string, key: Key, system: string, input: Turn[], on: (d: string) => void, signal?: AbortSignal) {
   if (!c.base_url) throw new Error("voice brain: provider \"compatible\" needs base_url");
   const k = await key();
   let out = "";
@@ -126,7 +143,7 @@ async function compatible(c: BrainConfig, model: string, key: Key, system: strin
     signal,
     redirect: "error",
     headers: { ...(k ? { authorization: `Bearer ${k}` } : {}), "content-type": "application/json" },
-    body: JSON.stringify({ model, stream: true, temperature: 0, messages: [{ role: "system", content: system }, { role: "user", content: user }] }),
+    body: JSON.stringify({ model, stream: true, temperature: 0, messages: [{ role: "system", content: system }, ...input.map((t) => ({ role: t.role, content: t.text }))] }),
   });
   await sse(res, (data) => {
     if (data === "[DONE]") return;
@@ -136,7 +153,7 @@ async function compatible(c: BrainConfig, model: string, key: Key, system: strin
   return out;
 }
 
-async function anthropic(c: BrainConfig, model: string, key: Key, system: string, user: string, on: (d: string) => void, signal?: AbortSignal) {
+async function anthropic(c: BrainConfig, model: string, key: Key, system: string, input: Turn[], on: (d: string) => void, signal?: AbortSignal) {
   let out = "";
   const res = await fetch(`${c.base_url ?? "https://api.anthropic.com"}/v1/messages`, {
     method: "POST",
@@ -146,7 +163,7 @@ async function anthropic(c: BrainConfig, model: string, key: Key, system: string
     body: JSON.stringify({
       model, max_tokens: 1024, stream: true, temperature: 0,
       system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }],
-      messages: [{ role: "user", content: user }],
+      messages: input.map((t) => ({ role: t.role, content: t.text })),
     }),
   });
   await sse(res, (data) => {

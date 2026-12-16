@@ -15,6 +15,22 @@ const ownerExited = (pid: number) => {
   catch (e) { return errorCode(e) === "ESRCH"; }
 };
 
+/** Remove locks whose owner process has exited (a controller that was killed mid-run). Only call this
+ * from a process that starts before any run of its own: it is what a user would do by hand. */
+export async function clearDeadLocks(locksDir: string): Promise<string[]> {
+  const { readdir } = await import("node:fs/promises");
+  const removed: string[] = [];
+  for (const name of await readdir(locksDir).catch(() => [] as string[])) {
+    if (!name.endsWith(".json")) continue;
+    const info = await readJson(join(locksDir, name)).catch(() => undefined) as LockInfo | undefined;
+    if (info && ownerExited(info.owner_pid)) {
+      await unlink(join(locksDir, name)).catch(() => {});
+      removed.push(name);
+    }
+  }
+  return removed;
+}
+
 async function acquire(locksDir: string, key: string, runId: string, subject: string): Promise<() => Promise<void>> {
   await mkdir(locksDir, { recursive: true, mode: 0o700 });
   const path = join(locksDir, `${key}.json`);

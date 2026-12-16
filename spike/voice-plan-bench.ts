@@ -16,8 +16,8 @@ const SPEECH = [
 ];
 const { apps } = await cua.call("list_apps");
 await cua.shutdown();
-const system = systemPrompt([...new Set(apps.map((a: any) => a.name))] as string[], ["Google Chrome", "Brave Browser"]);
 const brain = makeBrain();
+const system = systemPrompt({ host: "jevdrive voice", brain: await brain.about(), engine: "jevdrive", os: "macOS", apps: [...new Set(apps.map((a: any) => a.name))] as string[], browsers: ["Google Chrome", "Brave Browser"] });
 const gaps: number[] = [];
 for (let i = 0; i < N; i++) for (const text of SPEECH) {
   const t0 = performance.now();

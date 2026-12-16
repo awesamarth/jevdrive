@@ -7,12 +7,16 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import * as cua from "../driver/cua";
 import { loadKeyIntoEnv } from "../config";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { clearDeadLocks } from "../loop/lock";
 import { requestStop, screenText, startRun, summarize, type RunHooks } from "../loop/run";
 import { BrowserSurface } from "../surface/browser";
 import { NativeSurface } from "../surface/native";
 import { CHROMIUM_BROWSERS, resolveBrowser } from "../surface/browsers";
 import type { Surface } from "../surface/types";
-import { makeBrain, type Brain } from "./brain";
+import { makeBrain, type Brain, type Turn } from "./brain";
+import pkg from "../../package.json";
 import { systemPrompt, Utterance, type Command } from "./planner";
 
 const run = promisify(execFile);
@@ -59,7 +63,15 @@ export class VoiceSession {
     this.apps = apps.filter((a) => a.name);
     const names = [...new Set(this.apps.map((a) => a.name))].sort((a, b) => a.localeCompare(b));
     const browsers = CHROMIUM_BROWSERS.filter((b) => this.apps.some((a) => a.bundle_id === b.bundleId)).map((b) => b.name);
-    this.system = systemPrompt(names, browsers);
+    const os = await run("sw_vers", ["-productVersion"]).then((r) => `macOS ${r.stdout.trim()}`, () => "macOS");
+    this.system = systemPrompt({
+      host: process.env.JEVDRIVE_VOICE_HOST || "jevdrive voice, a voice assistant run from the command line",
+      brain: await this.brain.about(),
+      engine: `jevdrive ${pkg.version}`,
+      os, apps: names, browsers,
+    });
+    const cleared = await clearDeadLocks(join(homedir(), ".jevdrive", "locks"));
+    if (cleared.length) this.send({ type: "note", message: `removed ${cleared.length} lock(s) left by an engine that was killed` });
     await this.refreshFront();
     this.send({ type: "ready", brain: this.brain.label, apps: names.length });
   }
@@ -74,11 +86,12 @@ export class VoiceSession {
     this.t0 = performance.now();
     const entry: Entry = { said: "", commands: [] };
     this.history.push(entry);
-    if (this.history.length > 6) this.history.shift();
+    if (this.history.length > 9) this.history.shift();
     this.followUps = 0;
     const u = new Utterance({
       brain: this.brain,
       system: () => this.system,
+      history: () => this.turns(),
       context: () => this.context(),
       issue: (cmd) => this.issue(cmd, entry),
       log: (e) => this.send(e as VoiceEvent),
@@ -263,7 +276,7 @@ export class VoiceSession {
           () => {},
         );
         if (answer.trim()) this.send({ type: "say", id, text: answer.trim() });
-        return undefined;
+        return answer.trim() ? `answered: ${answer.trim()}` : undefined;
       }
       case "task": {
         const surface = await this.surfaceFor(cmd.app);
@@ -297,7 +310,8 @@ export class VoiceSession {
     const u = new Utterance({
       brain: this.brain,
       system: () => this.system,
-      context: async () => `${await this.context()}\n\nThe last command failed: ${JSON.stringify(cmd)}: ${why}.\nNo new speech. Either issue commands that get the user's request done another way, or say in one sentence what went wrong and what they can do. Don't retry the same thing.`,
+      history: () => this.turns(),
+      context: async () => `${await this.context()}\nThe last command failed: ${JSON.stringify(cmd)}: ${why}.\nNo new speech. Either issue commands that get the user's request done another way, or say in one sentence what went wrong and what they can do. Don't retry the same thing.`,
       issue: (c) => this.issue(c, entry),
       log: (e) => this.send(e as VoiceEvent),
     }, this.utterances);
@@ -360,20 +374,37 @@ export class VoiceSession {
     } catch {}
   }
 
+  /** Earlier requests as conversation turns: what was said, the commands written, and (in the next user
+   * turn) how they went. */
+  private turns(): Turn[] {
+    const out: Turn[] = [];
+    let results = "";
+    for (const e of this.history.slice(0, -1)) {
+      if (!e.said) continue;
+      out.push({ role: "user", text: `${results}Transcript (final): ${JSON.stringify(e.said)}` });
+      out.push({ role: "assistant", text: e.commands.map((c) => JSON.stringify(c.cmd)).join("\n") || "(no commands)" });
+      results = resultsOf(e) + "\n";
+    }
+    return out;
+  }
+
   private async context(): Promise<string> {
     const lines: string[] = [];
+    const prev = this.history.slice(0, -1).filter((e) => e.said).at(-1);
+    if (prev?.commands.length) lines.push(resultsOf(prev));
+    lines.push(`Time: ${new Date().toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" })}`);
     if (this.front) lines.push(`Front window: ${this.front.app}${this.front.title ? ` - ${JSON.stringify(this.front.title.slice(0, 120))}` : ""}`);
     const s = this.target?.surface?.ref();
     if (s?.kind === "browser") lines.push(`Working in: ${s.browser}, tab ${JSON.stringify(s.title.slice(0, 120))}${s.url ? ` (${s.url})` : ""}`);
     else if (this.target) lines.push(`Working in: ${this.target.app}`);
-    const earlier = this.history.slice(0, -1).filter((e) => e.said);
-    if (earlier.length) {
-      lines.push("Earlier requests (oldest first):");
-      for (const e of earlier) lines.push(`- ${JSON.stringify(e.said)} -> ${e.commands.map((c) => `${JSON.stringify(c.cmd)} [${c.status}${c.note ? `: ${c.note.slice(0, 160)}` : ""}]`).join(", ") || "nothing"}`);
-    }
     const cur = this.history.at(-1)?.commands.filter((c) => c.status !== "done" && c.status !== "queued");
     if (cur?.length) lines.push(`Status of this request's commands: ${cur.map((c) => `${JSON.stringify(c.cmd)} [${c.status}${c.note ? `: ${c.note.slice(0, 160)}` : ""}]`).join(", ")}`);
     if (this.lastResult) lines.push(`Last task result: ${this.lastResult}`);
     return lines.join("\n");
   }
+}
+
+/** How each command of a request went, in one line. */
+function resultsOf(e: Entry): string {
+  return `Results: ${e.commands.map((c) => `${c.cmd.op} ${c.status}${c.note ? ` (${c.note.slice(0, 200)})` : ""}`).join("; ")}`;
 }
