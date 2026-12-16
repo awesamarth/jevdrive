@@ -206,6 +206,10 @@ export interface RunHooks {
   onStart?(runId: string): void;
   /** Right before an action: what it is and, when the latest read knows, where (screen points, top-left origin). */
   onAction?(info: { step: number; kind: Candidate["kind"]; label: string; frame?: Frame }): void;
+  /** Resolve a field from the locked, current observation, never cached coordinates. */
+  inputField?(obs: Observation, slot: number): string | undefined;
+  /** Optional in-process success condition, checked only after a successful action. */
+  matchesAfter?(before: Observation, action: Candidate, after: Observation): boolean;
   /** After each step, what was done, in the words sent to Jev. */
   onStep?(info: { step: number; text: string }): void;
 }
@@ -244,11 +248,13 @@ function inputOptions(r: RunRecord, obs: Observation): Candidate[] {
  * An unused caller input that names a field visible now. The caller already said where it goes, so it
  * is typed without asking Jev (Jev typed one of three named fields, then submitted the form).
  */
-function namedInput(r: RunRecord, obs: Observation): Candidate | undefined {
+function namedInput(r: RunRecord, obs: Observation, resolve?: RunHooks["inputField"]): Candidate | undefined {
   const fields = obs.fields ?? [];
   for (const [slot, input] of (r.inputs ?? []).entries()) {
-    if (!input.field || r.inputs_used?.includes(slot)) continue;
-    const field = fields.find((f) => f.toLowerCase() === input.field!.trim().toLowerCase());
+    if (r.inputs_used?.includes(slot)) continue;
+    const name = input.field ?? resolve?.(obs, slot);
+    if (!name) continue;
+    const field = fields.find((f) => f.toLowerCase() === name.trim().toLowerCase());
     if (!field) continue;
     const submit = input.submit ?? false;
     return {
@@ -477,7 +483,7 @@ async function drive(
       const settleBy = performance.now() + PAGE_LOAD_BUDGET_MS;
       let loading = false; // the page was seen changing by itself during this step's decisions
       let view = { ...obs, candidates: [...obs.candidates, ...inputOptions(r, obs)] };
-      const named = namedInput(r, obs);
+      const named = namedInput(r, obs, hooks?.inputField);
       if (named) {
         view = { ...obs, candidates: [...view.candidates.filter((c) => c.id !== named.id), named] };
         d = { choice: named.id, confidence: 1, probabilities: { [named.id]: 1 }, inputTokens: 0, costUsd: 0, ms: 0, calls: 0 };
@@ -610,6 +616,8 @@ async function drive(
       r.history.push(`${verb}${entry.changed ? transition + unsure : unchanged}`);
       try { hooks?.onStep?.({ step, text: r.history.at(-1)! }); } catch {}
       await record();
+
+      if (!r.success && hooks?.matchesAfter?.(before, cand, obs)) return matched();
 
       // No progress: two no-op actions in a row, or the window returned to a state seen in the last 4 steps.
       const noops = r.steps.slice(-2).filter((s) => s.changed === false).length;

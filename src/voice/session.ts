@@ -17,8 +17,8 @@ import { CHROMIUM_BROWSERS, resolveBrowser } from "../surface/browsers";
 import type { Surface } from "../surface/types";
 import { makeBrain, type Brain, type Turn } from "./brain";
 import pkg from "../../package.json";
-import { systemPrompt, Utterance, type Command } from "./planner";
-import { appAliases, appAt, clause, namedControl, words } from "./reflex";
+import { searchTask, systemPrompt, Utterance, type Command } from "./planner";
+import { appAliases, appAt, clause, literalSearch, namedControl, searchResult, words } from "./reflex";
 
 const run = promisify(execFile);
 
@@ -29,7 +29,7 @@ export type VoiceEvent = Record<string, unknown> & { type: string };
 
 interface App { name: string; bundle_id?: string; pid?: number; running?: boolean; active?: boolean }
 
-interface Entry { said: string; commands: { cmd: Command; status: string; note?: string }[] }
+interface Entry { said: string; navigation?: string; commands: { cmd: Command; status: string; note?: string }[] }
 
 export class VoiceSession {
   private brain: Brain;
@@ -37,7 +37,8 @@ export class VoiceSession {
   private system = "";
   /** Where tasks run: the app (and browser tab) the last command worked in. */
   private target?: { app: string; surface?: Surface };
-  private front?: { app: string; title?: string };
+  private front?: { app: string; title?: string; pid: number; windowId: number };
+  private readonly localPages = new WeakMap<Command, { surface: BrowserSurface; url: string }>();
   private queue: { cmd: Command; entry: Entry["commands"][number]; id: number }[] = [];
   private busy = false;
   private current?: { id: number; runId?: string; stopped?: boolean; reflex?: boolean };
@@ -56,7 +57,8 @@ export class VoiceSession {
   /** This request's reflexes: what fired, and what they did (told to the brain). */
   private reflexes = { fired: new Set<string>(), apps: new Set<string>(), did: [] as string[], prev: [] as string[] };
   /** Clickable labels of the window work happens in, read while idle (for click reflexes). */
-  private view?: { app: string; labels: string[] };
+  private view?: { app: string; labels: string[]; surface: Surface; searchUrl?: string };
+  private readVersion = 0;
 
   constructor(private readonly emit: (e: VoiceEvent) => void, brain?: Brain) {
     loadKeyIntoEnv();
@@ -102,6 +104,8 @@ export class VoiceSession {
     this.history.push(entry);
     if (this.history.length > 9) this.history.shift();
     this.followUps = 0;
+    this.view = undefined;
+    this.readVersion++;
     this.reflexes = { fired: new Set(), apps: new Set(), did: [], prev: [] };
     const u = new Utterance({
       brain: this.brain,
@@ -109,6 +113,7 @@ export class VoiceSession {
       history: () => this.turns(),
       context: () => this.context(),
       issue: (cmd) => this.issue(cmd, entry),
+      local: (text) => this.localPlan(entry, text),
       log: (e) => this.send(e as VoiceEvent),
     }, id);
     this.utterance = u;
@@ -152,24 +157,46 @@ export class VoiceSession {
     this.issue({ op: "task", goal: said.join(" "), reflex: true }, this.history.at(-1)!, true);
   }
 
+  /** Consume a literal instruction only after any preceding navigation has completed. */
+  private localPlan(entry: Entry, text: string): Command | "handled" | undefined {
+    if (this.history.at(-1) !== entry) return;
+    const app = /^(?:please )?(?:open|launch|switch to) (.+)$/.exec(words(text).join(" "));
+    if (app && this.reflexes.apps.has(this.aliases.get(app[1]!) ?? "")) return "handled";
+    const v = this.view;
+    if (!this.idle || !v?.searchUrl || !(v.surface instanceof BrowserSurface) ||
+        this.front?.app !== v.app || entry.commands.some(c => c.status !== "done" || !["app", "url"].includes(c.cmd.op))) return;
+    const prefix = entry.navigation ?? "";
+    if (!text.startsWith(prefix) || (prefix && !/^[., ]/.test(text.slice(prefix.length)))) return;
+    const query = literalSearch(text.slice(prefix.length).replace(/^[., ]*(?:(?:and then|then|and) +)?/i, ""));
+    if (!query) return;
+    const cmd = searchTask(query);
+    this.localPages.set(cmd, { surface: v.surface, url: v.searchUrl });
+    return cmd;
+  }
+
   /** Read the clickable labels of the window work happens in (idle only: never under a running task). */
   private async look(): Promise<void> {
     // Test mode: only the isolated browser already open (never open one just to look).
     if (!this.idle || (ISOLATED && !this.target?.surface)) return;
+    const version = ++this.readVersion;
     try {
-      // Only look at what is already there: never launch or attach to an app just to look (attaching to
-      // a browser that was just opened launched it again through Cua, in the background).
       const t = this.target;
       let s: Surface | undefined = t?.surface && (await t.surface.alive()) ? t.surface : undefined;
-      const front = this.front?.app;
-      // The front app has an on-screen window (refreshFront), so attaching never launches it.
-      if (!s && front && (!t || t.app === front)) s = resolveBrowser(front) ? await BrowserSurface.open("mine", { browser: front }) : await NativeSurface.open(front);
-      if (s && this.target?.app === s.appName) this.target.surface ??= s;
-      if (!s || !this.idle) return;
+      const front = this.front;
+      if (!s && front && (!t || t.app === front.app)) {
+        const browser = resolveBrowser(front.app);
+        s = browser ? await BrowserSurface.selected(browser, front.pid, front.windowId) : await NativeSurface.open(front.app);
+      }
+      if (!s || !this.idle || version !== this.readVersion) return;
+      if (this.target?.app === s.appName) this.target.surface ??= s;
       const obs = await s.observe();
-      this.view = { app: s.appName, labels: obs.candidates.filter((c) => c.kind === "click" || c.kind === "open").map((c) => c.label) };
+      if (!this.idle || version !== this.readVersion) return;
+      const searchUrl = s instanceof BrowserSurface && searchField(obs.fields) && obs.url?.startsWith("https://") &&
+        (ISOLATED || await s.selectedAt(obs.url).catch(() => false)) ? obs.url : undefined;
+      if (!this.idle || version !== this.readVersion) return;
+      this.view = { app: s.appName, surface: s, searchUrl, labels: obs.candidates.filter((c) => c.kind === "click" || c.kind === "open").map((c) => c.label) };
     } catch {
-      this.view = undefined;
+      if (version === this.readVersion) this.view = undefined;
     }
   }
 
@@ -237,6 +264,9 @@ export class VoiceSession {
       entry.commands.push({ cmd, status: "done" });
       return;
     }
+    if (cmd.op === "app" || cmd.op === "url") entry.navigation = entry.said.trim();
+    this.view = undefined;
+    this.readVersion++;
     const item = { cmd, entry: { cmd, status: "queued" }, id };
     entry.commands.push(item.entry);
     this.queue.push(item);
@@ -288,7 +318,9 @@ export class VoiceSession {
           // Later commands built on this one: drop them, and let the brain decide what to do or say.
           for (const q of this.queue) q.entry.status = "cancelled";
           this.queue = [];
-          this.followUp(item.cmd, note ?? "failed");
+          if (this.localPages.has(item.cmd)) {
+            this.send({ type: "say", id: item.id, text: "I couldn't confirm that search. I stopped rather than retry in a different tab." });
+          } else this.followUp(item.cmd, note ?? "failed");
         }
         void this.refreshFront();
       }
@@ -395,13 +427,35 @@ export class VoiceSession {
         return answer.trim() ? `answered: ${answer.trim()}` : undefined;
       }
       case "task": {
-        const surface = await this.surfaceFor(cmd.app);
-        await this.toFront(surface);
+        const local = this.localPages.get(cmd);
+        let surface: Surface;
+        if (local && !ISOLATED) {
+          // Never redirect dictated text to a different tab or a newly launched browser.
+          await this.refreshFront();
+          const f = this.front;
+          if (!f || f.pid !== local.surface.pid || f.windowId !== local.surface.ref().window_id ||
+              !(await local.surface.selectedAt(local.url))) return "FAILED:could not confirm the selected search page";
+          surface = local.surface;
+          this.target = { app: surface.appName, surface };
+        } else {
+          surface = await this.surfaceFor(cmd.app);
+          await this.toFront(surface);
+        }
         const hooks: RunHooks = {
           onStart: (runId) => { if (this.current) this.current.runId = runId; if (this.current?.stopped) void requestStop(runId).catch(() => {}); },
           onAction: (a) => this.send({ type: "point", id, label: a.label, kind: a.kind, ...(a.frame ? { frame: a.frame } : {}) }),
           onStep: (s) => this.send({ type: "step", id, text: s.text }),
         };
+        const query = cmd.inputs?.[0]?.text;
+        if (surface.kind === "browser" && query && cmd.inputs?.length === 1 && cmd.inputs[0]?.submit &&
+            cmd.goal === searchTask(query).goal) {
+          hooks.inputField = obs => {
+            const field = searchField(obs.fields);
+            if (local && (obs.url !== local.url || !field)) throw new Error("the search page or field changed");
+            return field;
+          };
+          hooks.matchesAfter = (before, action, after) => !!action.input?.submit && searchResult(before.title, after.title, query);
+        }
         const options = cmd.reflex ? { maxSteps: 1, minConfidence: 0.8 } : { maxSteps: 15 };
         const r = await startRun({ goal: cmd.goal, app: surface.appName, inputs: cmd.inputs, options }, { surface, hooks })
           .then(summarize);
@@ -514,8 +568,8 @@ export class VoiceSession {
       const { windows } = await cua.call<{ windows: any[] }>("list_windows", {});
       const w = windows.filter((x) => x.layer === 0 && x.is_on_screen && x.on_current_space !== false)
         .sort((a, b) => (b.z_index ?? -1) - (a.z_index ?? -1))[0];
-      if (w) this.front = { app: w.app_name, title: w.title };
-    } catch {}
+      this.front = w ? { app: w.app_name, title: w.title, pid: w.pid, windowId: w.window_id } : undefined;
+    } catch { this.front = undefined; }
   }
 
   /** Earlier requests as conversation turns: what was said, the commands written, and (in the next user
@@ -561,6 +615,11 @@ function plainError(e: unknown): string {
   const text = e instanceof Error ? e.message : String(e);
   const refusal = /"refusal":\{[^}]*"message":"((?:[^"\\]|\\.)*)"/.exec(text)?.[1];
   return refusal ? `${text.split(":")[0]}: ${refusal}` : text;
+}
+
+function searchField(fields: string[] = []): string | undefined {
+  const matches = fields.filter(f => /^search(?: box| field)?$/i.test(f.trim()));
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 function hostOf(url?: string): string {

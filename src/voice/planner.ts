@@ -15,6 +15,10 @@ export type Command =
   | { op: "ask"; question: string }
   | { op: "stop" };
 
+export function searchTask(query: string): Extract<Command, { op: "task" }> {
+  return { op: "task", goal: `Search results for ${query} are showing`, inputs: [{ text: query, submit: true }] };
+}
+
 export interface PromptEnv {
   /** What the user is talking to, said by the host app (JEVDRIVE_VOICE_HOST). */
   host: string;
@@ -39,6 +43,7 @@ About you (answer honestly when asked):
 Reply with commands, one JSON object per line, nothing else:
 {"op":"app","name":"<app>"}  open or switch to an app
 {"op":"url","url":"https://...","browser":"<app, if named>"}  open a site in a new tab
+{"op":"search","query":"<query>"}  search the current site or app, nothing further. Correct obvious speech recognition errors in names.
 {"op":"task","goal":"<end state>","inputs":[{"text":"<exact text>","submit":true}]}  clicks and typing in the current app or tab, done by the UI agent. goal: the end state the user asked for, no further ("search results for cat videos are showing"). inputs only when typing: the user's words, or text you write for them; submit presses Enter. Add "app" for another app.
 {"op":"keys","keys":"cmd+t"}  a key or shortcut in the current app
 {"op":"ask","question":"..."}  a question about the screen, answered from the window's text once earlier commands finish
@@ -49,7 +54,7 @@ Reply with commands, one JSON object per line, nothing else:
 Rules:
 - The transcript is live speech and grows. An instruction is finished when the user moves on to the next one, pauses, or the transcript is final: write it then. Otherwise end with at most one draft. A reply (say) waits until the user pauses or the transcript is final: draft it until then.
 - Never repeat what was already issued for this request. Nothing new: write nothing.
-- Fewest commands: "open chrome, go to youtube, search cats" = app, url, task. A site is a url, not a task.
+- Fewest commands: "open chrome, go to youtube, search cats" = app, url, search. A site is a url, not a task.
 - Do only what was asked; nothing that sends, posts, buys, deletes or pays unless clearly asked.
 - Speech recognition mishears: map names to the closest app ("google crow" = Google Chrome).
 
@@ -67,6 +72,7 @@ export function parseLine(line: string): { cmd: Command; draft: boolean } | unde
   try { o = JSON.parse(s); } catch { return undefined; }
   const draft = o.op === "draft";
   const c = draft ? o.cmd : o;
+  if (c?.op === "search" && typeof c.query === "string" && c.query.trim() && !/[\r\n]/.test(c.query)) return { cmd: searchTask(c.query.trim()), draft };
   if (!c || typeof c !== "object" || !OPS.has(c.op)) return undefined;
   if (c.op === "app" && typeof c.name !== "string") return undefined;
   if (c.op === "url" && (typeof c.url !== "string" || !/^https?:\/\//.test(c.url))) return undefined;
@@ -92,6 +98,8 @@ export interface PlannerIO {
   /** The state of things now (time, screen, work), fresh for each call. */
   context: () => Promise<string>;
   issue: (cmd: Command) => void;
+  /** A complete literal instruction on a known surface. Pure; called again at commit. */
+  local?: (text: string) => Command | "handled" | undefined;
   log?: (event: Record<string, unknown>) => void;
 }
 
@@ -134,6 +142,7 @@ export class Utterance {
   private pauseTimer?: ReturnType<typeof setTimeout>;
   /** The words the user paused on. */
   private pausedText?: string;
+  private handledText?: string;
   /** The newest call that has ended. */
   private latest?: Call;
   /** After the final transcript: the running call on the same words whose end decides. */
@@ -165,11 +174,33 @@ export class Utterance {
   private pause(): void {
     if (this.finished || this.closed) return;
     this.pausedText = norm(this.text);
+    if (this.commitLocal()) return;
     const newest = this.newest();
-    if (newest && norm(newest.text) === this.pausedText) return; // its end decides
+    if (newest && norm(newest.text) === this.pausedText) {
+      if (newest.draft && !newest.draftUsed && !newest.conflicted) this.useDraft(newest, "paused during stream");
+      return;
+    }
     if (this.latest && norm(this.latest.text) === this.pausedText && (!newest || newest.seq < this.latest.seq)) return this.settlePause(this.latest);
     clearTimeout(this.timer);
     this.start();
+  }
+
+  /** Claim the same planner slot as a cloud command. In-flight calls saw an older list; discard
+   * them, but keep listening for subsequent clauses after a pause. */
+  private commitLocal(): boolean {
+    if (this.handledText === norm(this.text)) return true;
+    const cmd = this.io.local?.(this.text);
+    if (!cmd) return false;
+    clearTimeout(this.timer);
+    for (const call of this.calls) call.controller.abort();
+    this.calls.clear();
+    this.latest = undefined;
+    this.handledText = norm(this.text);
+    if (cmd === "handled") return true;
+    this.issued.push(cmd);
+    this.io.log?.({ type: "reflex", kind: "search", utterance: this.id });
+    this.io.issue(cmd);
+    return true;
   }
 
   /** The newest call saw the words the user paused on: run its draft, or ask once more, told they paused. */
@@ -194,7 +225,7 @@ export class Utterance {
     this.finished = true;
     clearTimeout(this.timer);
     clearTimeout(this.pauseTimer);
-    if (!norm(this.text)) return this.finish();
+    if (!norm(this.text) || this.commitLocal()) return this.finish();
     const same = (c?: Call) => !!c && norm(c.text) === norm(this.text);
     const newest = this.newest();
     // The newest finished call saw exactly these words and drafted the last clause (or that draft already
@@ -204,7 +235,11 @@ export class Utterance {
       return this.finish();
     }
     // A call on these words is running: its end decides (its draft, or one more call).
-    if (same(newest)) { this.awaiting = newest; return; }
+    if (same(newest)) {
+      this.awaiting = newest;
+      if (newest?.draft && !newest.draftUsed && !newest.conflicted) this.useDraft(newest, "final during stream");
+      return;
+    }
     this.start();
   }
 
@@ -236,6 +271,9 @@ export class Utterance {
 
   private schedule(): void {
     if (this.closed || this.finished || norm(this.text) === norm(this.lastStartedText)) return;
+    if (this.handledText === norm(this.text) || this.io.local?.(this.text)) return;
+    // A bare verb has no target yet. Pause/final still asks the brain if it stays incomplete.
+    if (/^(?:please )?(?:open|launch|go to|switch to|search(?: for)?|type|click(?: on)?)$/.test(norm(this.text))) return;
     if (BOUNDARY.test(norm(this.text)) && this.calls.size <= MAX_IN_FLIGHT) { clearTimeout(this.timer); this.start(); return; }
     if (this.calls.size >= MAX_IN_FLIGHT) return; // the next call to end starts one
     const wait = this.lastStart + MIN_GAP_MS - performance.now();
@@ -257,11 +295,15 @@ export class Utterance {
     const started = performance.now();
     let buf = "";
     let lines = 0;
-    const onLine = (line: string) => {
-      const p = parseLine(line);
+    const onLine = (line: string, p = parseLine(line)) => {
       if (!p || call.controller.signal.aborted) return;
       lines++;
-      if (p.draft) { call.draft = p.cmd; return; }
+      if (p.draft) {
+        call.draft = p.cmd;
+        if (!call.draftUsed && !call.conflicted && call.seq === this.seq &&
+            (this.pausedText === norm(call.text) || this.awaiting === call)) this.useDraft(call, "settled while streaming");
+        return;
+      }
       this.io.log?.({ type: "plan", utterance: this.id, call: call.seq, ms: Math.round(performance.now() - started), cmd: p.cmd });
       this.place(call, p.cmd);
     };
@@ -271,6 +313,11 @@ export class Utterance {
         buf += delta;
         let i;
         while ((i = buf.indexOf("\n")) >= 0) { onLine(buf.slice(0, i)); buf = buf.slice(i + 1); }
+        // The last JSON object often has no trailing newline. Don't wait for stream teardown.
+        if (buf.trimEnd().endsWith("}")) {
+          const parsed = parseLine(buf);
+          if (parsed) { onLine(buf, parsed); buf = ""; }
+        }
       }, call.controller.signal);
       if (buf.trim()) onLine(buf);
     } catch (e) {

@@ -1,13 +1,26 @@
 // Reflexes: act on a word the moment it is said, without waiting for the brain (a cloud model, ~1.5 s
-// per call). Two kinds, checked on every new partial transcript:
+// per call). Apps and clicks are checked on every partial; literal searches wait for a pause:
 //
 //   app    "[can you] open|launch|switch to|go to [the|my] <installed app>": the app opens at its name.
 //   click  the word just said ends the name of something clickable in the front window, and the clause
 //          being spoken names all of it ("... go to the displays page"): one Jev step decides, from
 //          the window itself, whether that click is what the user means (high confidence only).
 //
-// The brain still plans everything; it is told what the reflexes already did, and an app it asks for
-// that a reflex already opened is not opened twice.
+//   search  only an explicit, self-contained query on a page with a known search field. Leave
+//           corrections, site selection and compound requests to the brain.
+
+export function literalSearch(text: string): string | undefined {
+  const q = /^(?:please +)?search +(?:for +)?([\p{L}\p{N}][\p{L}\p{N} '’-]*?)[.?!]?$/iu.exec(text.trim())?.[1]?.trim();
+  if (!q || /\b(?:and|or|then|also|but|not|no|don['’]?t|never|instead|rather|actually|sorry|oops|wait|cancel|stop|please|i mean|never mind|on|in|using|with|for|it|that|this|again|search|open|click|play|show|tell|send|type|find|summari[sz]e)\b/i.test(q)) return;
+  if (/\b(?:the|a|an|to|of|about|at|by)$/i.test(q)) return;
+  return q;
+}
+
+/** Only a changed results title containing the complete query counts, not an input echo. */
+export function searchResult(before: string, after: string, query: string): boolean {
+  const q = norm(query);
+  return !!q && norm(before) !== norm(after) && (` ${norm(after)} `).includes(` ${q} `);
+}
 
 const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 const tokens = (s: string) => norm(s).split(" ").filter(Boolean);

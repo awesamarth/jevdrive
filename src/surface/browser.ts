@@ -131,6 +131,24 @@ export class BrowserSurface implements Surface {
     return this.app.name;
   }
 
+  /** Read-only setup for voice: bind the selected tab of an existing window, never launch. */
+  static async selected(app: BrowserApp, pid: number, windowId: number): Promise<BrowserSurface> {
+    const { win, tab } = await attach(pid, "mine", undefined, app.name, undefined, { windowId, appName: app.name });
+    const s = new BrowserSurface(app, "mine", pid, windowId, tab,
+      { width: win.bounds?.width ?? 1200, height: win.bounds?.height ?? 800 });
+    s.warmUp();
+    return s;
+  }
+
+  /** Confirm the visible page without re-attaching or starting another AX warm-up. Tab ids can
+   * rotate between reads; require a unique URL in this window as well as an active tab. */
+  async selectedAt(url: string): Promise<boolean> {
+    const state = await cua.call<{ status: string; tabs?: { url?: string; active?: boolean }[] }>(
+      "get_browser_state", { pid: this.pid, window_id: this.windowId });
+    const matches = state.tabs?.filter(t => t.url === url);
+    return state.status === "ok" && matches?.length === 1 && matches[0]?.active === true;
+  }
+
   /** Open (or attach to) a browser and optionally go to `url`. */
   static async open(
     mode: BrowserMode,
