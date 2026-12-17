@@ -98,6 +98,20 @@ Describe the end state, not the clicks: "The gym playlist is open in Spotify", n
 - Browser runs use a fresh, throwaway profile unless you choose your own browser. In your own browser, a run with a URL opens its own new tab and works only there, even if the same page is already open in another tab. Only `tab: "current"` (`--tab current`) loads the URL in the tab you're on.
 - Runs are logged locally in `~/.jevdrive/runs/` (`jevdrive clean` removes old ones).
 
+## Troubleshooting
+
+`jevdrive setup` is safe to re-run and says what's missing. Common snags:
+
+- **`npm install -g` fails with `EACCES`**: npm can't write to the system Node's folder. Use a Node version manager ([nvm](https://github.com/nvm-sh/nvm), fnm) or Bun (`bun add -g jevdrive`) instead of `sudo`.
+- **"No TypeSafe API key" or "rejected"**: get a key at [typesafe.ai](https://typesafe.ai), then run `jevdrive setup` (or set `TYPESAFE_API_KEY`).
+- **Clicks do nothing, or "permission" errors**: Cua Driver needs Accessibility and Screen Recording. Open System Settings › Privacy & Security and turn both on for **Cua Driver Local** (or CuaDriver, if you use Cua's own build), then re-run `jevdrive setup`.
+- **Intel Mac**: jevdrive's Cua build is Apple Silicon only, and jevdrive hasn't been tested on Intel. `setup` offers Cua's official installer instead.
+- **Your browser: "Allow remote debugging?"**: click Allow. It asks once per connection. If you missed it, run the task again.
+- **Your browser: "access was blocked" (macOS 27+)**: click Manage in the notification (or System Settings › Privacy & Security), turn your browser on for Cua Driver Local, then run `jevdrive setup --browser <name>`.
+- **Your agent doesn't see jevdrive**: restart it after setup (quit and reopen ChatGPT desktop). Check with `claude mcp list` or `codex mcp list`.
+- **Safari or Firefox**: not supported for page work yet; use Chrome, Brave, Edge, Chromium, Vivaldi or Opera.
+- **Something else**: open an [issue](https://github.com/awesamarth/jevdrive/issues) with the output of `jevdrive setup --dry-run` and the run's `run_dir` (it has `run.json` and `steps.jsonl`, the step-by-step log). Run logs can contain page text; check before sharing.
+
 ## How it works
 
 Each step, jevdrive reads the window through Cua Driver (accessibility tree, or a semantic snapshot of the browser page), turns it into a list of actions, and asks Jev two questions in one request: which action comes next, and whether the goal is already reached. It performs the chosen action and reads the result in the same Cua call. In native apps, long lists scroll to items that aren't on screen yet, and when nothing in the window fits, Jev can use the app's menu bar (File > New Folder, for example). When an app exposes nothing to click (Spotify, for example), Jev picks a point on a screenshot instead. Drag and drop isn't supported yet.
