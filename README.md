@@ -43,7 +43,7 @@ jevdrive setup
 
 `setup` installs or checks [Cua Driver](https://cua.ai/docs/cua-driver). On Apple Silicon it offers jevdrive's build of it: Cua 0.76.2 plus browser fixes ([source](https://github.com/awesamarth/cua/tree/jevdrive), MIT), downloaded from this repo's releases and checked against a pinned SHA-256. Otherwise it shows you Cua's official install command first. It then walks you through Cua's macOS permissions, saves your TypeSafe key to `~/.jevdrive/config.json`, and registers the jevdrive MCP server with the agents it finds (Claude Code, Codex / ChatGPT desktop, Pi), along with a skill that tells them when to use it. It's safe to re-run; `--dry-run` shows what it would change.
 
-To let jevdrive use your own browser and its logins, run `jevdrive setup --own-browser`. On macOS 27 and later, the first run on your browser can show an "access was blocked" notification for CuaDriver: click Manage, turn your browser on (this allows only that browser's folder, not Full Disk Access), then run `jevdrive setup --own-browser` again to restart the daemon.
+`setup` also asks which of your browsers (Chrome, Brave, Edge, Chromium, Vivaldi, Opera) jevdrive may use, with your logins; each one asks "Allow remote debugging?" once: click Allow. Add another later with `jevdrive setup --browser brave`. On macOS 27 and later, a browser can show an "access was blocked" notification for CuaDriver: click Manage, turn that browser on (this allows only its folder, not Full Disk Access), then run `jevdrive setup --browser <name>` again to restart the daemon.
 
 ## Use it
 

@@ -19,7 +19,7 @@ const bunSafeFetch: typeof fetch = Object.assign(
 
 export function createTypeSafeClient(opts: { images?: boolean; apiKey?: string } = {}): TypeSafeClient {
   const apiKey = opts.apiKey ?? process.env.TYPESAFE_API_KEY;
-  if (!apiKey) throw new Error("No TypeSafe API key. Run `jevdrive setup`, or set TYPESAFE_API_KEY.");
+  if (!apiKey) throw new Error("No TypeSafe API key. Get one at https://typesafe.ai, then run `jevdrive setup` (or set TYPESAFE_API_KEY).");
   return new TypeSafeClient({
     apiKey,
     fetch: bunSafeFetch,

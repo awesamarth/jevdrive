@@ -22,8 +22,8 @@ Usage:
   jevdrive resume <run_id> [--guidance <text>] [--type <text> [--field <name>] [--submit] [--secret]] [--max-steps N]
   jevdrive status [run_id]
   jevdrive stop <run_id>
-  jevdrive setup [--own-browser] [--yes] [--dry-run] [--agents claude,codex,pi]
-                                     install/check Cua Driver, save your TypeSafe key, add jevdrive to your agents
+  jevdrive setup [--browser brave,chrome] [--yes] [--dry-run] [--agents claude,codex,pi]
+                                     install/check Cua Driver, pick your browser(s), save your TypeSafe key, add jevdrive to your agents
   jevdrive clean [--older-than 7d]   delete finished runs (default: older than 7 days)
   jevdrive mcp                  start the MCP stdio server
   jevdrive voice                the voice engine for a UI app (JSON lines on stdin/stdout)
@@ -138,6 +138,7 @@ async function main(): Promise<number> {
         yes: !!values.yes,
         dryRun: !!values["dry-run"],
         ownBrowser: !!values["own-browser"],
+        browsers: values.browser?.split(",").map((b) => b.trim()).filter(Boolean),
         agents: values.agents?.split(",").map((a) => a.trim().toLowerCase()).filter(Boolean),
       });
       out({ setup: results });

@@ -21,6 +21,7 @@ import { createTypeSafeClient } from "./decide/client";
 import { JEV_MODEL } from "./decide/jev";
 import { sleep, which } from "./util/rt";
 import { checkOwnBrowser } from "./surface/browser";
+import { CHROMIUM_BROWSERS, frontmostRunningBrowser, resolveBrowser, type BrowserApp } from "./surface/browsers";
 import { shutdown as closeCua } from "./driver/cua";
 
 const MIN_CUA = [0, 73, 7]; // the daemon version tested with the pinned @trycua/cua-driver SDK
@@ -33,6 +34,7 @@ export interface SetupOptions {
   yes: boolean; // answer "yes" to every question (non-interactive)
   dryRun: boolean; // report what would change; change nothing
   ownBrowser: boolean; // (re)start the Cua daemon with --grant existing-profile
+  browsers?: string[]; // set up these browsers for use with your logins (asked interactively when not given)
   agents?: string[]; // limit to these agents: claude, codex, pi
 }
 
@@ -128,9 +130,38 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
       } else record("macOS permissions", "skipped", "run `cua-driver permissions grant` later");
     }
 
+    // 3a. Which of your browsers jevdrive may use, with your logins ---------------------------
+    const installed = installedBrowsers();
+    let chosen: BrowserApp[] = [];
+    if (o.browsers?.length) {
+      for (const n of o.browsers) {
+        const b = resolveBrowser(n);
+        if (b) chosen.push(b);
+        else record("Your browser", "failed", `"${n}" is not a supported browser (Chrome, Brave, Edge, Chromium, Vivaldi, Opera)`);
+      }
+    } else if (!o.ownBrowser && installed.length === 0) {
+      record("Your browser", "skipped", "no Chromium browser installed (Chrome, Brave, Edge, Chromium, Vivaldi, Opera); browser tasks use a separate browser without your logins");
+    } else if (!o.ownBrowser && o.dryRun) {
+      record("Your browser", "would-change", `would ask which to use with your logins: ${installed.map((b) => b.name).join(", ")}`);
+    } else if (!o.ownBrowser && rl) {
+      const front = (await frontmostRunningBrowser().catch(() => undefined)) ?? installed[0]!;
+      const dflt = Math.max(0, installed.findIndex((b) => b.bundleId === front.bundleId)) + 1;
+      say("\nWhich browser should jevdrive use, with your logins? (Without one, browser tasks run in a separate browser that has no logins.)");
+      installed.forEach((b, i) => say(`  ${i + 1}. ${b.name}`));
+      const a = (await rl.question(`Numbers separated by commas, "all", or "none" [${dflt}]: `)).trim().toLowerCase();
+      if (a === "all") chosen = installed;
+      else if (a === "none" || a === "n") chosen = [];
+      else if (a === "") chosen = [installed[dflt - 1]!];
+      else chosen = [...new Set(a.split(/[\s,]+/).map((x) => installed[Number(x) - 1]).filter((b): b is BrowserApp => !!b))];
+      if (!chosen.length) record("Your browser", "skipped", "none chosen; add one later with `jevdrive setup --browser <name>`");
+    } else if (!o.ownBrowser) {
+      record("Your browser", "skipped", "not asked (non-interactive); add one with `jevdrive setup --browser <name>`");
+    }
+    const ownBrowser = o.ownBrowser || chosen.length > 0;
+
     // 3. Daemon ------------------------------------------------------------------------------
     const running = () => run([c, "status"]).out.includes("is running");
-    const startArgs = ["serve", ...(o.ownBrowser ? ["--grant", "existing-profile"] : [])];
+    const startArgs = ["serve", ...(ownBrowser ? ["--grant", "existing-profile"] : [])];
     const start = async () => {
       // Through LaunchServices, so macOS attributes the grants to CuaDriver.app (as Cua's SDK does).
       const appName = existsSync(LOCAL_APP) ? "CuaDriverLocal" : existsSync("/Applications/CuaDriver.app") ? "CuaDriver" : undefined;
@@ -142,12 +173,12 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
       for (let i = 0; i < 60 && !running(); i++) await sleep(250);
       return running();
     };
-    if (running() && !o.ownBrowser) {
+    if (running() && !ownBrowser) {
       record("Cua daemon", "ok", "running");
-    } else if (running() && o.ownBrowser) {
+    } else if (running() && ownBrowser) {
       // The grant can only be given at start, and we cannot read whether the running daemon has it.
       if (o.dryRun) record("Cua daemon", "would-change", "would restart it with --grant existing-profile");
-      else if (await ask("Restart the Cua daemon with --grant existing-profile (lets jevdrive use your own browser and its logins)? Other agents using Cua lose their session.", false)) {
+      else if (await ask("Restart the Cua daemon with --grant existing-profile (lets jevdrive use your own browser and its logins)? Other agents using Cua lose their session.", chosen.length > 0)) {
         run([c, "stop"]);
         for (let i = 0; i < 40 && running(); i++) await sleep(250);
         record("Cua daemon", (await start()) ? "changed" : "failed", "restarted with --grant existing-profile");
@@ -161,9 +192,17 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
     // 3b. Your browser: attach once, the way a run does, so a blocked permission shows up now and not on
     // the user's first task. macOS 27+ blocks reading the browser's profile folder until the user turns
     // the browser on for Cua Driver (Privacy & Security); the daemon must then restart to pick it up.
-    if (o.ownBrowser && !o.dryRun && running()) {
-      say("\nChecking your browser. It may ask \"Allow remote debugging?\": click Allow.");
-      let check = await checkOwnBrowser();
+    for (const target of ownBrowser && !o.dryRun && running() ? (chosen.length ? chosen : [undefined]) : []) {
+      say(`\nChecking ${target?.name ?? "your browser"}. It may ask "Allow remote debugging?": click Allow.`);
+      let check = await checkOwnBrowser(target?.name);
+      // A chosen browser that isn't open: open it and wait for its window.
+      if (target && !check.ok && /no open window|is running/.test(check.message)) {
+        run(["open", "-b", target.bundleId]);
+        for (let i = 0; i < 20 && !check.ok && /no open window|is running/.test(check.message); i++) {
+          await sleep(750);
+          check = await checkOwnBrowser(target.name);
+        }
+      }
       if (!check.ok && check.needsUser && /profile folder/.test(check.message)) {
         say(`\n${check.message}\n`);
         if (process.platform === "darwin") run(["open", "x-apple.systempreferences:com.apple.preference.security?Privacy"]);
@@ -175,7 +214,7 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
         }
       }
       await closeCua();
-      record("Your browser", check.ok ? "ok" : check.needsUser ? "failed" : "skipped", check.message.slice(0, 400));
+      record(`Your browser${check.browser ? ` (${check.browser})` : ""}`, check.ok ? "ok" : check.needsUser ? "failed" : "skipped", check.message.slice(0, 400));
     }
 
     // 4. API key -----------------------------------------------------------------------------
@@ -187,10 +226,10 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
       from = "prompt";
     }
     if (!key) {
-      record("TypeSafe API key", o.dryRun ? "would-change" : "failed", o.dryRun ? "would ask for it" : "none given; re-run setup or set TYPESAFE_API_KEY");
+      record("TypeSafe API key", o.dryRun ? "would-change" : "failed", o.dryRun ? "would ask for it" : "none given. Get one at https://typesafe.ai, then re-run setup or set TYPESAFE_API_KEY");
     } else {
       const check = await checkKey(key);
-      if (!check.ok) record("TypeSafe API key", "failed", `rejected: ${check.error}`);
+      if (!check.ok) record("TypeSafe API key", "failed", `rejected: ${check.error} (check your key at https://typesafe.ai)`);
       else if (key === saved) record("TypeSafe API key", "ok", `works (${check.ms} ms), saved in ${configPath()}`);
       else if (o.dryRun) record("TypeSafe API key", "would-change", `works; would save it to ${configPath()}`);
       else {
@@ -254,7 +293,7 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
 
     say("\nNext: restart your agents (ChatGPT desktop: quit and reopen; it reads Codex's MCP config) so they load jevdrive.");
     say("Try: jevdrive run \"Open the Bluetooth page\" --app \"System Settings\"");
-    if (!o.ownBrowser) say("To let jevdrive use your own browser with its logins: jevdrive setup --own-browser");
+    say("To add another browser later: jevdrive setup --browser <name> (Chrome, Brave, Edge, ...)");
     return results;
   } finally {
     rl?.close();
@@ -350,6 +389,14 @@ async function checkKey(apiKey: string): Promise<{ ok: true; ms: number } | { ok
 }
 
 /** Read a line without echoing it (falls back to a plain line when stdin is not a terminal). */
+/** Chromium browsers installed on this Mac, in CHROMIUM_BROWSERS order. */
+function installedBrowsers(): BrowserApp[] {
+  if (process.platform !== "darwin") return [];
+  return CHROMIUM_BROWSERS.filter((b) =>
+    ["/Applications", join(home, "Applications")].some((d) => existsSync(join(d, `${b.name}.app`))) ||
+    run(["mdfind", `kMDItemCFBundleIdentifier == '${b.bundleId}'`]).out.trim() !== "");
+}
+
 async function readSecret(prompt: string): Promise<string> {
   process.stderr.write(prompt);
   if (!process.stdin.isTTY) {
