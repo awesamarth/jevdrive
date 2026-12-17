@@ -2,7 +2,7 @@
 
 Talk, and the work starts while you're still talking. `jevdrive voice` takes a live transcript, has a model of your choice turn it into commands as the words come in, and runs each command as soon as it is complete: open an app, navigate a browser tab, click and type in the current window (Jev picks each click), press keys, or answer out loud.
 
-It is the engine behind [Clicky that clicks](https://github.com/awesamarth/clicky), a fork of Farza's Clicky. Any app can use it.
+It is the engine behind [ultraclicky](https://github.com/awesamarth/ultraclicky), a fork of Farza's Clicky. Any app can use it.
 
 ## Try it from a terminal
 
@@ -76,4 +76,4 @@ Out (every event has `t`, ms since the request began):
 
 Every message in and out is also appended, with the time, to `~/.jevdrive/voice.log`.
 
-The app can tell the model what it is running in with the environment variable `JEVDRIVE_VOICE_HOST` (for example "Clicky 1.0, a fork of Farza's Clicky that lives next to the user's cursor; replies show in a bubble"). The model's own name, the time and the macOS version are added by jevdrive.
+The app can tell the model what it is running in with the environment variable `JEVDRIVE_VOICE_HOST` (for example "ultraclicky 1.0, a fork of Farza's Clicky that lives next to the user's cursor; replies show in a bubble"). The model's own name, the time and the macOS version are added by jevdrive.
