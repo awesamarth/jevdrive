@@ -271,9 +271,9 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
 const LOCAL_APP = "/Applications/CuaDriverLocal.app";
 
 const FORK = {
-  tag: "cua-0.76.2-jd.1",
-  url: "https://github.com/awesamarth/jevdrive/releases/download/cua-0.76.2-jd.1/CuaDriverLocal-macos-arm64.zip",
-  sha256: "5b8cb0c7b859a2a701bf3944c04f620eb0c712c1752510ef7bd5de86ff72fb2e",
+  tag: "cua-0.76.2-jd.2",
+  url: "https://github.com/awesamarth/jevdrive/releases/download/cua-0.76.2-jd.2/CuaDriverLocal-macos-arm64.zip",
+  sha256: "b674d682097f11a996c27649d172cfd4513f4772b5e415a17cec67023f8c0406",
   source: "https://github.com/awesamarth/cua/tree/jevdrive",
 };
 
