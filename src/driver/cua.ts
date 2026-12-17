@@ -47,7 +47,8 @@ function getDriver() {
  * browser clicks ~0.6–1.5 s vs ~0.3 s. Set JEVDRIVE_CURSOR=1 to show it (e.g. for demos).
  */
 function getSession(): Promise<string> {
-  session ??= (async () => {
+  if (session) return session;
+  const p = (async () => {
     const label = `jevdrive-${process.pid}-${Math.random().toString(36).slice(2, 6)}`;
     const d = getDriver();
     await d.callTool("start_session", JSON.stringify({ session: label }));
@@ -56,7 +57,17 @@ function getSession(): Promise<string> {
     }
     return label;
   })();
-  return session;
+  // A failed start (daemon not running yet) must not be remembered: a long-lived MCP server would
+  // otherwise fail every later run with the same error, even after the daemon starts.
+  p.catch(() => { if (session === p) forget(); });
+  return (session = p);
+}
+
+/** Drop the connection and session so the next call connects again (the daemon stopped or restarted). */
+function forget() {
+  driver = undefined;
+  session = undefined;
+  inputs = undefined;
 }
 
 export async function call<T = any>(tool: string, args: Record<string, unknown> = {}): Promise<T> {
@@ -69,7 +80,14 @@ export async function callWithImages<T = any>(
 ): Promise<{ json: T; images: { mimeType: string; dataBase64: string }[] }> {
   const label = await getSession();
   const started = performance.now();
-  let res = await getDriver().callTool(tool, JSON.stringify({ session: label, ...args }));
+  let res;
+  try {
+    res = await getDriver().callTool(tool, JSON.stringify({ session: label, ...args }));
+  } catch (e) {
+    // Transport failure (the daemon went away). Reconnect on the next call instead of keeping a dead client.
+    forget();
+    throw e;
+  }
   const ms = performance.now() - started;
   if (res.isError && res.errorCode === "session_ended") {
     // Idle sessions expire (long-lived MCP server); start a fresh one and retry once.
