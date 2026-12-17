@@ -1,11 +1,13 @@
 // Thin adapter over Cua Driver via @trycua/cua-driver, connected to the CuaDriver.app daemon.
 import { existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 // connect() (not create()) so we never fall back to an in-process runtime, which would
 // attribute macOS permissions to our process instead of CuaDriver.app.
 import { CuaDriver } from "@trycua/cua-driver";
 import { sleep, write } from "../util/rt";
+import { readConfig } from "../config";
 
 export class CuaError extends Error {
   constructor(
@@ -26,17 +28,58 @@ let driver: ReturnType<typeof CuaDriver.connect> | undefined;
 let traceT0: number | undefined;
 let session: Promise<string> | undefined;
 
-function getDriver() {
+/** Whether the daemon may use the user's own browser profile: yes unless `jevdrive setup --no-own-browser`. */
+export const grantsOwnBrowser = () => readConfig().own_browser !== false;
+/** The daemon's command line (after the binary). */
+export const daemonArgs = (grant = grantsOwnBrowser()) => ["serve", ...(grant ? ["--grant", "existing-profile"] : [])];
+/** The installed Cua app jevdrive starts its daemon from: its own build, else upstream CuaDriver.app. */
+export const daemonApp = () =>
+  existsSync(LOCAL_APP) ? "CuaDriverLocal" : existsSync("/Applications/CuaDriver.app") ? "CuaDriver" : undefined;
+
+/** Start the daemon through LaunchServices, so macOS attributes its permissions to the app, not to us. */
+export function launchDaemon(grant = grantsOwnBrowser()): boolean {
+  const app = daemonApp();
+  if (process.platform !== "darwin" || !app) return false;
+  // The daemon passes its environment to the apps it launches; ELECTRON_RUN_AS_NODE (inherited inside
+  // VS Code, Cursor, T3 Code) would make every Electron app it opens quit without a window.
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) if (k.startsWith("ELECTRON_")) delete env[k];
+  return spawnSync("open", ["-n", "-g", "-a", app, "--args", ...daemonArgs(grant)], { env, stdio: "ignore" }).status === 0;
+}
+
+/** Whether the running daemon was started with the browser-profile grant (read from its command line). */
+export function daemonHasGrant(): boolean | undefined {
+  const app = daemonApp();
+  if (!app) return undefined;
+  const ps = spawnSync("ps", ["-axo", "args="], { encoding: "utf8" }).stdout ?? "";
+  const line = ps.split("\n").find((l) => l.includes(`/${app}.app/Contents/MacOS/`) && / serve\b/.test(l));
+  return line === undefined ? undefined : line.includes("--grant existing-profile");
+}
+
+let starting: Promise<void> | undefined;
+
+async function getDriver() {
   if (driver) return driver;
   // jevdrive's Cua build (cua-driver-local: exact new tabs, one-call typing) when installed, else upstream
-  // Cua. JEVDRIVE_CUA_SOCKET picks a daemon's socket explicitly.
+  // Cua. JEVDRIVE_CUA_SOCKET picks a daemon's socket explicitly (never started by us).
   const explicit = process.env.JEVDRIVE_CUA_SOCKET;
-  const local = existsSync(LOCAL_APP) ? LOCAL_SOCKET : undefined;
-  const d = CuaDriver.connect(explicit || local);
+  const socket = explicit || (existsSync(LOCAL_APP) ? LOCAL_SOCKET : undefined);
+  let d = CuaDriver.connect(socket);
+  if (!d.isAvailable() && !explicit && daemonApp()) {
+    // Not running: start it (one start for concurrent callers) and wait for its socket.
+    starting ??= (async () => {
+      if (!launchDaemon()) return;
+      for (let i = 0; i < 60 && !CuaDriver.connect(socket).isAvailable(); i++) await sleep(250);
+    })().finally(() => { starting = undefined; });
+    await starting;
+    d = CuaDriver.connect(socket);
+  }
   if (!d.isAvailable()) {
-    throw new Error(local && !explicit
-      ? "jevdrive's Cua Driver daemon is not running. Start it with `open -g -a CuaDriverLocal --args serve --grant existing-profile`."
-      : "Cua Driver daemon is not running. Start it with `cua-driver serve` (or open CuaDriver.app).");
+    throw new Error(explicit
+      ? `No Cua Driver daemon at JEVDRIVE_CUA_SOCKET (${explicit}).`
+      : daemonApp()
+        ? `Cua Driver's daemon did not start (tried \`open -g -a ${daemonApp()} --args ${daemonArgs().join(" ")}\`). Run \`jevdrive setup\` to check it.`
+        : "Cua Driver is not installed. Run `jevdrive setup`.");
   }
   return (driver = d);
 }
@@ -50,7 +93,7 @@ function getSession(): Promise<string> {
   if (session) return session;
   const p = (async () => {
     const label = `jevdrive-${process.pid}-${Math.random().toString(36).slice(2, 6)}`;
-    const d = getDriver();
+    const d = await getDriver();
     await d.callTool("start_session", JSON.stringify({ session: label }));
     if (process.env.JEVDRIVE_CURSOR !== "1") {
       await d.callTool("set_agent_cursor_enabled", JSON.stringify({ session: label, enabled: false }));
@@ -82,7 +125,7 @@ export async function callWithImages<T = any>(
   const started = performance.now();
   let res;
   try {
-    res = await getDriver().callTool(tool, JSON.stringify({ session: label, ...args }));
+    res = await (await getDriver()).callTool(tool, JSON.stringify({ session: label, ...args }));
   } catch (e) {
     // Transport failure (the daemon went away). Reconnect on the next call instead of keeping a dead client.
     forget();
@@ -92,7 +135,7 @@ export async function callWithImages<T = any>(
   if (res.isError && res.errorCode === "session_ended") {
     // Idle sessions expire (long-lived MCP server); start a fresh one and retry once.
     session = undefined;
-    res = await getDriver().callTool(tool, JSON.stringify({ session: await getSession(), ...args }));
+    res = await (await getDriver()).callTool(tool, JSON.stringify({ session: await getSession(), ...args }));
   }
   const body = res.structuredJson ?? res.rawJson;
   let parsed: unknown;
@@ -115,14 +158,14 @@ export async function callWithImages<T = any>(
 
 /** Names of the daemon's tools. */
 export async function listTools(): Promise<string[]> {
-  const inventory = JSON.parse(await getDriver().listToolsJson()) as { tools?: { name: string }[] };
+  const inventory = JSON.parse(await (await getDriver()).listToolsJson()) as { tools?: { name: string }[] };
   return (inventory.tools ?? []).map((t) => t.name);
 }
 
 let inputs: Promise<Map<string, Set<string>>> | undefined;
 /** Whether the daemon's `tool` takes the argument `name` (its input schema lists it). */
 export async function accepts(tool: string, name: string): Promise<boolean> {
-  inputs ??= getDriver().listToolsJson().then((s) => {
+  inputs ??= getDriver().then((d) => d.listToolsJson()).then((s) => {
     const tools = (JSON.parse(s) as { tools?: { name: string; input_schema?: any; inputSchema?: any }[] }).tools ?? [];
     return new Map(tools.map((t) => [t.name, new Set(Object.keys((t.input_schema ?? t.inputSchema)?.properties ?? {}))]));
   }).catch(() => new Map());

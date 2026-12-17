@@ -1121,7 +1121,7 @@ async function attach(
 export class NeedsUserError extends Error {}
 
 /** Start the daemon through LaunchServices so macOS attributes its permissions to CuaDriver.app, not the terminal. */
-const START_DAEMON = "`jevdrive setup --own-browser` (it checks your browser and restarts the daemon)";
+const START_DAEMON = "`jevdrive setup --own-browser` (it restarts the daemon with access to your browser and checks it)";
 
 function mineRefusal(p: any, name = "your browser"): string {
   const r = p?.refusal ?? {};

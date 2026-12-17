@@ -22,7 +22,7 @@ import { JEV_MODEL } from "./decide/jev";
 import { sleep, which } from "./util/rt";
 import { checkOwnBrowser } from "./surface/browser";
 import { CHROMIUM_BROWSERS, frontmostRunningBrowser, resolveBrowser, type BrowserApp } from "./surface/browsers";
-import { shutdown as closeCua } from "./driver/cua";
+import { shutdown as closeCua, daemonArgs, daemonHasGrant } from "./driver/cua";
 
 const MIN_CUA = [0, 73, 7]; // the daemon version tested with the pinned @trycua/cua-driver SDK
 const INSTALL_CMD =
@@ -33,7 +33,8 @@ const INSTALL_CMD =
 export interface SetupOptions {
   yes: boolean; // answer "yes" to every question (non-interactive)
   dryRun: boolean; // report what would change; change nothing
-  ownBrowser: boolean; // (re)start the Cua daemon with --grant existing-profile
+  ownBrowser: boolean; // check the frontmost browser now (the daemon may use your browser by default)
+  noOwnBrowser?: boolean; // the daemon may not use your own browser profile (saved; undo with --own-browser)
   browsers?: string[]; // set up these browsers for use with your logins (asked interactively when not given)
   agents?: string[]; // limit to these agents: claude, codex, pi
 }
@@ -131,9 +132,20 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
     }
 
     // 3a. Which of your browsers jevdrive may use, with your logins ---------------------------
+    // Using your own browser is the default; --no-own-browser turns it off (saved for the daemon jevdrive
+    // starts on demand), --own-browser or --browser turns it back on.
+    const grant = o.noOwnBrowser ? false : o.ownBrowser || !!o.browsers?.length ? true : readConfig().own_browser !== false;
+    if (!o.dryRun && (readConfig().own_browser !== false) !== grant) {
+      const cfg = readConfig();
+      if (grant) delete cfg.own_browser;
+      else cfg.own_browser = false;
+      writeConfig(cfg);
+    }
     const installed = installedBrowsers();
     let chosen: BrowserApp[] = [];
-    if (o.browsers?.length) {
+    if (!grant) {
+      record("Your browser", "skipped", "off (--no-own-browser): browser tasks use a separate browser without your logins; `jevdrive setup --own-browser` turns it back on");
+    } else if (o.browsers?.length) {
       for (const n of o.browsers) {
         const b = resolveBrowser(n);
         if (b) chosen.push(b);
@@ -157,11 +169,10 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
     } else if (!o.ownBrowser) {
       record("Your browser", "skipped", "not asked (non-interactive); add one with `jevdrive setup --browser <name>`");
     }
-    const ownBrowser = o.ownBrowser || chosen.length > 0;
 
     // 3. Daemon ------------------------------------------------------------------------------
     const running = () => run([c, "status"]).out.includes("is running");
-    const startArgs = ["serve", ...(ownBrowser ? ["--grant", "existing-profile"] : [])];
+    const startArgs = daemonArgs(grant);
     const start = async () => {
       // Through LaunchServices, so macOS attributes the grants to CuaDriver.app (as Cua's SDK does).
       const appName = existsSync(LOCAL_APP) ? "CuaDriverLocal" : existsSync("/Applications/CuaDriver.app") ? "CuaDriver" : undefined;
@@ -173,16 +184,18 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
       for (let i = 0; i < 60 && !running(); i++) await sleep(250);
       return running();
     };
-    if (running() && !ownBrowser) {
-      record("Cua daemon", "ok", "running");
-    } else if (running() && ownBrowser) {
-      // The grant can only be given at start, and we cannot read whether the running daemon has it.
-      if (o.dryRun) record("Cua daemon", "would-change", "would restart it with --grant existing-profile");
-      else if (await ask("Restart the Cua daemon with --grant existing-profile (lets jevdrive use your own browser and its logins)? Other agents using Cua lose their session.", chosen.length > 0)) {
+    // The grant is given at start only; the running daemon's command line says whether it has it.
+    const has = running() ? daemonHasGrant() : undefined;
+    if (running() && (has === grant || (has === undefined && !grant))) {
+      record("Cua daemon", "ok", grant ? "running, may use your browser" : "running");
+    } else if (running()) {
+      const what = grant ? "so jevdrive can use your browser and its logins" : "without access to your browser";
+      if (o.dryRun) record("Cua daemon", "would-change", `would restart it ${what}`);
+      else if (await ask(`Restart the Cua daemon ${what}? Other agents using Cua lose their session.`)) {
         run([c, "stop"]);
         for (let i = 0; i < 40 && running(); i++) await sleep(250);
-        record("Cua daemon", (await start()) ? "changed" : "failed", "restarted with --grant existing-profile");
-      } else record("Cua daemon", "skipped", "running without the browser grant");
+        record("Cua daemon", (await start()) ? "changed" : "failed", `restarted \`cua-driver ${startArgs.join(" ")}\``);
+      } else record("Cua daemon", "skipped", grant ? "running without access to your browser" : "running with access to your browser");
     } else if (o.dryRun) {
       record("Cua daemon", "would-change", `would start \`cua-driver ${startArgs.join(" ")}\``);
     } else {
@@ -192,7 +205,7 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
     // 3b. Your browser: attach once, the way a run does, so a blocked permission shows up now and not on
     // the user's first task. macOS 27+ blocks reading the browser's profile folder until the user turns
     // the browser on for Cua Driver (Privacy & Security); the daemon must then restart to pick it up.
-    for (const target of ownBrowser && !o.dryRun && running() ? (chosen.length ? chosen : [undefined]) : []) {
+    for (const target of grant && !o.dryRun && running() ? (chosen.length ? chosen : o.ownBrowser ? [undefined] : []) : []) {
       say(`\nChecking ${target?.name ?? "your browser"}. It may ask "Allow remote debugging?": click Allow.`);
       let check = await checkOwnBrowser(target?.name);
       // A chosen browser that isn't open: open it and wait for its window.

@@ -22,7 +22,7 @@ Usage:
   jevdrive resume <run_id> [--guidance <text>] [--type <text> [--field <name>] [--submit] [--secret]] [--max-steps N]
   jevdrive status [run_id]
   jevdrive stop <run_id>
-  jevdrive setup [--browser brave,chrome] [--yes] [--dry-run] [--agents claude,codex,pi]
+  jevdrive setup [--browser brave,chrome] [--no-own-browser] [--yes] [--dry-run] [--agents claude,codex,pi]
                                      install/check Cua Driver, pick your browser(s), save your TypeSafe key, add jevdrive to your agents
   jevdrive clean [--older-than 7d]   delete finished runs (default: older than 7 days)
   jevdrive mcp                  start the MCP stdio server
@@ -73,6 +73,7 @@ const { values, positionals } = parseArgs({
     yes: { type: "boolean", short: "y" },
     "dry-run": { type: "boolean" },
     "own-browser": { type: "boolean" },
+    "no-own-browser": { type: "boolean" },
     agents: { type: "string" },
     say: { type: "string" },
     wps: { type: "string" },
@@ -138,6 +139,7 @@ async function main(): Promise<number> {
         yes: !!values.yes,
         dryRun: !!values["dry-run"],
         ownBrowser: !!values["own-browser"],
+        noOwnBrowser: !!values["no-own-browser"],
         browsers: values.browser?.split(",").map((b) => b.trim()).filter(Boolean),
         agents: values.agents?.split(",").map((a) => a.trim().toLowerCase()).filter(Boolean),
       });

@@ -7,6 +7,8 @@ import { join } from "node:path";
 
 export interface Config {
   typesafe_api_key?: string;
+  /** false: the Cua daemon jevdrive starts may not use your own browser profile (`jevdrive setup --no-own-browser`). */
+  own_browser?: boolean;
 }
 
 export const jevdriveHome = () => process.env.JEVDRIVE_HOME ?? join(homedir(), ".jevdrive");
