@@ -49,8 +49,8 @@ export interface Surface {
    * same, only grew (new elements), or changed (URL, or elements Jev saw gone/shifted).
    */
   watch?(seen: Observation, until: Promise<unknown>): Promise<"same" | "grew" | "changed">;
-  /** After watch() said "changed": whether the option Jev chose is still there as it was seen (then it stands). */
-  keepsChoice?(seen: Observation, choice: string): boolean;
+  /** After watch() said "changed": whether Jev's choice to act still stands on the newer read. */
+  keepsChoice?(seen: Observation, chosen: Candidate): boolean;
   act(c: Candidate): Promise<ActOutcome>;
   /** Native: the app's menus, offered when nothing in the window fits the goal. */
   menuOptions?(): Candidate[];

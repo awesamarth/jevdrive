@@ -504,28 +504,24 @@ export class BrowserSurface implements Surface {
   private changedSnap?: BrowserSnapshot;
 
   /**
-   * The page changed while Jev decided, but the option Jev chose is still there as it saw it: same
-   * page, and (a click) the same number of options with its role and name (so same-name duplicates can't have
-   * been swapped in or out). Then the choice stands: the newer read becomes current, so the click goes
-   * through that read's ref. Something else moving (a newly loaded page settling) doesn't make a
-   * choice stale.
+   * The page changed while Jev decided (a new page settling, content loading elsewhere). A choice to act
+   * stands while the newer read still offers it: whether the press lands on that element is checked at
+   * the click itself (pointerClick: Cua refuses a click whose point no longer presses it), typing reads
+   * the field back. The newer read becomes current, so the click aims where the element is now.
    */
-  keepsChoice(seen: Observation, choice: string): boolean {
+  keepsChoice(seen: Observation, chosen: Candidate): boolean {
     const snap = this.changedSnap;
     this.changedSnap = undefined;
-    const chosen = seen.candidates.find((c) => c.id === choice);
-    if (!snap || !chosen || snap.page?.url !== seen.url) return false;
-    // A link further down is found again by its exact name and URL when pressed (findLink): it stands
-    // while the newer read still offers it.
-    if (chosen.kind === "find_link") return this.build(snap).candidates.some((c) => c.id === choice);
-    if (chosen.kind !== "click") return false;
-    const key = `${chosen.role}:${chosen.label}`;
-    const count = (cs: Candidate[]) => cs.filter((c) => c.kind === "click" && `${c.role}:${c.label}` === key).length;
-    const now = this.clickCandidates(snap.refs ?? []);
-    if (count(now) !== count(seen.candidates)) return false;
-    this.build(snap);
-    return this.current.has(choice);
+    if (!snap || snap.page?.url !== seen.url) return false;
+    const now = this.build(snap);
+    if (chosen.kind === "type") {
+      const want = chosen.label.toLowerCase();
+      return this.refs.some((r) => r.actions?.includes("type") && NEAR_VIEWPORT.has(r.visibility ?? "") &&
+        (clean(r.name ?? "") || "(unnamed)").toLowerCase() === want);
+    }
+    return (chosen.kind === "click" || chosen.kind === "find_link") && now.candidates.some((c) => c.id === chosen.id);
   }
+
 
   async watch(seen: Observation, until: Promise<unknown>): Promise<"same" | "grew" | "changed"> {
     this.changedSnap = undefined;
@@ -828,7 +824,12 @@ export class BrowserSurface implements Surface {
       else if (c.kind === "scroll_down") this.atBottom = true;
       return { ok: true, obs: this.build(snap) };
     }
-    if (c.kind === "find_link") return this.findLink(c.label);
+    // The element Jev chose moved away or was replaced before the click: nothing was pressed; look again.
+    const moved = (e: unknown): ActOutcome => {
+      if (!(e instanceof TargetMoved)) throw e;
+      return { ok: false, retryable: true, message: `"${c.label}" moved or changed just before the click; nothing was pressed` };
+    };
+    if (c.kind === "find_link") return this.findLink(c.label).catch(moved);
     if (c.kind === "type" && c.input) return this.fill(c.label, c.input.text, c.input.submit);
     // The page may have been re-read since this candidate was built (watch); use the current ref.
     try {
@@ -836,12 +837,13 @@ export class BrowserSurface implements Surface {
       if (!ref) return { ok: false, retryable: true, message: `"${c.label}" is no longer on the page` };
       await this.clickRef(ref);
     } catch (e) {
+      if (e instanceof TargetMoved) return moved(e);
       // AX tokens belong to the window's latest read; after any newer read, re-resolve the same option once.
       if (!(e instanceof CuaError) || !/stale_element_token/.test(JSON.stringify(e.payload))) throw e;
       this.build(await this.snapshot());
       const ref = this.current.get(c.id)?.ref;
       if (!ref) return { ok: false, retryable: true, message: `"${c.label}" is no longer on the page` };
-      await this.clickRef(ref);
+      try { await this.clickRef(ref); } catch (e2) { return moved(e2); }
     }
     return { ok: true, obs: await this.observeAfterClick() };
   }
@@ -897,13 +899,23 @@ export class BrowserSurface implements Surface {
    * (browser_click `viewport_width`, jevdrive's build; a daemon without it would click off by the page
    * zoom, so it is not used there). False when it can't be used here; the caller presses it. */
   private async pointerClick(token: string): Promise<boolean> {
-    const f = this.refs.find((r) => r.ref === token)?.frame, v = this.viewport;
+    const r = this.refs.find((x) => x.ref === token), f = r?.frame, v = this.viewport;
     if (!f || !v || f.w <= 1 || f.h <= 1 || !(await cua.accepts("browser_click", "viewport_width"))) return false;
     const x = f.x + f.w / 2 - v.x, y = f.y + f.h / 2 - v.y;
     if (x < 0 || y < 0 || x > v.w || y > v.h) return false;
+    // The point is from the last read; Cua checks right before the click that it still presses this
+    // element (name, and URL for a link), follows it if it moved, and sends nothing if it is gone.
+    const expect = r?.name && (await cua.accepts("browser_click", "expect"))
+      ? { name: r.name, ...(r.url && /^https?:/i.test(r.url) ? { href: r.url } : {}) } : undefined;
     try {
       if (process.env.JEVDRIVE_TRACE) process.stderr.write(`pointer click ${token} at ${Math.round(x)},${Math.round(y)} (frame ${f.x},${f.y} ${f.w}x${f.h})\n`);
-      await cua.call("browser_click", { ...this.tab, x, y, viewport_width: v.w });
+      const res = await cua.call<{ effect?: string; error?: { code?: string; hint?: string } }>("browser_click",
+        { ...this.tab, x, y, viewport_width: v.w, ...(expect ? { expect } : {}) });
+      // Refusals come back as an action result, not an error: nothing was sent.
+      if (res?.effect === "refused") {
+        if (res.error?.code === "browser_ref_stale") throw new TargetMoved(res.error.hint ?? "not at the click point");
+        return false; // e.g. trusted input unavailable: AXPress instead
+      }
       return true;
     } catch (e) {
       // Trusted input refuses when it can't stay in the background, or for a page-owned dialog.
@@ -1291,6 +1303,9 @@ async function attach(
     }
   }
 }
+
+/** Cua refused a click because the element it was aimed at is no longer there (see pointerClick). */
+class TargetMoved extends Error {}
 
 /** A refusal only the user can clear (a macOS permission, a browser prompt): the agent should ask them, not work around it. */
 export class NeedsUserError extends Error {}

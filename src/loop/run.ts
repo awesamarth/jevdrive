@@ -536,20 +536,22 @@ async function drive(
         const aboutAbsence = !chosen || chosen.kind === "scroll_down" || chosen.kind === "scroll_up" || chosen.kind === "wait" ||
           outcome !== "act";
         // A change elsewhere on the page doesn't make pressing what Jev chose stale (see keepsChoice).
-        if (moved === "changed" && !aboutAbsence && surface.keepsChoice?.(view, answer.choice)) moved = "same";
-        if (process.env.JEVDRIVE_TRACE) process.stderr.write(`decided ${answer.choice}: moved=${moved} aboutAbsence=${aboutAbsence} outcome=${outcome}\n`);
+        // The page changing by itself still counts as loading (a not-yet-ready control can drop a press);
+        // it just doesn't make the choice stale when the chosen option is still offered.
         loading ||= moved !== "same";
+        if (moved === "changed" && !aboutAbsence && chosen && surface.keepsChoice?.(view, chosen)) moved = "same";
         let later: Observation | undefined;
         if (moved === "same" || (moved === "grew" && !aboutAbsence)) {
-          // Only a fresh navigation needs extra settling. Re-decide on any change, never
-          // apply an old choice to a new snapshot just because its label still exists.
+          // Only a fresh navigation needs extra settling.
           const now = performance.now();
           const left = Math.min(obsAt + QUIET_AFTER_NAV_MS, navigatedAt + PAGE_LOAD_BUDGET_MS, settleBy) - now;
           // A still-loading page can drop a press its scripts handle (MDN's search button before hydration);
           // a link to another page navigates without them, so it is pressed at once. Not a same-page link
           // (`href="#"`, `#section`): those are often script-only controls.
+          // Typing reads the field back before pressing Enter, so a field that drops it is caught there.
           const plainLink = !!chosen?.href && /^https?:/i.test(chosen.href) && pageOf(chosen.href) !== pageOf(obs.url);
-          if (left > 0 && (aboutAbsence || (loading && !plainLink)) && outcome !== "model_complete" && surface.awaitChange) {
+          const checksItself = plainLink || chosen?.kind === "type";
+          if (left > 0 && (aboutAbsence || (loading && !checksItself)) && outcome !== "model_complete" && surface.awaitChange) {
             t = performance.now();
             later = await surface.awaitChange(left);
             r.totals.cua_ms += performance.now() - t;
