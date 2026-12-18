@@ -1307,8 +1307,7 @@ async function attach(
 /** Cua refused a click because the element it was aimed at is no longer there (see pointerClick). */
 class TargetMoved extends Error {}
 
-/** A refusal only the user can clear (a macOS permission, a browser prompt): the agent should ask them, not work around it. */
-export class NeedsUserError extends Error {}
+export const NeedsUserError = cua.NeedsUserError;
 
 /** Start the daemon through LaunchServices so macOS attributes its permissions to CuaDriver.app, not the terminal. */
 const START_DAEMON = "`jevdrive setup --own-browser` (it restarts the daemon with access to your browser and checks it)";

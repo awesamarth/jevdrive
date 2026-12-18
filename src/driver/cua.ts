@@ -117,6 +117,10 @@ export async function call<T = any>(tool: string, args: Record<string, unknown> 
   return (await callWithImages<T>(tool, args)).json;
 }
 
+/** A refusal only the user can clear (a macOS permission, a locked screen, a browser prompt): the agent
+ * should ask them, not work around it. */
+export class NeedsUserError extends Error {}
+
 export async function callWithImages<T = any>(
   tool: string,
   args: Record<string, unknown> = {},
@@ -151,6 +155,11 @@ export async function callWithImages<T = any>(
     const p = parsed as { effect?: string; status?: string; error?: { code?: string } } | undefined;
     const outcome = res.isError ? ` -> error ${res.errorCode ?? ""}` : p?.effect || p?.error?.code ? ` -> ${p.effect ?? ""}${p.error?.code ? ` ${p.error.code}` : ""}` : "";
     process.stderr.write(`cua +${Math.round(started - traceT0)}ms ${tool} ${Math.round(ms)}ms ${JSON.stringify(args).slice(0, 90)}${outcome}\n`);
+  }
+  // macOS blocks input while the screen is locked, the screen saver runs or the display sleeps. Only the
+  // user can end that; retrying or rewording (an agent's resume guidance) fails the same way.
+  if ((res.isError || body.length < 20000) && (res.errorCode === "screen_locked" || body.includes('"screen_locked"'))) {
+    throw new NeedsUserError("The Mac's screen is locked (or the screen saver is on, or the display is asleep), so macOS blocks input to apps. Ask the user to unlock it, then run the task again.");
   }
   if (res.isError) throw new CuaError(tool, { code: res.errorCode, ...(parsed as object) });
   return { json: parsed as T, images: res.images as any };

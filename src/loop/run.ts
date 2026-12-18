@@ -431,7 +431,7 @@ async function drive(
   let stepsThisCall = 0;
   let lastObs: Observation | undefined;
   let preAction: Observation | undefined; // the view the last action was taken on
-  const visionClicks: [number, number][] = []; // fractions of the window, for repeat detection
+  const visionClicks: [number, number][] = []; // fractions of the window: no two presses in a row on one spot
   const visionPrev: { png?: Uint8Array; retried?: boolean } = {}; // screenshot before the last vision click
   let retriedStale = false; // one fresh read + new decision per click when the element token went stale
 
@@ -805,6 +805,18 @@ async function visionStep(
 
   const fx = (box.left + box.right) / 2;
   const fy = (box.top + box.bottom) / 2;
+  const where = `${describeSpot(fx, fy)} (${Math.round(fx * 100)}% across, ${Math.round(fy * 100)}% down)`;
+  // Never press the same spot twice in a row. A screenshot can't tell "the press did nothing" from "the app
+  // hasn't caught up yet" (hover effects and animations change pixels either way), and a second press on a
+  // toggle undoes the first (Spotify: Play pressed 3 times, play/pause/play, Dec 18). The caller checks and
+  // resumes if another press is really needed; a resume starts a new drive.
+  const last = clicks.at(-1);
+  if (last && Math.abs(last[0] - fx) < 0.03 && Math.abs(last[1] - fy) < 0.03) {
+    r.history.push(`did not press ${where} again: the previous action pressed the same spot, and the app may not have caught up yet; a second press can undo the first (a toggle such as Play/Pause)`);
+    r.screenshot = screenshot;
+    await record();
+    return { stop: { status: "handoff", reason: "no_progress" } };
+  }
   const x = Math.round(fx * shot.width);
   const y = Math.round(fy * shot.height);
   t = performance.now();
@@ -812,7 +824,6 @@ async function visionStep(
   const cuaMs = performance.now() - t;
   r.totals.cua_ms += cuaMs;
   entry.action = { candidate: "vision:click", kind: "click", ok: act.ok, message: act.message, cua_ms: Math.round(cuaMs), at: [x, y] };
-  const where = `${describeSpot(fx, fy)} (${Math.round(fx * 100)}% across, ${Math.round(fy * 100)}% down)`;
   if (!act.ok && act.retryable && !prev.retried) {
     // Transient: look again (new screenshot, new decision) instead of handing off. Once per click.
     prev.retried = true;
@@ -830,11 +841,6 @@ async function visionStep(
   prev.retried = false;
 
   clicks.push([fx, fy]);
-  const same = (a: [number, number], b: [number, number]) => Math.abs(a[0] - b[0]) < 0.03 && Math.abs(a[1] - b[1]) < 0.03;
-  const last3 = clicks.slice(-3);
-  if (!successMatches(r.success, act.obs) && last3.length === 3 && same(last3[0]!, last3[1]!) && same(last3[1]!, last3[2]!)) {
-    return { stop: { status: "handoff", reason: "no_progress" } };
-  }
   return { obs: act.obs };
 }
 

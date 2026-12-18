@@ -189,6 +189,7 @@ export class NativeSurface implements Surface {
       try {
         await this.type(c.input.text, { field: c.label === "(unnamed)" ? undefined : c.label, submit: c.input.submit });
       } catch (e) {
+        if (e instanceof cua.NeedsUserError) throw e;
         return { ok: false, message: e instanceof Error ? e.message.slice(0, 300) : String(e) };
       }
       return { ok: true, obs: await this.observe() };
@@ -228,6 +229,7 @@ export class NativeSurface implements Surface {
     try {
       await cua.call("invoke_menu", { ...at, path });
     } catch (e) {
+      if (e instanceof cua.NeedsUserError) throw e;
       return { ok: false, message: e instanceof cua.CuaError ? String((e.payload as any)?.refusal?.message ?? e.message).slice(0, 300) : String(e) };
     }
     return { ok: true, obs: await this.settle(before, await this.observe()) };
@@ -295,6 +297,7 @@ export class NativeSurface implements Surface {
       const r = await cua.call("click", { pid: this.win.pid, window_id: this.win.window_id, x, y, capture_id: captureId, post_action_wait: "none" });
       return { ok: true, message: r.summary, obs: await this.settle(before, await this.observe()) };
     } catch (e) {
+      if (e instanceof cua.NeedsUserError) throw e;
       const message = e instanceof Error ? e.message.slice(0, 300) : String(e);
       // Seen once in 10 Spotify runs: "window ... is not among the process's current AXWindows".
       return { ok: false, message, retryable: /off_space_or_ax_unresolved/.test(message) };
