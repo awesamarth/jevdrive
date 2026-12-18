@@ -12,7 +12,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createInterface } from "node:readline/promises";
 import { choice } from "@typesafe-ai/sdk";
@@ -89,11 +89,22 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
     // 1. Cua Driver -------------------------------------------------------------------------
     let cua = findCua();
     // jevdrive's build of Cua (exact new tabs, one-call typing, selected-tab detection): Apple Silicon only.
+    const outdated = forkOutdated();
+    if (outdated) {
+      say(`Your jevdrive build of Cua Driver is older than ${FORK.tag}, which this jevdrive needs for faster page reads and safer clicks.\nUpdating replaces ${LOCAL_APP} (downloaded from GitHub, checked against a pinned SHA-256). macOS may ask you to turn on its permissions again.\n`);
+      if (o.dryRun) record("Cua Driver (jevdrive build)", "would-change", `would update to ${FORK.tag}`);
+      else if (await ask("Update it now?")) {
+        await closeCua().catch(() => {});
+        run([`${LOCAL_APP}/Contents/MacOS/cua-driver-local`, "stop"]);
+        const r = await installFork(LOCAL_APP, true);
+        record("Cua Driver (jevdrive build)", r.ok ? "changed" : "failed", r.message);
+      } else record("Cua Driver (jevdrive build)", "skipped", "older build kept; jevdrive falls back to slower reads");
+    }
     if (process.platform === "darwin" && process.arch === "arm64" && !existsSync(LOCAL_APP)) {
       say(`jevdrive works best with its own build of Cua Driver (Cua 0.76.2 plus browser fixes; MIT, source:\n  ${FORK.source}).\nIt installs to ${LOCAL_APP}; downloaded from GitHub and checked against a pinned SHA-256.\n`);
       if (o.dryRun) record("Cua Driver (jevdrive build)", "would-change", `would install ${FORK.tag}`);
       else if (await ask("Install it now?")) {
-        const r = await installFork();
+        const r = await installFork(LOCAL_APP);
         record("Cua Driver (jevdrive build)", r.ok ? "changed" : "failed", r.message);
         cua = findCua();
       } else record("Cua Driver (jevdrive build)", "skipped", cua ? "using the Cua Driver already installed" : "not installed");
@@ -323,15 +334,24 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
 const LOCAL_APP = "/Applications/CuaDriverLocal.app";
 
 const FORK = {
-  tag: "cua-0.76.2-jd.2",
-  url: "https://github.com/awesamarth/jevdrive/releases/download/cua-0.76.2-jd.2/CuaDriverLocal-macos-arm64.zip",
-  sha256: "b674d682097f11a996c27649d172cfd4513f4772b5e415a17cec67023f8c0406",
+  tag: "cua-0.76.2-jd.3",
+  url: "https://github.com/awesamarth/jevdrive/releases/download/cua-0.76.2-jd.3/CuaDriverLocal-macos-arm64.zip",
+  sha256: "8bbd8911b4e4e8313e2b6b1e603b0616d53a0aa01894caebd182226d1161fb2e",
   source: "https://github.com/awesamarth/cua/tree/jevdrive",
+  marker: "browser_close_tab", // first shipped in jd.3; older builds lack it
 };
 
-/** Download jevdrive's Cua build, check its SHA-256 and signature, put it in /Applications. Never
- * replaces an existing app. */
-async function installFork(): Promise<{ ok: boolean; message: string }> {
+/** An installed jevdrive Cua build older than FORK: it lacks FORK.marker (a tool new in FORK). Reading the
+ * tool list doesn't need the daemon. A local build that has it counts as current. */
+function forkOutdated(): boolean {
+  if (!existsSync(LOCAL_APP)) return false;
+  const tools = run([`${LOCAL_APP}/Contents/MacOS/cua-driver-local`, "list-tools"]);
+  return tools.code === 0 && !tools.out.split("\n").some((l) => l.startsWith(`${FORK.marker}:`));
+}
+
+/** Download jevdrive's Cua build, check its SHA-256 and signature, put it at `target`. Replaces an
+ * existing app only when `replace` (an update), and only after the new one verified. */
+export async function installFork(target: string, replace = false): Promise<{ ok: boolean; message: string }> {
   const dir = mkdtempSync(join(tmpdir(), "jevdrive-cua-"));
   try {
     const res = await fetch(FORK.url);
@@ -345,11 +365,21 @@ async function installFork(): Promise<{ ok: boolean; message: string }> {
     const app = join(dir, "CuaDriverLocal.app");
     const sig = run(["codesign", "--verify", "--deep", "--strict", app]);
     if (sig.code !== 0) return { ok: false, message: `the app's signature does not verify: ${sig.err.trim().slice(0, 200)}` };
-    if (existsSync(LOCAL_APP)) return { ok: false, message: `${LOCAL_APP} already exists; left alone` };
-    const copy = run(["ditto", app, LOCAL_APP]);
-    if (copy.code !== 0) return { ok: false, message: `could not write ${LOCAL_APP} (${copy.err.trim().slice(0, 160)}); copy it there yourself from ${FORK.url}` };
-    run(["/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", "-f", LOCAL_APP]);
-    return { ok: true, message: `installed ${FORK.tag} to ${LOCAL_APP}` };
+    if (existsSync(target) && !replace) return { ok: false, message: `${target} already exists; left alone` };
+    // Copy next to the target first, then swap: a failed copy leaves the old app in place.
+    const next = `${target}.new`, old = `${target}.old`;
+    rmSync(next, { recursive: true, force: true });
+    const copy = run(["ditto", app, next]);
+    if (copy.code !== 0) {
+      rmSync(next, { recursive: true, force: true });
+      return { ok: false, message: `could not write ${target} (${copy.err.trim().slice(0, 160)}); copy it there yourself from ${FORK.url}` };
+    }
+    rmSync(old, { recursive: true, force: true });
+    if (existsSync(target)) renameSync(target, old);
+    renameSync(next, target);
+    rmSync(old, { recursive: true, force: true });
+    run(["/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", "-f", target]);
+    return { ok: true, message: `${replace ? "updated to" : "installed"} ${FORK.tag} at ${target}` };
   } catch (e) {
     return { ok: false, message: `download failed: ${e instanceof Error ? e.message : String(e)}` };
   } finally {

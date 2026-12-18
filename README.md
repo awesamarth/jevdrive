@@ -23,14 +23,14 @@ Agent: Codex with `gpt-6.3-astra`, medium reasoning. With Claude Code (Claude Op
 
 | Task | jevdrive | Cua Driver, used directly |
 |---|---|---|
-| Wikipedia: follow one link | **10.1 s · $0.03** | 18.6 s · $0.13 |
-| Local site: find a page through ~5 links | **8.2 s · $0.02** | 25.8 s · $0.20 |
-| Order form: 3 choices, 4 pages | **8.8 s · $0.02** | 29.6 s · $0.28 |
-| Finder: open a folder 6 levels deep | **13.3 s · $0.03** | 17.7 s · $0.16 |
-| Wikipedia: follow 3 links in a row | **14.7 s · $0.03** | 24.7 s · $0.18 |
-| Calculator: 1234 × 56 | **8.0 s · $0.02** | 11.8 s · $0.07 |
+| Wikipedia: follow one link | **8.9 s · $0.02** | 18.6 s · $0.13 |
+| Local site: find a page through ~5 links | **8.1 s · $0.02** | 25.8 s · $0.20 |
+| Order form: 3 choices, 4 pages | **9.1 s · $0.02** | 29.6 s · $0.28 |
+| Finder: open a folder 6 levels deep | **10.5 s · $0.02** | 17.7 s · $0.16 |
+| Wikipedia: follow 3 links in a row | **12.6 s · $0.03** | 24.7 s · $0.18 |
+| Calculator: 1234 × 56 | **8.9 s · $0.02** | 11.8 s · $0.07 |
 
-Times are end to end, including the agent's own thinking; cost is the estimated API list price for the agent plus Jev (Jev's own share is under $0.001 per task). One Mac, a handful of runs: a spot check, not a benchmark.
+The jevdrive column of the Claude Code table was re-measured on Dec 18 for 0.1.0-alpha.7 (30/30 passed); the other columns and the Codex table are from Dec 14. Times are end to end, including the agent's own thinking; cost is the estimated API list price for the agent plus Jev (Jev's own share is under $0.001 per task). One Mac, a handful of runs: a spot check, not a benchmark.
 
 ## Install
 

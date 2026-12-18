@@ -176,6 +176,12 @@ async function main(): Promise<number> {
   }
 }
 
+// Ctrl+C or a kill: end the Cua session (it closes isolated browsers this run opened); the exit handler in
+// loop/lock.ts then removes this process's locks.
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+  process.once(signal, () => void shutdown().catch(() => {}).finally(() => process.exit(130)));
+}
+
 try {
   const code = await main();
   if (code >= 0) {
