@@ -89,6 +89,14 @@ export async function simulate(text: string, opts: { wps?: number; typed?: boole
     const said: string[] = [];
     for (const w of text.split(/\s+/).filter(Boolean)) {
       if (w === "...") { await new Promise((r) => setTimeout(r, 2500)); continue; }
+      if (w === "..") { await new Promise((r) => setTimeout(r, 1000)); continue; }
+      const wait = /^\[wait(\d+)\]$/.exec(w); // the user waits N seconds (an ad playing out)
+      if (wait) { await new Promise((r) => setTimeout(r, Number(wait[1]) * 1000)); continue; }
+      if (w === "....") { // the user waits until the work so far is done
+        await new Promise((r) => setTimeout(r, 2500));
+        while (!s.idle) await new Promise((r) => setTimeout(r, 100));
+        continue;
+      }
       said.push(w);
       s.partial(said.join(" "));
       await new Promise((r) => setTimeout(r, gap));
@@ -96,5 +104,7 @@ export async function simulate(text: string, opts: { wps?: number; typed?: boole
     s.final(said.join(" "));
   }
   await s.settled();
+  // Where it ended up (test runs check this, not only the commands).
+  if (process.env.JEVDRIVE_VOICE_FINAL) console.log(`FINAL ${JSON.stringify(await s.finalState().catch((e) => ({ error: String(e) })))}`);
   await s.close();
 }

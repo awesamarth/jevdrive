@@ -433,7 +433,8 @@ async function drive(
   let preAction: Observation | undefined; // the view the last action was taken on
   const visionClicks: [number, number][] = []; // fractions of the window: no two presses in a row on one spot
   const visionPrev: { png?: Uint8Array; retried?: boolean } = {}; // screenshot before the last vision click
-  let retriedStale = false; // one fresh read + new decision per click when the element token went stale
+  let retriedStale = false;
+  let lastPress: { id: string; before: string; after: string } | undefined; // the last press and the clickable elements around it // one fresh read + new decision per click when the element token went stale
 
   let claimedPid: number | undefined;
   const claim = async (pid: number) => {
@@ -657,7 +658,9 @@ async function drive(
       if (!act.ok && act.retryable && !retriedStale) {
         retriedStale = true;
         await record();
-        if (stepsThisCall >= r.options.maxSteps) return finish("handoff", "step_budget");
+        // Nothing was pressed (the element moved or changed just before the click): this look-again isn't a
+        // step. With a one-step budget (a voice "click X") the refusal used to end the run unpressed.
+        stepsThisCall--;
         t = performance.now();
         obs = lastObs = await surface.observe();
         r.totals.cua_ms += performance.now() - t;
@@ -669,6 +672,20 @@ async function drive(
         return finish("handoff", "action_failed");
       }
       tried.set(fp, fromHere.add(cand.id));
+      // The same control pressed twice in a row, the second press undoing the first (a menu opened, then
+      // closed): a toggle, not progress. Clickable elements compared with numbers blanked, so a ticking
+      // timer (a YouTube ad's countdown) doesn't hide the round trip; a stepper ("+": Qty 1 -> 2 -> 3)
+      // doesn't fire, its first press adds or removes nothing. Seen: Settings pressed 15 times during an ad.
+      const keysNow = clickKeys(act.obs.candidates);
+      const keysBefore = clickKeys(obs.candidates);
+      if (lastPress?.id === cand.id && lastPress.before !== lastPress.after && keysNow === lastPress.before) {
+        r.history.push(`${label}: that undid the previous press of the same control (it opens and closes the same thing)`);
+        entry.action.message = "toggled back";
+        obs = lastObs = act.obs;
+        await record();
+        return finish("handoff", "no_progress");
+      }
+      lastPress = { id: cand.id, before: keysBefore, after: keysNow };
       if (surface.kind === "browser") trackMenu(r, obs, cand, act.obs);
       const oldTitle = obs.title;
       const oldUrl = obs.url;
@@ -947,4 +964,10 @@ export function summarize(r: RunRecord) {
     model: r.model,
     run_dir: r.run_dir,
   };
+}
+
+/** The window's clickable elements as one comparable string, numbers blanked (see the toggle check). */
+function clickKeys(cands: Candidate[]): string {
+  return cands.filter((c) => c.kind === "click" || c.kind === "open")
+    .map((c) => `${c.role}:${c.label.replace(/\d+(?:[.,:]\d+)*/g, "#")}`).sort().join("\n");
 }

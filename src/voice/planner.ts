@@ -47,7 +47,7 @@ Reply with commands, one JSON object per line, nothing else:
 {"op":"search","query":"<query>"}  search the current site or app, nothing further. Correct obvious speech recognition errors in names.
 {"op":"task","goal":"<end state>","inputs":[{"text":"<exact text>","submit":true}]}  clicks and typing in the current app or tab, done by the UI agent. goal: the end state the user asked for, no further ("search results for cat videos are showing"): only what the final screen shows, never the page it starts from ("the second MrBeast video is open", not "open the second video in the search results": the UI agent would go back to the results). inputs only when typing: the user's words, or text you write for them; submit presses Enter. Add "app" for another app.
 {"op":"click","target":"<what to click, as the user said it>"}  one click on something in the current window ("click the second video", "open the first email", "go to my profile"): one press, then stop. Use task only for goals that take several steps.
-{"op":"keys","keys":"cmd+t"}  a key or shortcut in the current app. In a browser: back cmd+[, forward cmd+], reload cmd+r, new tab cmd+t, close tab cmd+w, next tab ctrl+tab, previous tab ctrl+shift+tab, close a popup or menu escape. A video in front: play or pause k (YouTube) or space.
+{"op":"keys","keys":"cmd+t"}  a key or shortcut in the current app. In a browser: back cmd+[, forward cmd+], reload cmd+r, new tab cmd+t, close tab cmd+w, next tab ctrl+tab, previous tab ctrl+shift+tab, close a popup or menu escape. Only shortcuts with cmd/ctrl/alt, and escape: never a plain letter, digit or space in a browser (it types into whatever has focus, often the address bar). Play or pause a video: click its Pause/Play button.
 {"op":"ask","question":"..."}  a question about the screen, answered from the window's text once earlier commands finish
 {"op":"say","text":"..."}  a short reply, only when the user asked you something, or when they must know something failed. Never to acknowledge commands, never an apology, never internal details (drivers, verification, tool results, tab handling, how you work inside).
 {"op":"stop"}  stop running and queued work (stop, cancel, or a correction: "no, in Brave"), then the corrected commands
@@ -223,12 +223,13 @@ export class Utterance {
     }
     let plan = this.ahead;
     this.ahead = undefined;
-    if (!plan || plan.text !== text || final) {
-      // At release, plan once more with the final words (a draft is not left for later).
+    if (!plan || plan.text !== text) {
       plan?.controller.abort();
       plan = this.call(text, final);
     }
     const r = await plan.result;
+    // At release nothing is left unfinished: a draft planned ahead is the last instruction.
+    if (r && final && r.draft) { r.cmds.push(r.draft); r.draft = undefined; }
     if (this.closed || !r) return;
     this.io.log?.({ type: "plan", utterance: this.id, ms: Math.round(performance.now() - plan.started), final, cmds: r.cmds.length, draft: !!r.draft });
     this.run(r.cmds);

@@ -223,6 +223,17 @@ export class VoiceSession {
     return !this.busy && this.queue.length === 0;
   }
 
+  /** The window work ended in: title, URL, and player/menu controls (for replay tests). */
+  async finalState(): Promise<Record<string, unknown>> {
+    const s = this.target?.surface;
+    if (!s) return { target: this.target?.app ?? null };
+    const obs = await s.observe();
+    return {
+      app: s.appName, title: obs.title, url: obs.url,
+      controls: obs.candidates.map((c) => c.label).filter((l) => /\b(play|pause|playback speed|speed|settings|\d\.\d\d?|normal)\b/i.test(l)).slice(0, 15),
+    };
+  }
+
   /** Resolves when the current utterance is planned and all its work has finished. */
   async settled(): Promise<void> {
     await this.utterance?.done;
@@ -370,11 +381,14 @@ export class VoiceSession {
           await this.toFront(surface);
           return undefined;
         }
-        const browser = this.browserFor(cmd.browser);
+        let browser = this.browserFor(cmd.browser);
+        if (!browser) { await this.refreshApps(); browser = this.browserFor(cmd.browser); }
         if (!browser) {
+          // No browser we can work inside: show the page, but don't let the commands after it act on
+          // whatever app is in front (they went to the terminal-like app the user was in).
           await run("open", [cmd.url]);
           this.target = undefined;
-          return "opened in the default browser";
+          return "FAILED:opened the page in the default browser, which I can't work inside";
         }
         const chromium = resolveBrowser(browser);
         if (!chromium) {
@@ -410,6 +424,12 @@ export class VoiceSession {
         if (!pid) return "FAILED:no app to send keys to";
         const keys = cmd.keys.toLowerCase().split("+").map((k) => k.trim()).filter(Boolean)
           .map((k) => ({ command: "cmd", "⌘": "cmd", control: "ctrl", option: "alt", opt: "alt", return: "enter", esc: "escape" } as Record<string, string>)[k] ?? k);
+        // A plain key (a letter, a digit, space) in a browser types into whatever has focus: after a tab
+        // opens that is the address bar ("k" to pause YouTube landed there). Never send one.
+        const modified = keys.some((k) => ["cmd", "ctrl", "alt"].includes(k));
+        if (!modified && this.target?.surface?.kind === "browser" && !["escape", "tab", "enter", "up", "down", "left", "right", "pageup", "pagedown", "home", "end"].includes(keys[0]!)) {
+          return `FAILED:not sent: a plain key in a browser types into the focused field; click the control instead`;
+        }
         if (keys.length > 1) await cua.call("hotkey", { pid, keys, post_action_wait: "none" });
         else await cua.call("press_key", { pid, key: keys[0], post_action_wait: "none" });
         return undefined;
@@ -461,7 +481,10 @@ export class VoiceSession {
         if (cmd.reflex) return r.steps_taken.length ? "acted" : "nothing";
         // One click: pressing it is the whole job (it never wanders on to the next video).
         if (cmd.once) return r.steps_taken.length ? undefined : `FAILED:${r.reason === "model_abstained" || r.reason === "low_confidence" ? r.reason : "model_abstained"}`;
-        this.lastResult = `task ${JSON.stringify(cmd.goal)}: ${r.status}${r.reason ? ` (${r.reason})` : ""}${r.error ? `: ${r.error}` : ""}. ` +
+        // "unverified" is engine bookkeeping (no caller-supplied check ran), not doubt: said as finished, the
+        // brain stops telling the user "the driver couldn't verify the action".
+        const outcome = r.status === "done" || r.status === "unverified" ? "finished" : `${r.status}${r.reason ? ` (${r.reason})` : ""}${r.error ? `: ${r.error}` : ""}`;
+        this.lastResult = `task ${JSON.stringify(cmd.goal)}: ${outcome}. ` +
           `Screen now: ${(r.final_view ?? []).slice(0, 12).join(" | ").slice(0, 1200)}`;
         // Attended: the user sees the result. Jev unsure whether to stop after progress is not a failure.
         if (r.status === "done" || r.status === "unverified" || (r.reason === "completion_uncertain" && r.steps_taken.length > 0)) return undefined;
@@ -488,6 +511,12 @@ export class VoiceSession {
     if (isBrowser(this.target?.app)) return this.target!.app;
     if (isBrowser(this.front?.app)) return this.front!.app;
     return CHROMIUM_BROWSERS.find((b) => this.apps.some((a) => a.bundle_id === b.bundleId && a.running))?.name;
+  }
+
+  /** The app list as it is now (a browser started or quit since start()). */
+  private async refreshApps(): Promise<void> {
+    const { apps } = await cua.call<{ apps: App[] }>("list_apps").catch(() => ({ apps: this.apps }));
+    this.apps = apps.filter((a) => a.name);
   }
 
   private async surfaceFor(app?: string): Promise<Surface> {
