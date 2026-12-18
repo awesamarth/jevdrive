@@ -26,6 +26,7 @@ export interface Candidate {
   input?: { slot: number; text: string; submit: boolean };
   index: number; // native: row index in the snapshot it was built from (-1 otherwise)
   ref?: string; // browser: page ref from get_browser_state
+  href?: string; // browser: an http(s) link's destination (pressing it navigates without the page's scripts)
   description?: string; // extra meaning shown to Jev for this option
 }
 

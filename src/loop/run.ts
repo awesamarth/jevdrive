@@ -205,6 +205,8 @@ export interface RunInput {
 
 const MAX_INPUTS = 10;
 const QUIET_AFTER_NAV_MS = 1000;
+/** A URL without its fragment: links within one page share it. */
+const pageOf = (url?: string) => (url ?? "").replace(/#.*$/, "");
 
 const isMenuItem = (c: Candidate) => /^menuitem(checkbox|radio)?$/.test(c.role);
 
@@ -525,8 +527,7 @@ async function drive(
         // past the load budget, act on the latest view (a page that never stops changing).
         if (!surface.watch || performance.now() >= settleBy) { d = await ask(view); break; }
         const pending = ask(view);
-        const moved = await surface.watch(view, pending);
-        loading ||= moved !== "same";
+        let moved = await surface.watch(view, pending);
         const answer = await pending;
         // New elements alone don't invalidate pressing one Jev saw. They do invalidate a judgment
         // about what is missing: stopping, handing off, or scrolling to look further.
@@ -534,13 +535,21 @@ async function drive(
         const outcome = decideNext(answer, r.options.minConfidence);
         const aboutAbsence = !chosen || chosen.kind === "scroll_down" || chosen.kind === "scroll_up" || chosen.kind === "wait" ||
           outcome !== "act";
+        // A change elsewhere on the page doesn't make pressing what Jev chose stale (see keepsChoice).
+        if (moved === "changed" && !aboutAbsence && surface.keepsChoice?.(view, answer.choice)) moved = "same";
+        if (process.env.JEVDRIVE_TRACE) process.stderr.write(`decided ${answer.choice}: moved=${moved} aboutAbsence=${aboutAbsence} outcome=${outcome}\n`);
+        loading ||= moved !== "same";
         let later: Observation | undefined;
         if (moved === "same" || (moved === "grew" && !aboutAbsence)) {
           // Only a fresh navigation needs extra settling. Re-decide on any change, never
           // apply an old choice to a new snapshot just because its label still exists.
           const now = performance.now();
           const left = Math.min(obsAt + QUIET_AFTER_NAV_MS, navigatedAt + PAGE_LOAD_BUDGET_MS, settleBy) - now;
-          if (left > 0 && (aboutAbsence || loading) && outcome !== "model_complete" && surface.awaitChange) {
+          // A still-loading page can drop a press its scripts handle (MDN's search button before hydration);
+          // a link to another page navigates without them, so it is pressed at once. Not a same-page link
+          // (`href="#"`, `#section`): those are often script-only controls.
+          const plainLink = !!chosen?.href && /^https?:/i.test(chosen.href) && pageOf(chosen.href) !== pageOf(obs.url);
+          if (left > 0 && (aboutAbsence || (loading && !plainLink)) && outcome !== "model_complete" && surface.awaitChange) {
             t = performance.now();
             later = await surface.awaitChange(left);
             r.totals.cua_ms += performance.now() - t;
@@ -657,10 +666,11 @@ async function drive(
       }
       tried.set(fp, fromHere.add(cand.id));
       if (surface.kind === "browser") trackMenu(r, obs, cand, act.obs);
-      settleUntil = cand.kind === "click" ? performance.now() + PAGE_LOAD_BUDGET_MS : 0;
-
       const oldTitle = obs.title;
       const oldUrl = obs.url;
+      // A same-page click's confirmation can still arrive (a "Saved" note after a picker closes). A click
+      // that opened another page has had its effect: waiting there for more only delays the handoff.
+      settleUntil = cand.kind === "click" && act.obs.url === oldUrl ? performance.now() + PAGE_LOAD_BUDGET_MS : 0;
       const before = obs;
       preAction = before;
       obs = act.obs;

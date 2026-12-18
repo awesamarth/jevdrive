@@ -500,7 +500,35 @@ export class BrowserSurface implements Surface {
    * adds no wait. Unless changed, the newest snapshot becomes current, so the chosen element is
    * clicked through a valid ref.
    */
+  /** The read in which watch() saw the page change (see keepsChoice). */
+  private changedSnap?: BrowserSnapshot;
+
+  /**
+   * The page changed while Jev decided, but the option Jev chose is still there as it saw it: same
+   * page, and (a click) the same number of options with its role and name (so same-name duplicates can't have
+   * been swapped in or out). Then the choice stands: the newer read becomes current, so the click goes
+   * through that read's ref. Something else moving (a newly loaded page settling) doesn't make a
+   * choice stale.
+   */
+  keepsChoice(seen: Observation, choice: string): boolean {
+    const snap = this.changedSnap;
+    this.changedSnap = undefined;
+    const chosen = seen.candidates.find((c) => c.id === choice);
+    if (!snap || !chosen || snap.page?.url !== seen.url) return false;
+    // A link further down is found again by its exact name and URL when pressed (findLink): it stands
+    // while the newer read still offers it.
+    if (chosen.kind === "find_link") return this.build(snap).candidates.some((c) => c.id === choice);
+    if (chosen.kind !== "click") return false;
+    const key = `${chosen.role}:${chosen.label}`;
+    const count = (cs: Candidate[]) => cs.filter((c) => c.kind === "click" && `${c.role}:${c.label}` === key).length;
+    const now = this.clickCandidates(snap.refs ?? []);
+    if (count(now) !== count(seen.candidates)) return false;
+    this.build(snap);
+    return this.current.has(choice);
+  }
+
   async watch(seen: Observation, until: Promise<unknown>): Promise<"same" | "grew" | "changed"> {
+    this.changedSnap = undefined;
     this.watchChange = undefined;
     this.pendingRead = undefined;
     const before = { page: this.page, outline: this.lastOutline };
@@ -513,7 +541,7 @@ export class BrowserSurface implements Surface {
       const snap = await this.snapshot().catch(() => undefined);
       if (!snap) return "changed"; // mid-navigation: look again
       const moved = compareActions(seen, this.clickCandidates(snap.refs ?? []), snap.page?.url);
-      if (moved === "changed") return moved;
+      if (moved === "changed") { this.changedSnap = snap; return moved; }
       const observed = this.build(snap);
       if (clickViewChanged(before, snap)) this.watchChange = observed;
       return moved;
@@ -532,7 +560,7 @@ export class BrowserSurface implements Surface {
       if (got === "failed") return "changed"; // mid-navigation: look again
       snap = got;
       const moved = compareActions(seen, this.clickCandidates(snap.refs ?? []), snap.page?.url);
-      if (moved === "changed") return moved;
+      if (moved === "changed") { this.changedSnap = snap; return moved; }
       grew ||= moved === "grew";
       latest = snap;
       if (!decided) await Promise.race([sleep(performance.now() - started), arrived]);
@@ -629,7 +657,7 @@ export class BrowserSurface implements Surface {
         const l = g.links.find((x) => x.ref) ?? g.links[0]!;
         this.offscreenLinks.set(linkLabelKey(g.label), { ref: l.ref, name: l.name, href: l.url });
         candidates.push({
-          id: `find_link:${g.label}`, label: g.label, role: "link", kind: "find_link", index: -1,
+          id: `find_link:${g.label}`, label: g.label, role: "link", kind: "find_link", index: -1, ...(l.url ? { href: l.url } : {}),
           // Plain page-link wording: "without scrolling" read as breaking a goal that allowed only "page links and
           // scrolling", and Jev scrolled 5 screens (~1.1 s each) to reach a link this clicks in one step.
           description: `Click the page link ${JSON.stringify(g.label)}, further down this page.`,
@@ -697,7 +725,8 @@ export class BrowserSurface implements Surface {
       seen.set(id, n + 1);
       if (n > 0) id = `${id}#${n}`;
       // Where a link goes tells a story's comments from its article, a site's page from an outside one.
-      const c: Candidate = { id, label, role: r.role, kind: "click", index: -1, ref: r.ref, ...(link ? { description: `Link to ${this.shortUrl(link)}` } : {}) };
+      const c: Candidate = { id, label, role: r.role, kind: "click", index: -1, ref: r.ref, ...(link ? { description: `Link to ${this.shortUrl(link)}` } : {}),
+        ...(link && /^https?:/i.test(link) ? { href: link } : {}) };
       if (link) byUrl.set(link, c);
       out.push(c);
     }
