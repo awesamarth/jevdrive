@@ -161,6 +161,25 @@ export class NativeSurface implements Surface {
     return grew ? "grew" : "same";
   }
 
+  /**
+   * Before trusting "nothing here" on a window that may still be filling in (an app jevdrive just launched:
+   * Spotify showed 7 controls on the first read, 165 a moment later), read it again until its controls
+   * change or the budget runs out. Returns the newer view, or undefined if it held still.
+   */
+  async awaitChange(budgetMs: number): Promise<Observation | undefined> {
+    if (this.pendingRead) { await this.pendingRead; this.pendingRead = undefined; }
+    const seen = this.last;
+    if (!seen) return undefined;
+    const started = performance.now();
+    while (performance.now() - started < budgetMs) {
+      const t = performance.now();
+      const now = await this.observe().catch(() => undefined);
+      if (now && compareControls(seen, now) !== "same") return now;
+      await sleep(Math.min(performance.now() - t, Math.max(0, budgetMs - (performance.now() - started))));
+    }
+    return undefined;
+  }
+
   async act(c: Candidate): Promise<ActOutcome> {
     if (this.pendingRead) { await this.pendingRead; this.pendingRead = undefined; }
     // Tokens belong to the latest read: address the chosen control by its id there.

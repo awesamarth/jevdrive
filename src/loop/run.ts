@@ -672,7 +672,7 @@ async function drive(
       const oldUrl = obs.url;
       // A same-page click's confirmation can still arrive (a "Saved" note after a picker closes). A click
       // that opened another page has had its effect: waiting there for more only delays the handoff.
-      settleUntil = cand.kind === "click" && act.obs.url === oldUrl ? performance.now() + PAGE_LOAD_BUDGET_MS : 0;
+      settleUntil = surface.kind === "browser" && cand.kind === "click" && act.obs.url === oldUrl ? performance.now() + PAGE_LOAD_BUDGET_MS : 0;
       const before = obs;
       preAction = before;
       obs = act.obs;
