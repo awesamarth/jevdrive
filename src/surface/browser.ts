@@ -381,10 +381,13 @@ export class BrowserSurface implements Surface {
       // fall back to a semantic read (1.5 s on Wikipedia). Poll the probe instead.
       if (staleAx(head.elements)) return NAVIGATING;
     }
-    // The change mark first: the page's changes are counted from here, so a later mark covers this read.
-    const tab = await this.mark();
+    // The change mark runs alongside the read: a change before the mark shows as a short quiet_ms (the read
+    // is not trusted as still), a change after it is counted by the next mark.
+    const [ax, tab] = await Promise.all([
+      cua.call<AxRead>("get_window_state", { pid: this.pid, window_id: this.windowId, include_screenshot: false, tree_format: "elements", max_elements: 8000, timeout_ms: 4000 }),
+      this.mark(),
+    ]);
     if (tab.status !== "ok") throw new CuaError("get_browser_state", tab);
-    const ax = await cua.call<AxRead>("get_window_state", { pid: this.pid, window_id: this.windowId, include_screenshot: false, tree_format: "elements", max_elements: 8000, timeout_ms: 4000 });
     this.stillRead = false;
     // The window's AX tree shows its selected tab. If that page is not our tab's (the user switched tabs,
     // or a navigation is mid-way), read our tab by its id instead (semantic; slower, never another tab).
