@@ -550,7 +550,9 @@ async function drive(
           // (`href="#"`, `#section`): those are often script-only controls.
           // Typing reads the field back before pressing Enter, so a field that drops it is caught there.
           const plainLink = !!chosen?.href && /^https?:/i.test(chosen.href) && pageOf(chosen.href) !== pageOf(obs.url);
-          const checksItself = plainLink || chosen?.kind === "type";
+          // Native controls work once shown (no page scripts to wait for): there, only a judgment about
+          // absence waits for a window still filling in.
+          const checksItself = plainLink || chosen?.kind === "type" || surface.kind === "native";
           if (left > 0 && (aboutAbsence || (loading && !checksItself)) && outcome !== "model_complete" && surface.awaitChange) {
             t = performance.now();
             later = await surface.awaitChange(left);
