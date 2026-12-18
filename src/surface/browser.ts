@@ -48,6 +48,17 @@ const STALE = Symbol("stale");
 /** How long a stale AX read is read again before falling back to a semantic read. Chrome fills the tree
  * in within ~2 s of turning AX on; a semantic read of a long page costs ~10 s (Wikipedia, Dec 16). */
 const STALE_AX_WAIT_MS = 2500;
+/** Chrome's AX tree follows DOM changes with a lag: a read only counts as current if the page had been
+ * still (no DOM change, layout shift, scroll or resize) for this long before it started. */
+const QUIET_BEFORE_READ_MS = 300;
+
+/** Cua's change mark for a tab (jevdrive's Cua fork): how the page changed since the previous mark. An older
+ * Cua ignores `watch` and answers with a plain read (no `watch` field): then nothing is known. */
+interface ChangeMark {
+  status: string;
+  url?: string;
+  watch?: { fresh: boolean; changes: number | null; quiet_ms: number | null };
+}
 /** Fewer AX elements than this: a semantic read is cheaper than waiting for the AX tree. */
 const SMALL_PAGE_ELEMENTS = 800;
 /** What a read returns meanwhile: not ready (read() polls again, then reads by tab id). */
@@ -345,6 +356,7 @@ export class BrowserSurface implements Surface {
   /** The page through the window's AX tree, and the URL from Cua's cheap default browser read
    * (~40 ms), which also proves the tab binding is still alive. */
   private async semanticRead(): Promise<BrowserSnapshot> {
+    this.stillRead = false;
     const snap = await cua.call<BrowserSnapshot>("get_browser_state", { ...this.tab, snapshot_format: "semantic_v2" });
     if (snap.status !== "ok") throw new CuaError("get_browser_state", snap);
     return snap;
@@ -360,7 +372,7 @@ export class BrowserSurface implements Surface {
     if (probe && this.page.url) {
       const [head, tab] = await Promise.all([
         cua.call<AxRead>("get_window_state", { pid: this.pid, window_id: this.windowId, include_screenshot: false, tree_format: "elements", max_elements: PROBE_ELEMENTS, timeout_ms: 1000 }),
-        cua.call<{ status: string; url?: string }>("get_browser_state", { ...this.tab }),
+        this.mark(),
       ]);
       if (tab.status !== "ok") throw new CuaError("get_browser_state", tab);
       const web = head.elements?.find((e) => e.role === "AXWebArea" && e.in_web_content);
@@ -369,11 +381,11 @@ export class BrowserSurface implements Surface {
       // fall back to a semantic read (1.5 s on Wikipedia). Poll the probe instead.
       if (staleAx(head.elements)) return NAVIGATING;
     }
-    const [ax, tab] = await Promise.all([
-      cua.call<AxRead>("get_window_state", { pid: this.pid, window_id: this.windowId, include_screenshot: false, tree_format: "elements", max_elements: 8000, timeout_ms: 4000 }),
-      cua.call<{ status: string; url?: string }>("get_browser_state", { ...this.tab }),
-    ]);
+    // The change mark first: the page's changes are counted from here, so a later mark covers this read.
+    const tab = await this.mark();
     if (tab.status !== "ok") throw new CuaError("get_browser_state", tab);
+    const ax = await cua.call<AxRead>("get_window_state", { pid: this.pid, window_id: this.windowId, include_screenshot: false, tree_format: "elements", max_elements: 8000, timeout_ms: 4000 });
+    this.stillRead = false;
     // The window's AX tree shows its selected tab. If that page is not our tab's (the user switched tabs,
     // or a navigation is mid-way), read our tab by its id instead (semantic; slower, never another tab).
     const web = ax.elements?.find((e) => e.role === "AXWebArea" && e.in_web_content);
@@ -391,8 +403,35 @@ export class BrowserSurface implements Surface {
       if (process.env.JEVDRIVE_TRACE) process.stderr.write(`ax stale: ${this.staleSize} elements\n`);
       return probe ? NAVIGATING : STALE;
     }
+    // Iframe documents are outside the change mark: a page showing one is watched by reading it again.
+    const documents = ax.elements?.filter((e) => e.role === "AXWebArea" && e.in_web_content).length ?? 0;
+    const w = tab.watch;
+    this.stillRead = !!w && !w.fresh && (w.quiet_ms ?? 0) >= QUIET_BEFORE_READ_MS && documents === 1;
     return axSnapshot(ax, tab.url);
   }
+
+  /** The tab's URL, and how its page changed since the previous mark (see ChangeMark). A refused mark
+   * (e.g. a browser policy) falls back to the plain read: the URL without change counts. */
+  private async mark(): Promise<ChangeMark> {
+    try {
+      return await cua.call<ChangeMark>("get_browser_state", { ...this.tab, watch: "mark" });
+    } catch (e) {
+      if (!(e instanceof CuaError)) throw e;
+      if (process.env.JEVDRIVE_TRACE) process.stderr.write(`watch mark refused: ${JSON.stringify(e.payload).slice(0, 200)}\n`);
+      return cua.call<ChangeMark>("get_browser_state", { ...this.tab });
+    }
+  }
+
+  /** Nothing changed on the page (same URL) since the previous mark. */
+  private async unchanged(): Promise<boolean> {
+    const mark = await this.mark().catch(() => undefined);
+    const w = mark?.watch;
+    if (process.env.JEVDRIVE_TRACE) process.stderr.write(`watch mark: ${JSON.stringify(w)}\n`);
+    return !!w && !w.fresh && w.changes === 0 && !!mark?.url && !!this.page.url && pageKey(mark.url) === pageKey(this.page.url);
+  }
+
+  /** The latest snapshot is an AX read of a page that was still when it started (see QUIET_BEFORE_READ_MS). */
+  private stillRead = false;
 
   /** A typeable page ref for `field` from a semantic query (typing goes through browser_type). */
   private async semanticField(field: string): Promise<Ref | undefined> {
@@ -418,6 +457,20 @@ export class BrowserSurface implements Surface {
     this.watchChange = undefined;
     this.pendingRead = undefined;
     const before = { page: this.page, outline: this.lastOutline };
+    if (this.stillRead) {
+      // The page was still when it was read: ask it whether anything changed since (a few ms) instead of
+      // reading it again. Anything at all (DOM, layout shift, scroll, resize, a new document) means read
+      // and judge it as below.
+      await until.then(() => {}, () => {});
+      if (await this.unchanged()) return "same";
+      const snap = await this.snapshot().catch(() => undefined);
+      if (!snap) return "changed"; // mid-navigation: look again
+      const moved = compareActions(seen, this.clickCandidates(snap.refs ?? []), snap.page?.url);
+      if (moved === "changed") return moved;
+      const observed = this.build(snap);
+      if (clickViewChanged(before, snap)) this.watchChange = observed;
+      return moved;
+    }
     let decided = false;
     const arrived = until.then(() => { decided = true; }, () => { decided = true; });
     let latest: BrowserSnapshot | undefined;
@@ -638,8 +691,13 @@ export class BrowserSurface implements Surface {
       const left = budgetMs - (performance.now() - started);
       if (left <= 0) return undefined;
       await sleep(Math.min(100, left));
+      // A still page answers "nothing changed" in a few ms; read it only when something did.
+      if (this.stillRead && await this.unchanged()) continue;
       const snap = await this.snapshot();
-      if (clickViewChanged(before, snap)) return this.build(snap);
+      // Keep the latest read current even when the view is the same: a read replaces the previous
+      // read's element tokens, so clicking through the old ones would be refused as stale.
+      const observed = this.build(snap);
+      if (clickViewChanged(before, snap)) return observed;
     }
   }
 
