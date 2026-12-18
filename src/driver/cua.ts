@@ -225,14 +225,22 @@ export async function openApp(app: string, windowTitle?: string): Promise<Window
   // launch_app takes ~540 ms even for an app that is already running (list_apps: ~40 ms). If the app is
   // running and already has the wanted window, use it; otherwise launch as before (which also reopens a
   // window for a running app that has none).
-  const { apps } = await call<{ apps: { bundle_id?: string; name?: string; pid?: number; running?: boolean }[] }>("list_apps");
-  const running = apps.find((a) => a.running && (a.pid ?? 0) > 0 &&
-    (isBundleId ? a.bundle_id === app : a.name?.toLowerCase() === app.toLowerCase()));
+  const { apps } = await call<{ apps: { bundle_id?: string; name?: string; pid?: number; running?: boolean; launch_path?: string }[] }>("list_apps");
+  const matches = (a: { bundle_id?: string; name?: string }) => isBundleId ? a.bundle_id === app : a.name?.toLowerCase() === app.toLowerCase();
+  const running = apps.find((a) => a.running && (a.pid ?? 0) > 0 && matches(a));
   if (running) {
     const w = pickWindow((await call<{ windows: any[] }>("list_windows", { pid: running.pid })).windows, want);
     if (w) return { pid: w.pid, window_id: w.window_id, app_name: w.app_name, title: w.title };
   }
-  const launched = await call<{ pid: number; name: string }>("launch_app", isBundleId ? { bundle_id: app } : { name: app });
+  // Apps built on the Chromium Embedded Framework (Spotify, Steam) expose their UI to accessibility only
+  // when started with this flag (Spotify: 13 elements without it, 1,713 with; Dec 18). It can't be turned
+  // on in a running app, so only a launch jevdrive does itself gets it; a running app stays as it is.
+  const path = apps.find(matches)?.launch_path;
+  const cef = !!path && existsSync(join(path, "Contents/Frameworks/Chromium Embedded Framework.framework"));
+  const launched = await call<{ pid: number; name: string }>("launch_app", {
+    ...(isBundleId ? { bundle_id: app } : { name: app }),
+    ...(cef ? { additional_arguments: ["--force-renderer-accessibility"] } : {}),
+  });
   for (let i = 0; i < 20; i++) {
     const { windows } = await call<{ windows: any[] }>("list_windows", { pid: launched.pid });
     const w = pickWindow(windows, want);
