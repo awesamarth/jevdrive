@@ -1,15 +1,10 @@
-// Live speech → commands. The brain reads the transcript as it grows and writes one command per line;
-// each line is acted on as soon as it is complete, so work starts while the user is still talking.
-//
-// Calls on the growing transcript overlap (up to MAX_IN_FLIGHT); each command goes in its slot, so two
-// calls never issue the same one. The brain may write a `draft` of the instruction still being spoken:
-// when the user pauses, or lets go, on the words that call saw, the draft runs without another call.
+// Live speech → commands, at each pause and at key release, from the words said since (see Utterance).
 import type { Brain, Turn } from "./brain";
 
 export type Command =
   | { op: "app"; name: string }
   | { op: "url"; url: string; browser?: string; tab?: "new" | "current" }
-  | { op: "task"; goal: string; app?: string; inputs?: { text: string; field?: string; submit?: boolean }[]; reflex?: boolean }
+  | { op: "task"; goal: string; app?: string; inputs?: { text: string; field?: string; submit?: boolean }[]; reflex?: boolean; once?: boolean }
   | { op: "keys"; keys: string }
   | { op: "say"; text: string }
   | { op: "ask"; question: string }
@@ -37,7 +32,7 @@ export interface PromptEnv {
 }
 
 export function systemPrompt(e: PromptEnv): string {
-  return `You are ${e.host}. The user holds a key and talks; you act on their Mac while they are still talking.
+  return `You are ${e.host}. The user holds a key and talks; you act on their Mac each time they pause, and when they let go.
 
 About you (answer honestly when asked):
 - Your model: ${e.brain}.
@@ -47,20 +42,21 @@ About you (answer honestly when asked):
 - Computer: ${e.os}. Each message has the time.
 
 Reply with commands, one JSON object per line, nothing else:
-{"op":"app","name":"<app>"}  open or switch to an app
-{"op":"url","url":"https://...","browser":"<app, if named>","tab":"new"}  navigate directly. Use "tab":"current" ONLY if explicitly asked for this/same/current tab. Never type a destination URL into a page field.
+{"op":"app","name":"<app>"}  open or switch to a Mac app the user named. With a website in front, "settings", "messages", "notifications", "profile" are that site's pages, not apps.
+{"op":"url","url":"https://...","browser":"<app, if named>","tab":"new"}  navigate directly. "tab":"current" when the user means the tab they are on ("this tab", "the tab", "here", "same tab"); otherwise a new tab. Never type a destination URL into a page field.
 {"op":"search","query":"<query>"}  search the current site or app, nothing further. Correct obvious speech recognition errors in names.
-{"op":"task","goal":"<end state>","inputs":[{"text":"<exact text>","submit":true}]}  clicks and typing in the current app or tab, done by the UI agent. goal: the end state the user asked for, no further ("search results for cat videos are showing"). inputs only when typing: the user's words, or text you write for them; submit presses Enter. Add "app" for another app.
+{"op":"task","goal":"<end state>","inputs":[{"text":"<exact text>","submit":true}]}  clicks and typing in the current app or tab, done by the UI agent. goal: the end state the user asked for, no further ("search results for cat videos are showing"): only what the final screen shows, never the page it starts from ("the second MrBeast video is open", not "open the second video in the search results": the UI agent would go back to the results). inputs only when typing: the user's words, or text you write for them; submit presses Enter. Add "app" for another app.
+{"op":"click","target":"<what to click, as the user said it>"}  one click on something in the current window ("click the second video", "open the first email", "go to my profile"): one press, then stop. Use task only for goals that take several steps.
 {"op":"keys","keys":"cmd+t"}  a key or shortcut in the current app. In a browser: back cmd+[, forward cmd+], reload cmd+r, new tab cmd+t, close tab cmd+w, next tab ctrl+tab, previous tab ctrl+shift+tab, close a popup or menu escape. A video in front: play or pause k (YouTube) or space.
 {"op":"ask","question":"..."}  a question about the screen, answered from the window's text once earlier commands finish
-{"op":"say","text":"..."}  your reply in a sentence or two: chat, questions about you or anything off-screen, or a problem. Not to acknowledge commands.
+{"op":"say","text":"..."}  a short reply, only when the user asked you something, or when they must know something failed. Never to acknowledge commands, never an apology, never internal details (drivers, verification, tool results, tab handling, how you work inside).
 {"op":"stop"}  stop running and queued work (stop, cancel, or a correction: "no, in Brave"), then the corrected commands
-{"op":"draft","cmd":{...}}  the instruction the user is in the middle of, if already clear (not run)
+{"op":"draft","cmd":{...}}  the last instruction, if it isn't finished yet (not run; you'll see its words again with what follows)
 
 Rules:
-- A spoken search query can contain “and”. While still talking, draft the full query so far, even if tentative; never submit a fragment ending at “and”.
-- The transcript is live speech and grows. An instruction is finished when the user moves on to the next one, pauses, or the transcript is final: write it then. Otherwise end with at most one draft. A reply (say) waits until the user pauses or the transcript is final: draft it until then.
-- Never repeat what was already issued for this request. Nothing new: write nothing.
+- You get the words said since you were last asked (the user paused, or let go), and what this request already did. Act on those new words only.
+- The user paused mid-request: write the finished instructions. If the last one is unfinished (its next words could still change it: "go to settings" before "... YouTube settings", a search ending at "and"), write it as a draft instead. When the key is released (final), nothing is unfinished.
+- Never redo or re-answer what this request already did, and never act on words you already acted on. Nothing new to do: write nothing.
 - Fewest commands: "open chrome, go to youtube, search cats" = app, url, search. A site is a url, not a task.
 - Do only what was asked; nothing that sends, posts, buys, deletes or pays unless clearly asked.
 - Speech recognition mishears: map names to the closest app ("google crow" = Google Chrome).
@@ -73,6 +69,8 @@ Browsers the UI agent can work inside: ${e.browsers.join(", ") || "none running"
 }
 
 const OPS = new Set(["app", "url", "task", "keys", "say", "ask", "stop"]);
+/** One press on what the user named: a task that takes one step and stops. */
+const clickTask = (target: string): Extract<Command, { op: "task" }> => ({ op: "task", goal: `Click ${target}`, once: true });
 
 /** One command (or draft) from one line of the brain's output; undefined for anything else. */
 export function parseLine(line: string): { cmd: Command; draft: boolean } | undefined {
@@ -83,6 +81,7 @@ export function parseLine(line: string): { cmd: Command; draft: boolean } | unde
   const draft = o.op === "draft";
   const c = draft ? o.cmd : o;
   if (c?.op === "search" && typeof c.query === "string" && c.query.trim() && !/[\r\n]/.test(c.query)) return { cmd: searchTask(c.query.trim()), draft };
+  if (c?.op === "click" && typeof c.target === "string" && c.target.trim()) return { cmd: clickTask(c.target.trim()), draft };
   if (!c || typeof c !== "object" || !OPS.has(c.op)) return undefined;
   if (c.op === "app" && typeof c.name !== "string") return undefined;
   if (c.op === "url" && (typeof c.url !== "string" || !/^https?:\/\//.test(c.url))) return undefined;
@@ -100,6 +99,7 @@ export function parseLine(line: string): { cmd: Command; draft: boolean } | unde
 }
 
 const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+const split = (s: string) => s.trim().split(/\s+/).filter(Boolean);
 
 export interface PlannerIO {
   brain: Brain;
@@ -114,59 +114,41 @@ export interface PlannerIO {
   log?: (event: Record<string, unknown>) => void;
 }
 
-/** Brain calls on a growing transcript may overlap (each takes ~1.3 s; a clause the user just finished
- * waits for the next call to start, so overlapping cuts that wait). */
-const MAX_IN_FLIGHT = Number(process.env.JEVDRIVE_VOICE_IN_FLIGHT ?? 2);
-const MIN_GAP_MS = Number(process.env.JEVDRIVE_VOICE_GAP_MS ?? 500);
-/** The user just started a new instruction ("... and then"): the one before it is finished. Plan at once,
- * past the gap and the cap: this is the moment a command becomes ready. Other moments still get calls. */
-const BOUNDARY = /(?:^|\s)(?:and|then|also|after that|next|phir|fir|aur|uske baad)$/i;
-const SAME_TAB = /\b(?:same|current|this|existing|active) tab\b|\b(?:isi|issi) tab (?:me|mein)\b/i;
 /** No new words for this long while the key is held: the user paused, so what they said so far is finished. */
 const PAUSE_MS = Number(process.env.JEVDRIVE_VOICE_PAUSE_MS ?? 700);
+/** Words this still for this long are planned ahead (not run): a pause on them then has its plan ready. */
+const AHEAD_MS = Number(process.env.JEVDRIVE_VOICE_AHEAD_MS ?? 300);
 
-interface Call {
-  seq: number;
+interface Plan {
   text: string;
-  finished: boolean;
-  /** Started after the user paused on these words. */
-  paused: boolean;
-  /** Its draft was run (at a pause): never run it again. */
-  draftUsed?: boolean;
-  /** Another call filled one of its slots with a different command: it planned on an outdated list. */
-  conflicted?: boolean;
-  /** Commands issued when this call started: its n-th new line is command number base + n. */
-  base: number;
-  added: number;
-  draft?: Command;
   controller: AbortController;
+  result: Promise<{ cmds: Command[]; draft?: Command } | undefined>;
+  started: number;
 }
 
-/** One utterance (one push-to-talk), planned while it is spoken. */
+/**
+ * One utterance (one push-to-talk). Commands run only at a pause or when the key is released, and each
+ * time the brain sees only the words said since the last time (plus what this hold already did). It never
+ * re-reads a long monologue, so it doesn't act on half a sentence, answer the same complaint twice, or redo
+ * what it did. Planning starts while the user talks (on words that have been still for AHEAD_MS) and is
+ * kept only if the pause lands on exactly those words, so a pause usually finds its plan ready.
+ */
 export class Utterance {
   private text = "";
   private finished = false;
-  private readonly calls = new Set<Call>();
-  private seq = 0;
-  private lastStart = 0;
-  private lastStartedText = "";
-  private timer?: ReturnType<typeof setTimeout>;
-  private pauseTimer?: ReturnType<typeof setTimeout>;
-  /** The words the user paused on. */
-  private pausedText?: string;
-  private handledText?: string;
-  /** The newest call that has ended. */
-  private latest?: Call;
-  /** After the final transcript: the running call on the same words whose end decides. */
-  private awaiting?: Call;
-  readonly issued: Command[] = [];
   private closed = false;
+  /** Words (of the running transcript) already planned. */
+  private planned = 0;
+  /** Earlier parts of this hold and the commands they gave. */
+  private readonly parts: { said: string; cmds: Command[] }[] = [];
+  private ahead?: Plan;
+  private aheadTimer?: ReturnType<typeof setTimeout>;
+  private pauseTimer?: ReturnType<typeof setTimeout>;
+  private chain: Promise<void> = Promise.resolve();
+  readonly issued: Command[] = [];
   get isClosed(): boolean { return this.closed; }
-
   /** The user let go: only planning of what they said is left. */
-  get heard(): boolean {
-    return this.finished;
-  }
+  get heard(): boolean { return this.finished; }
   private resolveDone!: () => void;
   /** Resolves when the final transcript has been planned. */
   readonly done = new Promise<void>((r) => (this.resolveDone = r));
@@ -176,245 +158,147 @@ export class Utterance {
   partial(text: string): void {
     if (this.finished || this.closed || norm(text) === norm(this.text)) return;
     this.text = text;
-    this.pausedText = undefined;
-    this.schedule();
     clearTimeout(this.pauseTimer);
-    this.pauseTimer = setTimeout(() => this.pause(), PAUSE_MS);
-  }
-
-  /** The user paused mid-speech: the newest call on these words decides (its draft runs now), else a call
-   * that is told they paused. */
-  private pause(): void {
-    if (this.finished || this.closed) return;
-    this.pausedText = norm(this.text);
-    if (this.commitLocal()) return;
-    const newest = this.newest();
-    if (newest && norm(newest.text) === this.pausedText) {
-      if (newest.draft && !newest.draftUsed && !newest.conflicted) this.useDraft(newest, "paused during stream");
-      else this.planPausedSearch();
-      return;
-    }
-    if (this.latest && norm(this.latest.text) === this.pausedText && (!newest || newest.seq < this.latest.seq)) return this.settlePause(this.latest);
-    clearTimeout(this.timer);
-    this.start();
-  }
-
-  /** A speculative call can return nothing because it was told the user is still talking.
-   * Use a free slot at the pause instead of serially waiting for that empty reply. */
-  private planPausedSearch(): void {
-    const pending = this.newest();
-    if (!pending || pending.paused || pending.draft || pending.added || this.calls.size >= MAX_IN_FLIGHT ||
-        this.pausedText !== norm(pending.text) || !/\bsearch\s+\S/.test(this.pausedText)) return;
-    clearTimeout(this.timer);
-    this.start();
-  }
-
-  /** Claim the same planner slot as a cloud command. In-flight calls saw an older list; discard
-   * them, but keep listening for subsequent clauses after a pause. */
-  private commitLocal(): boolean {
-    if (this.handledText === norm(this.text)) return true;
-    const cmd = this.io.local?.(this.text);
-    if (!cmd) return false;
-    clearTimeout(this.timer);
-    for (const call of this.calls) call.controller.abort();
-    this.calls.clear();
-    this.latest = undefined;
-    this.handledText = norm(this.text);
-    if (cmd === "handled") return true;
-    this.issued.push(cmd);
-    this.io.log?.({ type: "reflex", kind: "search", utterance: this.id });
-    this.io.issue(cmd);
-    return true;
-  }
-
-  /** The newest call saw the words the user paused on: run its draft, or ask once more, told they paused. */
-  private settlePause(call: Call): void {
-    if (call.draft) { if (!call.draftUsed) this.useDraft(call, "paused: ran its draft"); }
-    else if (!call.paused) this.start();
-  }
-
-  private newest(): Call | undefined {
-    return [...this.calls].sort((a, b) => b.seq - a.seq)[0];
-  }
-
-  private useDraft(call: Call, note: string): void {
-    call.draftUsed = true;
-    this.io.log?.({ type: "plan", utterance: this.id, call: call.seq, note });
-    this.place(call, call.draft!);
+    clearTimeout(this.aheadTimer);
+    this.pauseTimer = setTimeout(() => this.commit(false), PAUSE_MS);
+    this.aheadTimer = setTimeout(() => this.planAhead(), AHEAD_MS);
   }
 
   final(text?: string): void {
     if (this.finished || this.closed) return;
     if (text !== undefined) this.text = text;
     this.finished = true;
-    clearTimeout(this.timer);
     clearTimeout(this.pauseTimer);
-    if (!norm(this.text) || this.commitLocal()) return this.finish();
-    const same = (c?: Call) => !!c && norm(c.text) === norm(this.text);
-    const newest = this.newest();
-    // The newest finished call saw exactly these words and drafted the last clause (or that draft already
-    // ran at a pause): nothing is left to plan.
-    if (same(this.latest) && (this.latest!.draft || this.latest!.paused) && (!newest || newest.seq < this.latest!.seq)) {
-      if (this.latest!.draft && !this.latest!.draftUsed) this.useDraft(this.latest!, "final = last partial; ran its draft");
-      return this.finish();
-    }
-    // A call on these words is running: its end decides (its draft, or one more call).
-    if (same(newest)) {
-      this.awaiting = newest;
-      if (newest?.draft && !newest.draftUsed && !newest.conflicted) this.useDraft(newest, "final during stream");
-      return;
-    }
-    this.start();
+    clearTimeout(this.aheadTimer);
+    this.commit(true);
   }
 
   /** Stop planning this utterance (a newer one started, or the user cancelled). */
   close(): void {
-    for (const c of this.calls) c.controller.abort();
+    this.ahead?.controller.abort();
     this.finish();
   }
 
   private finish(): void {
     if (this.closed) return;
     this.closed = true;
-    clearTimeout(this.timer);
     clearTimeout(this.pauseTimer);
+    clearTimeout(this.aheadTimer);
     this.resolveDone();
   }
 
-  /** A call's next command goes in its slot; a slot another call already filled is skipped. */
-  private place(call: Call, cmd: Command): void {
-    const slot = call.base + call.added++;
-    if (slot < this.issued.length) {
-      if (searchQuery(cmd) && searchQuery(this.issued[slot]!)) return;
-      if (JSON.stringify(this.issued[slot]) !== JSON.stringify(cmd)) call.conflicted = true;
+  /** The words not yet planned. */
+  private fresh(): { words: number; text: string } {
+    const w = split(this.text);
+    return { words: w.length, text: w.slice(Math.min(this.planned, w.length)).join(" ") };
+  }
+
+  private planAhead(): void {
+    if (this.closed || this.finished) return;
+    const { text } = this.fresh();
+    if (!norm(text) || this.ahead?.text === text) return;
+    if (/^(?:please )?(?:open|launch|go to|switch to|search(?: for)?|type|click(?: on)?)$/.test(norm(text))) return;
+    this.ahead?.controller.abort();
+    this.ahead = this.call(text, false);
+  }
+
+  private commit(final: boolean): void {
+    this.chain = this.chain.then(() => this.plan(final)).catch((e) => {
+      this.io.log?.({ type: "error", where: "planner", message: e instanceof Error ? e.message : String(e) });
+    }).then(() => { if (final) this.finish(); });
+  }
+
+  private async plan(final: boolean): Promise<void> {
+    if (this.closed) return;
+    const { words, text } = this.fresh();
+    if (!norm(text)) return;
+    // A literal search on the page in front (session.localPlan): no brain call.
+    const local = this.io.local?.(this.text);
+    if (local) {
+      this.ahead?.controller.abort();
+      this.ahead = undefined;
+      if (local !== "handled") this.run([local]);
+      this.markPlanned(words, text);
       return;
     }
-    if (this.closed) return;
-    // A recognizer rewriting the same query isn't a second spoken search instruction.
-    if (searchQuery(cmd)) {
-      const spoken = norm(call.text).match(/\bsearch\b/g)?.length ?? 0;
-      if (this.issued.filter(searchQuery).length >= Math.max(1, spoken)) return;
+    let plan = this.ahead;
+    this.ahead = undefined;
+    if (!plan || plan.text !== text || final) {
+      // At release, plan once more with the final words (a draft is not left for later).
+      plan?.controller.abort();
+      plan = this.call(text, final);
     }
-    this.issued.push(cmd);
-    this.io.issue(cmd);
+    const r = await plan.result;
+    if (this.closed || !r) return;
+    this.io.log?.({ type: "plan", utterance: this.id, ms: Math.round(performance.now() - plan.started), final, cmds: r.cmds.length, draft: !!r.draft });
+    this.run(r.cmds);
+    // The last instruction isn't finished: keep its words for the next pause (what ran is remembered).
+    if (r.draft && !final) return;
+    this.markPlanned(words, text);
   }
 
-  private schedule(): void {
-    if (this.closed || this.finished || norm(this.text) === norm(this.lastStartedText)) return;
-    if (this.handledText === norm(this.text) || this.io.local?.(this.text)) return;
-    // A bare verb has no target yet. Pause/final still asks the brain if it stays incomplete.
-    if (/^(?:please )?(?:open|launch|go to|switch to|search(?: for)?|type|click(?: on)?)$/.test(norm(this.text))) return;
-    if (BOUNDARY.test(norm(this.text)) && this.calls.size <= MAX_IN_FLIGHT) { clearTimeout(this.timer); this.start(); return; }
-    if (this.calls.size >= MAX_IN_FLIGHT) return; // the next call to end starts one
-    const wait = this.lastStart + MIN_GAP_MS - performance.now();
-    clearTimeout(this.timer);
-    if (wait > 0) this.timer = setTimeout(() => this.schedule(), wait);
-    else this.start();
+  /** These words are planned: remember them and what they gave. */
+  private markPlanned(words: number, text: string): void {
+    this.parts.push({ said: text, cmds: this.issuedFor.splice(0) });
+    this.planned = words;
   }
 
-  private start(): void {
-    if (this.closed) return;
-    const call: Call = { seq: ++this.seq, text: this.text, finished: this.finished, paused: !this.finished && this.pausedText === norm(this.text), base: this.issued.length, added: 0, controller: new AbortController() };
-    this.calls.add(call);
-    this.lastStart = performance.now();
-    this.lastStartedText = call.text;
-    void this.run(call);
+  /** Commands run for the words now being planned (moved to `parts` when they are done). */
+  private issuedFor: Command[] = [];
+
+  private run(cmds: Command[]): void {
+    let said = false;
+    for (const cmd of cmds) {
+      // One reply per pause: a second is the brain talking over itself.
+      if (cmd.op === "say") { if (said) continue; said = true; }
+      if (this.issuedFor.some((c) => JSON.stringify(c) === JSON.stringify(cmd))) continue;
+      this.issued.push(cmd);
+      this.issuedFor.push(cmd);
+      this.io.issue(cmd);
+    }
   }
 
-  private async run(call: Call): Promise<void> {
+  private call(text: string, final: boolean): Plan {
+    const controller = new AbortController();
     const started = performance.now();
-    let buf = "";
-    let lines = 0;
-    const onLine = (line: string, p = parseLine(line)) => {
-      if (!p || call.controller.signal.aborted) return;
-      lines++;
-      // A site name can be followed by a tab qualifier. An earlier partial cannot choose
-      // a new tab after the speaker has specified the current one (or vice versa).
-      if (p.cmd.op === "url") {
-        const same = SAME_TAB.test(norm(call.text));
-        if (same !== SAME_TAB.test(norm(this.text))) return;
-        if (!call.finished && !call.paused && /\bin(?: the| a)?(?: same| current| this| new)?$/.test(norm(this.text))) return;
-        if (p.cmd.tab === "current" && !same) {
-          // Don't silently discard a navigation when speech recognition lost the tab qualifier.
-          if (norm(call.text) !== norm(this.text)) return;
-          p.cmd = { op: "say", text: "Did you mean the current tab or a new tab?" };
-          p.draft = !call.finished && !call.paused;
-        }
+    const result = (async () => {
+      let buf = "";
+      const cmds: Command[] = [];
+      let draft: Command | undefined;
+      const onLine = (line: string) => {
+        const p = parseLine(line);
+        if (!p) return;
+        if (p.draft) draft = p.cmd;
+        else cmds.push(p.cmd);
+      };
+      try {
+        await this.io.brain.stream(this.io.system(), await this.prompt(text, final), (delta) => {
+          buf += delta;
+          let i;
+          while ((i = buf.indexOf("\n")) >= 0) { onLine(buf.slice(0, i)); buf = buf.slice(i + 1); }
+        }, controller.signal);
+        if (buf.trim()) onLine(buf);
+      } catch (e) {
+        if (!controller.signal.aborted) this.io.log?.({ type: "error", where: "brain", message: e instanceof Error ? e.message : String(e) });
+        return undefined;
       }
-      const search = searchQuery(p.cmd);
-      // A partial may have ended at a conjunction inside a title. A newer transcript owns
-      // the query; an older call may still supply the navigation preceding it.
-      if (search && norm(call.text) !== norm(this.text)) return;
-      if (search && this.pausedText === norm(call.text) && call.base + call.added === this.issued.length) {
-        // The first answer on these exact words wins. Don't wait for the other in-flight
-        // draft or let its different capitalization trigger another planning pass.
-        for (const other of this.calls) {
-          if (other !== call && other.base === call.base && norm(other.text) === this.pausedText && !other.added) {
-            other.controller.abort();
-            this.calls.delete(other);
-            if (this.awaiting === other) this.awaiting = call;
-          }
-        }
-        call.draft = p.cmd;
-        this.useDraft(call, "search settled at pause");
-        return;
-      }
-      if (p.draft || (search && !call.finished && !call.paused && BOUNDARY.test(norm(call.text)))) {
-        call.draft = p.cmd;
-        if (!call.draftUsed && !call.conflicted && call.seq === this.seq &&
-            (this.pausedText === norm(call.text) || this.awaiting === call)) this.useDraft(call, "settled while streaming");
-        return;
-      }
-      this.io.log?.({ type: "plan", utterance: this.id, call: call.seq, ms: Math.round(performance.now() - started), cmd: p.cmd });
-      this.place(call, p.cmd);
-    };
-    try {
-      const user = await this.userPrompt(call);
-      await this.io.brain.stream(this.io.system(), user, (delta) => {
-        buf += delta;
-        let i;
-        while ((i = buf.indexOf("\n")) >= 0) { onLine(buf.slice(0, i)); buf = buf.slice(i + 1); }
-        // The last JSON object often has no trailing newline. Don't wait for stream teardown.
-        if (buf.trimEnd().endsWith("}")) {
-          const parsed = parseLine(buf);
-          if (parsed) { onLine(buf, parsed); buf = ""; }
-        }
-      }, call.controller.signal);
-      if (buf.trim()) onLine(buf);
-    } catch (e) {
-      if (!call.controller.signal.aborted) this.io.log?.({ type: "error", where: "brain", message: e instanceof Error ? e.message : String(e) });
-    }
-    this.calls.delete(call);
-    if (call.controller.signal.aborted || this.closed) return;
-    this.io.log?.({ type: "plan_call", utterance: this.id, call: call.seq, finished: call.finished, ms: Math.round(performance.now() - started), lines, chars: call.text.length });
-    if (!this.latest || call.seq > this.latest.seq) this.latest = call;
-    // Other calls issued commands while this one ran and it wrote something else in their place (say, one
-    // task for two instructions): what it wrote after them may be missing. The newest call plans again
-    // on the same words, with the list as it is now.
-    if (call.conflicted && call.seq === this.seq) {
-      this.io.log?.({ type: "plan", utterance: this.id, call: call.seq, note: "planned on an outdated list; again" });
-      this.start();
-      return;
-    }
-    if (call.finished) return this.finish();
-    if (this.finished) {
-      if (this.awaiting !== call) return;
-      // The final transcript arrived during this call, with the same words: its draft is the last command.
-      if (call.draft && !call.draftUsed) { this.useDraft(call, "final during call; ran its draft"); return this.finish(); }
-      if (call.paused || call.draftUsed) return this.finish();
-      this.start();
-      return;
-    }
-    // Ended on the words the user paused on: what it drafted is finished now.
-    if (this.pausedText === norm(call.text) && this.latest === call && !this.newest()) return this.settlePause(call);
-    this.planPausedSearch();
-    this.schedule();
+      if (controller.signal.aborted) return undefined;
+      this.io.log?.({ type: "plan_call", utterance: this.id, finished: final, ms: Math.round(performance.now() - started), lines: cmds.length + (draft ? 1 : 0), chars: text.length });
+      // At release nothing is unfinished: the draft is the last instruction.
+      if (final && draft) { cmds.push(draft); draft = undefined; }
+      return { cmds, draft };
+    })();
+    return { text, controller, result, started };
   }
 
-  private async userPrompt(call: Call): Promise<Turn[]> {
-    const issued = this.issued.slice(0, call.base);
-    const list = issued.length ? `Already issued for this request:\n${issued.map((c) => JSON.stringify(c)).join("\n")}` : "Already issued for this request: nothing.";
-    const state = call.finished ? "final" : call.paused ? "the user paused, still holding the key" : "still talking";
-    return [...(this.io.history?.() ?? []), { role: "user", text: `${await this.io.context()}\n${list}\nTranscript (${state}): ${JSON.stringify(call.text)}` }];
+  private async prompt(text: string, final: boolean): Promise<Turn[]> {
+    const lines = [await this.io.context()];
+    if (this.parts.length) {
+      lines.push("Earlier in this request (done; don't redo, don't answer again):");
+      for (const p of this.parts) lines.push(`- ${JSON.stringify(p.said)} -> ${p.cmds.map((c) => JSON.stringify(c)).join(" ") || "(nothing)"}`);
+    }
+    if (this.issuedFor.length) lines.push(`Already issued for the words below: ${this.issuedFor.map((c) => JSON.stringify(c)).join(" ")}`);
+    lines.push(`New words (${final ? "key released: final" : "the user paused, still holding the key"}): ${JSON.stringify(text)}`);
+    return [...(this.io.history?.() ?? []), { role: "user", text: lines.join("\n") }];
   }
 }

@@ -34,6 +34,8 @@ const LIVE: [string, string][] = [
   ["Pause the video", VIDEO],
   ["Thank you now close it why did that take so long", VIDEO],
   ["Go to my messages", 'Brave Browser - "Notifications / X"'],
+  ["Click on the second video", 'Brave Browser - "MrBeast - YouTube"'],
+  ["Open my first email", 'Brave Browser - "Inbox (14,445) - Gmail"'],
 ];
 const CASES: [string, string][] = values.live ? LIVE : SPEECH.map((t) => [t, "Finder"]);
 

@@ -127,7 +127,15 @@ export class VoiceSession {
   private reflex(text: string): void {
     const w = words(text);
     const r = this.reflexes;
-    const app = appAt(w, this.aliases);
+    let app = appAt(w, this.aliases);
+    // With a website in front, "go to settings" / "open my messages" mean that site's pages: the reflex
+    // opened System Settings on "can you go to settings ... YouTube settings". There, only "open <the app's
+    // full name>" opens an app before the plan; the rest is the brain's call at the pause.
+    if (app && resolveBrowser(this.front?.app ?? "")) {
+      const said = w.join(" ");
+      const full = app.toLowerCase();
+      if (!new RegExp(`\\b(?:open|launch|start) (?:the )?${full.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`).test(said)) app = undefined;
+    }
     if (app && !r.apps.has(app)) {
       r.apps.add(app);
       r.did.push(`opened ${app}`);
@@ -135,21 +143,8 @@ export class VoiceSession {
       this.issue({ op: "app", name: app }, this.history.at(-1)!, true);
       return;
     }
-    // A click waits until the word is settled: the recognizer often rewrites the newest word ("sound"
-    // -> "soundcloud"). Settled = the same in two partials in a row, or followed by another word.
-    let n = 0;
-    while (n < w.length && n < r.prev.length && w[n] === r.prev[n]) n++;
-    r.prev = w;
-    const view = this.view;
-    if (!view || !this.idle || view.app !== (this.target?.app ?? this.front?.app)) return;
-    const said = clause(w.slice(0, n));
-    const label = namedControl(said, view.labels);
-    if (!label || r.fired.has(label)) return;
-    r.fired.add(label);
-    this.send({ type: "reflex", kind: "click", label });
-    // The goal is the control the reflex matched, not the running transcript: "click on notifications
-    // profile" matched Profile, but with the whole clause as its goal Jev pressed Notifications again.
-    this.issue({ op: "task", goal: `Press "${label}"`, reflex: true }, this.history.at(-1)!, true);
+    // No click reflex: plans run at each pause now, and a reflex press plus the plan's own click would press
+    // twice (it also pressed YouTube's "You" on "why are you ...").
   }
 
   /** Consume a literal instruction only after any preceding navigation has completed. */
@@ -317,7 +312,6 @@ export class VoiceSession {
         this.send({ type: "done", id: item.id, status: failed ? "failed" : "done", ms: Math.round(performance.now() - started), ...(note ? { note } : {}) });
         if (failed) {
           // End this plan. Never turn a failed action into a fresh request against the front tab.
-          if (this.history.at(-1) === item.request) this.utterance?.close();
           for (const q of this.queue) q.entry.status = "cancelled";
           this.queue = [];
           this.send({ type: "say", id: item.id, text: searchQuery(item.cmd)
@@ -461,10 +455,12 @@ export class VoiceSession {
           };
           hooks.matchesAfter = (before, action, after) => !!action.input?.submit && searchResult(before.title, after.title, query);
         }
-        const options = cmd.reflex ? { maxSteps: 1, minConfidence: 0.8 } : { maxSteps: 15 };
+        const options = cmd.reflex ? { maxSteps: 1, minConfidence: 0.8 } : cmd.once ? { maxSteps: 1 } : { maxSteps: 15 };
         const r = await startRun({ goal: cmd.goal, app: surface.appName, inputs: cmd.inputs, options }, { surface, hooks })
           .then(summarize);
         if (cmd.reflex) return r.steps_taken.length ? "acted" : "nothing";
+        // One click: pressing it is the whole job (it never wanders on to the next video).
+        if (cmd.once) return r.steps_taken.length ? undefined : `FAILED:${r.reason === "model_abstained" || r.reason === "low_confidence" ? r.reason : "model_abstained"}`;
         this.lastResult = `task ${JSON.stringify(cmd.goal)}: ${r.status}${r.reason ? ` (${r.reason})` : ""}${r.error ? `: ${r.error}` : ""}. ` +
           `Screen now: ${(r.final_view ?? []).slice(0, 12).join(" | ").slice(0, 1200)}`;
         // Attended: the user sees the result. Jev unsure whether to stop after progress is not a failure.
