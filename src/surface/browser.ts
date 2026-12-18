@@ -17,7 +17,7 @@ import { parseTree, type Candidate } from "../candidates/tree";
 import { PAGE_LOAD_BUDGET_MS, SCROLL_OPTIONS, type ActOutcome, type BrowserMode, type Frame, type Observation, type Surface, type SurfaceRef } from "./types";
 import { CHROMIUM_BROWSERS, frontmostRunningBrowser, resolveBrowser, type BrowserApp } from "./browsers";
 import { clickViewChanged, usableBrowserSnapshot, wholePageVisible, type BrowserSnapshot } from "./browser-readiness";
-import { axSnapshot, WHOLE_PAGE, type AxRead } from "./browser-ax";
+import { axControlsInView, axSnapshot, WHOLE_PAGE, type AxRead } from "./browser-ax";
 import { matchPageLink, matchPageSection, linkLabelKey, linkSearchLabels, scopedLinkGoal, NEAR_VIEWPORT, type PageLinkRef } from "./link-search";
 
 const SCROLL_PX = 600;
@@ -104,7 +104,10 @@ function compareActions(seen: Observation, now: Candidate[], url?: string): "sam
   };
   const before = count(seen.candidates);
   const after = count(now);
-  for (const [k, n] of before) if (after.get(k) !== n) return "changed";
+  for (const [k, n] of before) if (after.get(k) !== n) {
+    if (process.env.JEVDRIVE_TRACE) process.stderr.write(`watch changed: ${k} ${n} -> ${after.get(k) ?? 0}\n`);
+    return "changed";
+  }
   return after.size > before.size ? "grew" : "same";
 }
 
@@ -129,7 +132,9 @@ export class BrowserSurface implements Surface {
   private pendingRead?: Promise<BrowserSnapshot | "failed">;
   private watchChange?: Observation;
   /** Off-screen links offered as find_link options in the latest AX read: label key → element token. */
-  private readonly offscreenLinks = new Map<string, string>();
+  /** Goal-named links further down the page, by label key: an AX ref when the read walked that far, else
+   * the page link list's exact name and href (revealed before the click). */
+  private readonly offscreenLinks = new Map<string, { ref?: string; name: string; href?: string }>();
 
   private constructor(
     readonly app: BrowserApp,
@@ -383,10 +388,26 @@ export class BrowserSurface implements Surface {
     }
     // The change mark runs alongside the read: a change before the mark shows as a short quiet_ms (the read
     // is not trusted as still), a change after it is counted by the next mark.
-    const [ax, tab] = await Promise.all([
-      cua.call<AxRead>("get_window_state", { pid: this.pid, window_id: this.windowId, include_screenshot: false, tree_format: "elements", max_elements: 8000, timeout_ms: 4000 }),
+    // Once the tree is live, read only what is inside the page's viewport: Jev reads only that, and a long
+    // article is 85–95% off-screen (Wikipedia: 3,300–4,100 nodes, 400–650 ms for the whole tree). The
+    // page's links come from one script call instead, for the goal-named off-screen link options.
+    const viewportOnly = this.axLive && !WHOLE_PAGE && this.viewportReads;
+    const [first, tab, links] = await Promise.all([
+      this.fullRead(viewportOnly),
       this.mark(),
+      viewportOnly ? this.pageLinks() : undefined,
     ]);
+    let ax = first;
+    // The page draws more controls in its viewport than the read found: the read pruned something visible
+    // (Amazon, one screen down: a product list). Read the whole tree this time. The page's own count runs
+    // below the AX one on the pages checked (Wikipedia, GitHub, HN, MDN, BBC, YouTube), so this is a net, not a proof.
+    // Only when something was pruned: a page still loading has fewer AX controls than DOM ones too, and
+    // re-reading it whole then costs a full read of the page that just arrived.
+    if (viewportOnly && (first.offscreen_pruned ?? 0) > 0 && links?.controls !== undefined && axControlsInView(first) < links.controls) {
+      if (process.env.JEVDRIVE_TRACE) process.stderr.write(`viewport read short: ${axControlsInView(first)} < ${links.controls} controls; reading all\n`);
+      ax = await this.fullRead(false);
+    }
+    this.links = links && tab.url ? { url: tab.url, list: links.list } : undefined;
     if (tab.status !== "ok") throw new CuaError("get_browser_state", tab);
     this.stillRead = false;
     // The window's AX tree shows its selected tab. If that page is not our tab's (the user switched tabs,
@@ -411,6 +432,29 @@ export class BrowserSurface implements Surface {
     const w = tab.watch;
     this.stillRead = !!w && !w.fresh && (w.quiet_ms ?? 0) >= QUIET_BEFORE_READ_MS && documents === 1;
     return axSnapshot(ax, tab.url);
+  }
+
+  /** Cua builds without `web_viewport_only` refuse it as an unknown argument: read the whole tree there. */
+  private viewportReads = true;
+  private async fullRead(viewportOnly: boolean): Promise<AxRead> {
+    const args = { pid: this.pid, window_id: this.windowId, include_screenshot: false, tree_format: "elements", max_elements: 8000, timeout_ms: 4000 };
+    if (!viewportOnly) return cua.call<AxRead>("get_window_state", args);
+    try {
+      return await cua.call<AxRead>("get_window_state", { ...args, web_viewport_only: true });
+    } catch (e) {
+      if (!(e instanceof CuaError) || !/web_viewport_only/.test(JSON.stringify(e.payload))) throw e;
+      this.viewportReads = false;
+      return cua.call<AxRead>("get_window_state", args);
+    }
+  }
+
+  /** Every rendered link on the page (name and href) and how many controls it draws in its viewport, from one
+   * script call; undefined on Cua builds without it. */
+  private links?: { url: string; list: { name: string; href: string }[] };
+  private async pageLinks(): Promise<{ list: { name: string; href: string }[]; controls?: number } | undefined> {
+    const r = await cua.call<{ status?: string; links?: { name: string; href: string }[]; controls_in_view?: number }>(
+      "get_browser_state", { ...this.tab, links: true }).catch(() => undefined);
+    return r?.status === "ok" && r.links ? { list: r.links, controls: r.controls_in_view } : undefined;
   }
 
   /** The tab's URL, and how its page changed since the previous mark (see ChangeMark). A refused mark
@@ -562,19 +606,28 @@ export class BrowserSurface implements Surface {
       const nearbyUrls = new Set(this.refs.filter((r) => r.url && candidates.some((c) => c.ref === r.ref)).map((r) => r.url));
       const pageTitle = linkLabelKey((this.page.title ?? "").split(/\s+[-–—|]\s+/u, 1)[0] ?? "");
       const goal = ` ${words(this.goal ?? "")} `;
-      const groups = new Map<string, { label: string; refs: Ref[] }>();
-      for (const r of this.refs) {
-        if (r.role !== "link" || r.visibility !== "offscreen" || !r.name || r.states?.disabled) continue;
-        const k = words(r.name);
-        if (k.length < 3 || !goal.includes(` ${k} `) || nearby.has(linkLabelKey(r.name)) || nearbyUrls.has(r.url) || linkLabelKey(r.name) === pageTitle) continue;
-        const g = groups.get(k) ?? { label: clean(r.name), refs: [] };
-        g.refs.push(r);
+      // Off-screen links: from the AX read when it walked the whole page, else from the page's link list
+      // (a viewport read); those have no AX ref yet and are found by label when chosen (findLink).
+      const offscreen: { name: string; url?: string; ref?: string }[] = this.refs
+        .filter((r) => r.role === "link" && r.visibility === "offscreen" && r.name && !r.states?.disabled)
+        .map((r) => ({ name: r.name!, url: r.url, ref: r.ref }));
+      const known = new Set(offscreen.map((l) => l.url));
+      if (this.links && this.links.url === this.page.url) {
+        for (const l of this.links.list) if (!known.has(l.href)) offscreen.push({ name: l.name, url: l.href });
+      }
+      const groups = new Map<string, { label: string; links: typeof offscreen }>();
+      for (const l of offscreen) {
+        const k = words(l.name);
+        if (k.length < 3 || !goal.includes(` ${k} `) || nearby.has(linkLabelKey(l.name)) || nearbyUrls.has(l.url) || linkLabelKey(l.name) === pageTitle) continue;
+        const g = groups.get(k) ?? { label: clean(l.name), links: [] };
+        g.links.push(l);
         groups.set(k, g);
       }
-      const unique = [...groups.values()].filter((g) => new Set(g.refs.map((r) => r.url ?? r.ref)).size === 1)
+      const unique = [...groups.values()].filter((g) => new Set(g.links.map((l) => l.url ?? l.ref)).size === 1)
         .sort((a, b) => b.label.length - a.label.length).slice(0, 5);
       for (const g of unique) {
-        this.offscreenLinks.set(linkLabelKey(g.label), g.refs[0]!.ref);
+        const l = g.links.find((x) => x.ref) ?? g.links[0]!;
+        this.offscreenLinks.set(linkLabelKey(g.label), { ref: l.ref, name: l.name, href: l.url });
         candidates.push({
           id: `find_link:${g.label}`, label: g.label, role: "link", kind: "find_link", index: -1,
           // Plain page-link wording: "without scrolling" read as breaking a goal that allowed only "page links and
@@ -848,14 +901,45 @@ export class BrowserSurface implements Surface {
     return `${s.snapshot_id}:${hits[0]!.index}`;
   }
 
+  /** Scroll the one link with this exact name and href into view and return its ref from a fresh viewport
+   * read; undefined when it isn't unique, Cua can't (older builds), or the read doesn't show it. */
+  private async revealLink(name: string, href: string): Promise<string | undefined> {
+    // An action result: suspected_noop when no unique rendered link matched (nothing scrolled).
+    const r = await cua.call<{ effect?: string }>("browser_pointer", { ...this.tab, action: "reveal_link", name, href })
+      .catch(() => undefined);
+    if (!r?.effect || r.effect === "suspected_noop") return undefined;
+    const snap = await this.snapshot();
+    if (snap === NAVIGATING_SNAPSHOT || pageKey(snap.page?.url) !== pageKey(this.page.url)) return undefined;
+    this.build(snap);
+    this.screensDown = Math.max(this.screensDown, 1); // no longer at the top
+    const want = linkLabelKey(name);
+    const hits = (snap.refs ?? []).filter((r) => r.role === "link" && r.url === href && linkLabelKey(r.name ?? "") === want &&
+      r.visibility === "in_viewport" && this.isAxRef(r.ref));
+    return hits.length === 1 ? hits[0]!.ref : undefined;
+  }
+
   private async findLink(label: string): Promise<ActOutcome> {
-    if (this.offscreenLinks.has(linkLabelKey(label))) {
+    const listed = this.offscreenLinks.get(linkLabelKey(label));
+    if (listed && !listed.ref) {
+      // Known from the page's link list, not read through AX: bring exactly that link (name and href, unique)
+      // into view, read the viewport and click it there (~0.1 s; finding it with an AX query read is ~0.3 s).
+      const ref = listed.href ? await this.revealLink(listed.name, listed.href) : undefined;
+      if (ref) {
+        await this.clickRef(ref);
+        return { ok: true, message: "clicked the link further down the page", obs: await this.observeAfterClick() };
+      }
+      const viaAx = this.axWarm ? await this.axLink(label).catch(() => undefined) : undefined;
+      if (viaAx) {
+        await cua.call("click", { pid: this.pid, window_id: this.windowId, element_token: viaAx, post_action_wait: "none" });
+        return { ok: true, message: "clicked the off-screen link", obs: await this.observeAfterClick() };
+      }
+    } else if (listed?.ref) {
       try {
-        await this.clickRef(this.offscreenLinks.get(linkLabelKey(label))!);
+        await this.clickRef(listed.ref);
       } catch (e) {
         if (!(e instanceof CuaError) || !/stale_element_token/.test(JSON.stringify(e.payload))) throw e;
         this.build(await this.snapshot());
-        const ref = this.offscreenLinks.get(linkLabelKey(label));
+        const ref = this.offscreenLinks.get(linkLabelKey(label))?.ref;
         if (!ref) return { ok: true, message: `the link ${JSON.stringify(label)} is no longer on the page`, obs: await this.observe() };
         await this.clickRef(ref);
       }
@@ -1057,7 +1141,8 @@ export class BrowserSurface implements Surface {
 }
 
 async function waitForWindow(pid: number, title?: string, exact?: { windowId: number; appName: string }, skip?: Set<number>): Promise<any> {
-  for (let i = 0; i < 30; i++) {
+  // list_windows costs ~5 ms: poll often, a window retitled by a just-finished navigation shows up quickly.
+  for (let i = 0; i < 150; i++) {
     const { windows } = await cua.call<{ windows: any[] }>("list_windows", { pid });
     if (exact) {
       // Rebinding a known window: that window of that app or nothing (no waiting, no other window).
@@ -1069,7 +1154,7 @@ async function waitForWindow(pid: number, title?: string, exact?: { windowId: nu
     // comes to the front when the app is activated) never hold a tab.
     const w = cua.pickWindow(windows.filter((x) => !skip?.has(x.window_id) && x.title), title?.toLowerCase());
     if (w) return w;
-    await sleep(250);
+    await sleep(50);
   }
   throw new Error(`no Chrome window found (pid ${pid}${title ? `, title like "${title}"` : ""})`);
 }

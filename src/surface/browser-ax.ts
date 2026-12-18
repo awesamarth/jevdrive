@@ -30,6 +30,8 @@ export interface AxRead {
   snapshot_id?: string;
   window_title?: string;
   truncated?: boolean;
+  /** Off-screen page subtrees skipped by a `web_viewport_only` read. */
+  offscreen_pruned?: number;
   elements_complete?: boolean;
   elements?: AxElement[];
 }
@@ -62,6 +64,15 @@ function visibility(f: Frame | undefined, view: Frame): string {
   if (!f || f.w <= 1 || f.h <= 1) return "offscreen";
   const inside = f.x + f.w > view.x && f.x < view.x + view.w && f.y + f.h > view.y && f.y < view.y + view.h;
   return inside ? "in_viewport" : "offscreen";
+}
+
+/** Page controls (what axSnapshot makes refs of) drawn inside the viewport. */
+export function axControlsInView(read: AxRead): number {
+  const els = read.elements ?? [];
+  const view = els.find((e) => e.role === "AXWebArea" && e.in_web_content)?.frame;
+  if (!view) return 0;
+  return els.filter((e) => e.in_web_content && ROLE[e.role] && (e.actions?.includes("AXPress") || TEXT_ROLES.has(e.role)) &&
+    visibility(e.frame, view) === "in_viewport").length;
 }
 
 /** Experiment (JEVDRIVE_WHOLE_PAGE=1): Jev reads the whole page, not just the visible part. */
@@ -113,6 +124,6 @@ export function axSnapshot(read: AxRead, url?: string): BrowserSnapshot {
     outline: lines.join("\n"),
     refs,
     content_refs: content,
-    snapshot: { id: read.snapshot_id, complete: read.truncated !== true, omitted: { offscreen } }, // elements_complete is false for any Chrome window
+    snapshot: { id: read.snapshot_id, complete: read.truncated !== true, omitted: { offscreen: offscreen + (read.offscreen_pruned ?? 0) } }, // elements_complete is false for any Chrome window
   };
 }
