@@ -173,7 +173,7 @@ export class NativeSurface implements Surface {
       // Did it move? Not from the text: an AppKit list keeps items it has shown in its tree (Finder's icon
       // view), so scrolling back over them changes no text. From where the items are on screen.
       const before = this.where;
-      await cua.call("scroll", { pid: this.win.pid, element_token: `${this.last!.snapshotId}:${c.index}`, direction: c.kind === "scroll_down" ? "down" : "up", by: "page", amount: 5 }); // 1 moved Finder's icon view about a row
+      await cua.call("scroll", { pid: this.win.pid, post_action_wait: "none", element_token: `${this.last!.snapshotId}:${c.index}`, direction: c.kind === "scroll_down" ? "down" : "up", by: "page", amount: 5 }); // 1 moved Finder's icon view about a row
       let obs = await this.observe();
       let moved = this.where !== before;
       for (let waited = 0, backoff = 40; !moved && waited < SETTLE_MS * 2; waited += backoff, backoff = Math.min(backoff * 2, 160)) {
@@ -251,8 +251,9 @@ export class NativeSurface implements Surface {
     const hits = this.fieldRows.filter((f) => (name ? f.name === name : true));
     const field = hits.length === 1 && this.last ? hits[0] : undefined;
     const target = field ? { element_token: `${this.last!.snapshotId}:${field.index}` } : name ? { role: "textfield", name } : {};
-    const steps: unknown[] = [{ type_text: { pid: this.win.pid, window_id: this.win.window_id, ...target, text } }];
-    if (opts.submit) steps.push({ press_key: { pid: this.win.pid, window_id: this.win.window_id, key: "return" } });
+    // No post-action wait (300 ms on the last step): type_text itself waits until the text lands, and we read back.
+    const steps: unknown[] = [{ type_text: { pid: this.win.pid, window_id: this.win.window_id, ...target, text, post_action_wait: "none" } }];
+    if (opts.submit) steps.push({ press_key: { pid: this.win.pid, window_id: this.win.window_id, key: "return", post_action_wait: "none" } });
     const res = await cua.call("run_steps", { pid: this.win.pid, window_id: this.win.window_id, steps }).catch((e) => {
       if (e instanceof cua.CuaError) return e.payload;
       throw e;
@@ -291,7 +292,7 @@ export class NativeSurface implements Surface {
   async clickAt(x: number, y: number, captureId: string): Promise<ActOutcome> {
     try {
       const before = this.last?.text;
-      const r = await cua.call("click", { pid: this.win.pid, window_id: this.win.window_id, x, y, capture_id: captureId });
+      const r = await cua.call("click", { pid: this.win.pid, window_id: this.win.window_id, x, y, capture_id: captureId, post_action_wait: "none" });
       return { ok: true, message: r.summary, obs: await this.settle(before, await this.observe()) };
     } catch (e) {
       const message = e instanceof Error ? e.message.slice(0, 300) : String(e);

@@ -414,8 +414,8 @@ export class VoiceSession {
         if (!pid) return "FAILED:no app to send keys to";
         const keys = cmd.keys.toLowerCase().split("+").map((k) => k.trim()).filter(Boolean)
           .map((k) => ({ command: "cmd", "⌘": "cmd", control: "ctrl", option: "alt", opt: "alt", return: "enter", esc: "escape" } as Record<string, string>)[k] ?? k);
-        if (keys.length > 1) await cua.call("hotkey", { pid, keys });
-        else await cua.call("press_key", { pid, key: keys[0] });
+        if (keys.length > 1) await cua.call("hotkey", { pid, keys, post_action_wait: "none" });
+        else await cua.call("press_key", { pid, key: keys[0], post_action_wait: "none" });
         return undefined;
       }
       case "ask": {
