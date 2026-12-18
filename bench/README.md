@@ -1,8 +1,6 @@
 # GUI benchmark
 
-**Reauthorized Nov 26** (Codex arms only; Claude arms later). Keep all earlier results; new batches go in new folders.
-
-A batch runs **5 repeats per arm** on one idle macOS desktop. The runner uses Codex with `gpt-6.2-astra`, medium reasoning, and exactly one enabled GUI MCP server per arm: OpenAI `cua_repl`, Cua Driver directly, or jevdrive. Claude is out for this batch. Don't run two batches against the same desktop at once.
+Agent-level benchmark behind the README tables: the same task, the same agent, and exactly one GUI tool per arm (jevdrive, Cua Driver used directly, or ChatGPT Computer Use). Codex arms run through `run.ts`, Claude Code arms through `run-claude.ts`. A batch runs 5 repeats per arm on one idle macOS desktop. Don't run two batches against the same desktop at once. Raw results live in `~/.jevdrive/benchmarks/`; keep them.
 
 ## Run and report
 
