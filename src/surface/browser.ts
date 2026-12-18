@@ -16,7 +16,7 @@ import { CuaError } from "../driver/cua";
 import { parseTree, type Candidate } from "../candidates/tree";
 import { PAGE_LOAD_BUDGET_MS, SCROLL_OPTIONS, type ActOutcome, type BrowserMode, type Frame, type Observation, type Surface, type SurfaceRef } from "./types";
 import { CHROMIUM_BROWSERS, frontmostRunningBrowser, resolveBrowser, type BrowserApp } from "./browsers";
-import { clickViewChanged, usableBrowserSnapshot, wholePageVisible, type BrowserSnapshot } from "./browser-readiness";
+import { clickViewChanged, usableBrowserSnapshot, viewChangedApartFromNumbers, wholePageVisible, type BrowserSnapshot } from "./browser-readiness";
 import { axControlsInView, axSnapshot, WHOLE_PAGE, type AxRead } from "./browser-ax";
 import { matchPageLink, matchPageSection, linkLabelKey, linkSearchLabels, scopedLinkGoal, NEAR_VIEWPORT, type PageLinkRef } from "./link-search";
 
@@ -94,12 +94,19 @@ const pageKey = (url?: string) => url?.split("#", 1)[0] ?? "";
 /** Lowercase words joined by single spaces (letters and digits only), for whole-word matching. */
 const words = (s: string) => s.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 
-/** How the page's clickable elements moved since `seen` (ids with #n ordinals shift if a duplicate appears or goes). */
+/** How the page's clickable elements moved since `seen` (ids with #n ordinals shift if a duplicate appears or goes).
+ * Numbers are ignored: a label that only counts (a video's "1 Minutes 12 Seconds of 23 Minutes" button, a
+ * live score, a countdown) is the same element, not a page still loading. Without this, a playing YouTube
+ * video discarded every decision until the load budget ran out (12 discards, ~5 s, to press "1.0"). The
+ * click itself still checks its target's name (Cua `expect`). */
 function compareActions(seen: Observation, now: Candidate[], url?: string): "same" | "grew" | "changed" {
   if (url !== seen.url) return "changed";
   const count = (cs: Candidate[]) => {
     const m = new Map<string, number>();
-    for (const c of cs) if (c.kind === "click") m.set(`${c.role}:${c.label}`, (m.get(`${c.role}:${c.label}`) ?? 0) + 1);
+    for (const c of cs) if (c.kind === "click") {
+      const k = `${c.role}:${c.label.replace(/\d+(?:[.,:]\d+)*/g, "#")}`;
+      m.set(k, (m.get(k) ?? 0) + 1);
+    }
     return m;
   };
   const before = count(seen.candidates);
@@ -166,6 +173,13 @@ export class BrowserSurface implements Surface {
       "get_browser_state", { pid: this.pid, window_id: this.windowId });
     const matches = state.tabs?.filter(t => t.url === url);
     return state.status === "ok" && matches?.length === 1 && matches[0]?.active === true;
+  }
+
+  /** Whether this tab is still the one selected in its window: the user may have switched tabs, or a link
+   * opened another and the browser moved to it. False when the tab is gone or selection can't be shown. */
+  async isSelected(): Promise<boolean> {
+    const snap = await cua.call<{ status: string; page?: { url?: string } }>("get_browser_state", { ...this.tab }).catch(() => undefined);
+    return snap?.status === "ok" && !!snap.page?.url && this.selectedAt(snap.page.url).catch(() => false);
   }
 
   /** Open (or attach to) a browser and optionally go to `url`. */
@@ -539,7 +553,7 @@ export class BrowserSurface implements Surface {
       const moved = compareActions(seen, this.clickCandidates(snap.refs ?? []), snap.page?.url);
       if (moved === "changed") { this.changedSnap = snap; return moved; }
       const observed = this.build(snap);
-      if (clickViewChanged(before, snap)) this.watchChange = observed;
+      if (viewChangedApartFromNumbers(before, snap)) this.watchChange = observed;
       return moved;
     }
     let decided = false;
@@ -564,7 +578,7 @@ export class BrowserSurface implements Surface {
     if (latest) {
       const observed = this.build(latest);
       // A static confirmation can arrive during inference without changing any controls.
-      if (clickViewChanged(before, latest)) this.watchChange = observed;
+      if (viewChangedApartFromNumbers(before, latest)) this.watchChange = observed;
     }
     return grew ? "grew" : "same";
   }
@@ -765,7 +779,7 @@ export class BrowserSurface implements Surface {
     this.pendingRead = undefined;
     if (pending) {
       const snap = await pending;
-      if (snap !== "failed" && clickViewChanged(before, snap)) return this.build(snap);
+      if (snap !== "failed" && viewChangedApartFromNumbers(before, snap)) return this.build(snap);
     }
     // Brief confirmations can disappear between samples with exponential backoff.
     for (;;) {
@@ -778,7 +792,7 @@ export class BrowserSurface implements Surface {
       // Keep the latest read current even when the view is the same: a read replaces the previous
       // read's element tokens, so clicking through the old ones would be refused as stale.
       const observed = this.build(snap);
-      if (clickViewChanged(before, snap)) return observed;
+      if (viewChangedApartFromNumbers(before, snap)) return observed;
     }
   }
 

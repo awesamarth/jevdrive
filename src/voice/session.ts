@@ -147,7 +147,9 @@ export class VoiceSession {
     if (!label || r.fired.has(label)) return;
     r.fired.add(label);
     this.send({ type: "reflex", kind: "click", label });
-    this.issue({ op: "task", goal: said.join(" "), reflex: true }, this.history.at(-1)!, true);
+    // The goal is the control the reflex matched, not the running transcript: "click on notifications
+    // profile" matched Profile, but with the whole clause as its goal Jev pressed Notifications again.
+    this.issue({ op: "task", goal: `Press "${label}"`, reflex: true }, this.history.at(-1)!, true);
   }
 
   /** Consume a literal instruction only after any preceding navigation has completed. */
@@ -320,7 +322,7 @@ export class VoiceSession {
           this.queue = [];
           this.send({ type: "say", id: item.id, text: searchQuery(item.cmd)
             ? "I couldn’t confirm the search, so I stopped."
-            : `I stopped: ${(note || "the action failed").slice(0, 180)}` });
+            : spokenFailure(note) });
         }
         void this.refreshFront();
       }
@@ -497,8 +499,9 @@ export class VoiceSession {
     if (!want) throw new Error("no app to work in");
     const t = this.target;
     if (t?.surface && t.app === want) {
-      if (await t.surface.alive()) return t.surface;
-      if (t.surface.kind === "browser") throw new Error("The original tab is no longer available.");
+      // The user means the page in front of them: a browser binding holds only while its tab is still the
+      // selected one. Switched tabs, a link that opened a new tab, a closed tab: bind the selected tab again.
+      if (t.surface instanceof BrowserSurface ? await t.surface.isSelected() : await t.surface.alive()) return t.surface;
     }
     const chromium = resolveBrowser(want);
     if (ISOLATED && chromium) {
@@ -615,4 +618,22 @@ function plainError(e: unknown): string {
 function searchField(fields: string[] = []): string | undefined {
   const matches = fields.filter(f => /^search(?: box| field)?$/i.test(f.trim()));
   return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** What the user hears when a command fails: plain words, one sentence. The precise reason stays in the
+ * request history for the brain ("I stopped: model_abstained" was read out verbatim). */
+const SPOKEN: Record<string, string> = {
+  model_abstained: "I couldn't find that on the screen, so I stopped.",
+  low_confidence: "I wasn't sure what to click, so I stopped.",
+  completion_uncertain: "I'm not sure that worked; have a look.",
+  no_progress: "That didn't change anything, so I stopped.",
+  step_budget: "That took too many steps, so I stopped.",
+  action_failed: "That click didn't go through.",
+};
+export function spokenFailure(note?: string): string {
+  const reason = /^([a-z_]+)(?::|$)/.exec(note ?? "")?.[1];
+  if (reason && SPOKEN[reason]) return SPOKEN[reason]!;
+  // A long driver message (a permission, a blocked browser): its first sentence.
+  const first = (note || "that didn't work").split(/(?<=[.!?])\s/)[0]!.replace(/^(needs_user|error):\s*/, "");
+  return first.length > 160 ? `${first.slice(0, 157)}...` : first;
 }

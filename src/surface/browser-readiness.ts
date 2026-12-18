@@ -46,6 +46,19 @@ export function clickViewChanged(before: BrowserSnapshot, after: BrowserSnapshot
     (before.outline !== after.outline && sameLines(withoutFocus(before.outline)) !== sameLines(withoutFocus(after.outline)));
 }
 
+/** Digits blanked: a counter, a clock or a video's elapsed time ticking on its own. */
+const noNumbers = (s = "") => s.replace(/\d+(?:[.,:]\d+)*/g, "#");
+
+/** clickViewChanged, ignoring changes that are only numbers. For waits that ask "has the page settled /
+ * did something new arrive" (a playing video's timer never settles); not for judging a click's effect,
+ * where a number can be the effect ("Cart 1"). */
+export function viewChangedApartFromNumbers(before: BrowserSnapshot, after: BrowserSnapshot): boolean {
+  if (!clickViewChanged(before, after)) return false;
+  if (before.page?.url !== after.page?.url) return true;
+  return noNumbers(before.page?.title) !== noNumbers(after.page?.title) ||
+    sameLines(noNumbers(withoutFocus(before.outline))) !== sameLines(noNumbers(withoutFocus(after.outline)));
+}
+
 /** Cua lists equally ranked nodes in a different order on each read of an unchanged page, so a
  * reorder alone is not a change (see `fingerprint` in loop/progress.ts). */
 const sameLines = (outline: string) => outline.split("\n").sort().join("\n");
