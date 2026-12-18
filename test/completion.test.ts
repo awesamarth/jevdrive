@@ -17,9 +17,12 @@ function modelChoice(choice: string, confidence: number, completion?: jev.Decisi
 }
 
 test("completion is independent of the action choice; a near-tie cannot end a run", () => {
-  const maybe = { verdict: "complete", probability: 0.51 };
+  const maybe = { verdict: "complete", probability: 0.45 };
   expect(decideNext(modelChoice(candidate.id, 0.95, maybe), 0.35)).toBe("act");
   expect(decideNext(modelChoice(HANDOFF, 0.95, maybe), 0.35)).toBe("completion_uncertain");
+  // Nothing left to press and a majority "complete": stop, unverified.
+  expect(decideNext(modelChoice(HANDOFF, 0.95, { verdict: "complete", probability: 0.68 }), 0.35)).toBe("model_complete");
+  expect(decideNext(modelChoice(candidate.id, 0.95, { verdict: "complete", probability: 0.68 }), 0.35)).toBe("act");
   expect(decideNext(modelChoice(candidate.id, 0.95, { verdict: "complete", probability: 0.96 }), 0.35)).toBe("completion_uncertain");
   expect(decideNext(modelChoice(HANDOFF, 0.95, { verdict: "complete", probability: 0.96 }), 0.35)).toBe("model_complete");
   expect(decideNext(modelChoice(HANDOFF, 0.95, { verdict: "incomplete", probability: 0.60 }), 0.35)).toBe("completion_uncertain");

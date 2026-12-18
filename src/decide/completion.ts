@@ -36,6 +36,13 @@ export function decideNext(input: {
   if (input.completion?.verdict === "complete" && input.completion.probability >= MIN_STOP_PROBABILITY) {
     return actionable ? "completion_uncertain" : "model_complete";
   }
+  // Nothing left to press, and "complete" is the majority verdict: both answers say stop. Reported as an
+  // unverified completion (the caller checks it), not as uncertainty: on Wikipedia's last hop Jev answered
+  // none_of_these at 1.0 with complete at 0.68–0.79, and the agent spent a turn re-judging a correct page.
+  if (!actionable && input.choice === HANDOFF && input.confidence >= minConfidence &&
+      input.completion?.verdict === "complete" && input.completion.probability > 0.5) {
+    return "model_complete";
+  }
   if (actionable) return "act";
   if (input.completion && !(input.completion.verdict === "incomplete" && input.completion.probability >= MIN_STOP_PROBABILITY)) {
     return "completion_uncertain";

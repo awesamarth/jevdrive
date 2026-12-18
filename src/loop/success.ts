@@ -11,9 +11,16 @@ export function normalizeSuccess(condition: SuccessCondition, browser: boolean):
   return { window_title_is: condition.window_title_is };
 }
 
+const BROWSER_SUFFIX = / [-–—] (Google Chrome|Chromium|Brave|Brave Browser|Microsoft Edge|Vivaldi|Opera)$/;
+
 export function successMatches(condition: SuccessCondition | undefined, obs: Observation): boolean {
   if (!condition) return false;
-  if ("window_title_is" in condition) return obs.title === condition.window_title_is;
+  if ("window_title_is" in condition) {
+    if (obs.title === condition.window_title_is) return true;
+    // A browser page's title as its window shows it: agents often add the browser's name ("X - Google Chrome").
+    return !!obs.url && !!obs.title && BROWSER_SUFFIX.test(condition.window_title_is) &&
+      condition.window_title_is.replace(BROWSER_SUFFIX, "") === obs.title;
+  }
   if (!obs.url) return false;
   try { return new URL(obs.url).href === condition.url_is; } catch { return false; }
 }
