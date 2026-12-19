@@ -786,19 +786,22 @@ export function spokenFailure(note?: string): string {
 
 /** A PNG scaled down to at most `width` pixels wide (macOS sips), and its size. */
 async function fitImage(png: Buffer, width: number): Promise<{ png: Buffer; width: number; height: number }> {
+  // JPEG: a quarter of the PNG's upload for the same clicks (Resolve ruler test: 157 vs 570 KB, same points
+  // within 3 px, no slower; Dec 19). Scaled to at most `width` pixels wide.
   const size0 = pngSize(png);
-  if (size0.width <= width) return { png, ...size0 };
   const { mkdtemp, readFile, writeFile, rm } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
   const dir = await mkdtemp(join(tmpdir(), "jevdrive-look-"));
   try {
-    const src = join(dir, "in.png"), out = join(dir, "out.png");
+    const src = join(dir, "in.png"), out = join(dir, "out.jpg");
     await writeFile(src, png);
-    await run("sips", ["--resampleWidth", String(width), src, "--out", out]).catch(() => undefined);
-    const fitted = await readFile(out).catch(() => png);
-    const size = (await run("sips", ["-g", "pixelWidth", "-g", "pixelHeight", out]).catch(() => ({ stdout: "" }))).stdout;
-    const w = Number(/pixelWidth: (\d+)/.exec(size)?.[1]), h = Number(/pixelHeight: (\d+)/.exec(size)?.[1]);
-    return w && h ? { png: fitted, width: w, height: h } : { png, ...size0 };
+    const resize = size0.width > width ? ["--resampleWidth", String(width)] : [];
+    await run("sips", ["-s", "format", "jpeg", "-s", "formatOptions", "80", ...resize, src, "--out", out]);
+    const fitted = await readFile(out);
+    const w = size0.width > width ? width : size0.width;
+    return { png: fitted, width: w, height: Math.round((size0.height * w) / size0.width) };
+  } catch {
+    return { png, ...size0 };
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

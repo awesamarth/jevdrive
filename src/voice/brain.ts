@@ -24,7 +24,12 @@ export interface BrainConfig {
   extra?: Record<string, unknown>;
 }
 
-/** A conversation turn. The last one is the user's. `images`: base64 PNGs (a screenshot the brain asked for). */
+/** PNG or JPEG, from the base64 data's first bytes. */
+function mimeOf(b64: string): "image/png" | "image/jpeg" {
+  return b64.startsWith("/9j/") ? "image/jpeg" : "image/png";
+}
+
+/** A conversation turn. The last one is the user's. `images`: base64 PNG or JPEG (a screenshot the brain asked for). */
 export interface Turn { role: "user" | "assistant"; text: string; images?: string[] }
 
 export interface Brain {
@@ -123,7 +128,7 @@ async function openai(c: BrainConfig, model: string, key: Key, system: string, i
       instructions: system,
       input: input.map((t) => ({ role: t.role, content: [
         { type: t.role === "user" ? "input_text" : "output_text", text: t.text },
-        ...(t.role === "user" ? (t.images ?? []).map((b64) => ({ type: "input_image", image_url: `data:image/png;base64,${b64}` })) : []),
+        ...(t.role === "user" ? (t.images ?? []).map((b64) => ({ type: "input_image", image_url: `data:${mimeOf(b64)};base64,${b64}` })) : []),
       ] })),
       stream: true,
       store: false,
@@ -154,7 +159,7 @@ async function compatible(c: BrainConfig, model: string, key: Key, system: strin
       messages: [{ role: "system", content: system }, ...input.map((t) => ({
         role: t.role,
         content: t.images?.length && t.role === "user"
-          ? [{ type: "text", text: t.text }, ...t.images.map((b64) => ({ type: "image_url", image_url: { url: `data:image/png;base64,${b64}` } }))]
+          ? [{ type: "text", text: t.text }, ...t.images.map((b64) => ({ type: "image_url", image_url: { url: `data:${mimeOf(b64)};base64,${b64}` } }))]
           : t.text,
       }))],
       ...(c.effort ? { reasoning: { effort: c.effort } } : {}),
@@ -182,7 +187,7 @@ async function anthropic(c: BrainConfig, model: string, key: Key, system: string
       messages: input.map((t) => ({
         role: t.role,
         content: t.images?.length && t.role === "user"
-          ? [...t.images.map((b64) => ({ type: "image", source: { type: "base64", media_type: "image/png", data: b64 } })), { type: "text", text: t.text }]
+          ? [...t.images.map((b64) => ({ type: "image", source: { type: "base64", media_type: mimeOf(b64), data: b64 } })), { type: "text", text: t.text }]
           : t.text,
       })),
     }),
