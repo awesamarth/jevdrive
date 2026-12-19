@@ -17,19 +17,22 @@ import { CHROMIUM_BROWSERS, resolveBrowser } from "../surface/browsers";
 import type { Surface } from "../surface/types";
 import { makeBrain, type Brain, type Turn } from "./brain";
 import pkg from "../../package.json";
-import { searchQuery, searchTask, systemPrompt, Utterance, type Command } from "./planner";
+import { parseLine, searchQuery, searchTask, systemPrompt, Utterance, type Command } from "./planner";
 import { appAliases, appAt, clause, literalSearch, namedControl, quickCommand, searchResult, words } from "./reflex";
 
 const run = promisify(execFile);
 
 /** Testing: browser work goes to a fresh Cua-launched Chrome profile instead of the user's own browser. */
 const ISOLATED = process.env.JEVDRIVE_VOICE_BROWSER === "isolated";
+/** Screenshots the brain may ask for per request, and the width they are scaled to (pixels). */
+const MAX_LOOKS = 8;
+const LOOK_WIDTH = 1280;
 
 export type VoiceEvent = Record<string, unknown> & { type: string };
 
 interface App { name: string; bundle_id?: string; pid?: number; running?: boolean; active?: boolean }
 
-interface Entry { said: string; navigation?: string; commands: { cmd: Command; status: string; note?: string }[] }
+interface Entry { said: string; navigation?: string; commands: { cmd: Command; status: string; note?: string }[]; looks?: number }
 
 export class VoiceSession {
   private brain: Brain;
@@ -146,6 +149,41 @@ export class VoiceSession {
     }
     // No click reflex: plans run at each pause now, and a reflex press plus the plan's own click would press
     // twice (it also pressed YouTube's "You" on "why are you ...").
+  }
+
+  /** The screenshot the brain last looked at, and how its pixels map to the window's (it may be scaled down). */
+  private shot?: { pid: number; windowId: number; captureId: string; scale: number; at: number };
+
+  /** `look`: a screenshot of the window work happens in goes to the brain with the request so far; the
+   * commands it writes then run (a look can ask for another look, up to MAX_LOOKS per request). */
+  private async lookAndPlan(why: string | undefined, request?: Entry): Promise<string | undefined> {
+    if (!request) return "FAILED:nothing to look for";
+    if ((request.looks = (request.looks ?? 0) + 1) > MAX_LOOKS) return "FAILED:looked enough times for this request; tell the user what you see";
+    const surface = await this.surfaceFor().catch(() => undefined);
+    const win = surface?.ref() ?? (this.front ? { pid: this.front.pid, window_id: this.front.windowId } : undefined);
+    if (!win) return "FAILED:no window to look at";
+    const { json, images } = await cua.callWithImages<{ capture_id?: string; screenshot_width?: number; screenshot_height?: number }>("get_window_state", {
+      pid: win.pid, window_id: win.window_id, include_screenshot: true, include_accessibility_tree: false,
+    });
+    const img = images[0];
+    if (!img?.dataBase64 || !json.capture_id) return "FAILED:could not capture the window";
+    const fitted = await fitImage(Buffer.from(img.dataBase64, "base64"), LOOK_WIDTH);
+    this.shot = { pid: win.pid, windowId: win.window_id, captureId: String(json.capture_id), scale: Number(json.screenshot_width) / fitted.width, at: Date.now() };
+    const done = request.commands.filter((c) => c.status !== "queued").map((c) => `${JSON.stringify(c.cmd)} [${c.status}${c.note ? `: ${c.note.slice(0, 120)}` : ""}]`);
+    const text = [
+      await this.context(),
+      `The user said: ${JSON.stringify(request.said)}`,
+      done.length ? `Done so far for it:\n${done.join("\n")}` : "",
+      `You looked at the screen${why ? ` (${why})` : ""}. Attached: the window, ${fitted.width}×${fitted.height} pixels, top-left origin; click_at and drag use these pixels.`,
+      "Write the next commands for the user's request (look again after acting if you need to check). Nothing left to do: write nothing.",
+    ].filter(Boolean).join("\n");
+    let out = "";
+    await this.brain.stream(this.system, [...this.turns(), { role: "user", text, images: [fitted.png.toString("base64")] }], (d) => { out += d; });
+    for (const line of out.split("\n")) {
+      const p = parseLine(line);
+      if (p && !p.draft) this.issue(p.cmd, request);
+    }
+    return undefined;
   }
 
   /** A browser command said on its own (reflex.ts quickCommand), with a browser in front or being worked in. */
@@ -313,7 +351,7 @@ export class VoiceSession {
         let ok = true;
         let note: string | undefined;
         try {
-          note = await this.execute(item.cmd, item.id);
+          note = await this.execute(item.cmd, item.id, item.request);
         } catch (e) {
           ok = false;
           note = plainError(e);
@@ -351,7 +389,7 @@ export class VoiceSession {
   }
 
   /** Runs one command. Returns a short note for the brain; a note starting "FAILED:" marks a failure. */
-  private async execute(cmd: Command, id: number): Promise<string | undefined> {
+  private async execute(cmd: Command, id: number, request?: Entry): Promise<string | undefined> {
     // Cua silently recreates idle sessions with default cursor settings under the same label.
     // Clicky supplies the visible action cursor. Reassert this session's setting before input.
     if (cmd.op === "task" || cmd.op === "keys" || cmd.op === "url") {
@@ -435,14 +473,45 @@ export class VoiceSession {
         if (!pid) return "FAILED:no app to send keys to";
         const keys = cmd.keys.toLowerCase().split("+").map((k) => k.trim()).filter(Boolean)
           .map((k) => ({ command: "cmd", "⌘": "cmd", control: "ctrl", option: "alt", opt: "alt", return: "enter", esc: "escape" } as Record<string, string>)[k] ?? k);
-        // A plain key (a letter, a digit, space) in a browser types into whatever has focus: after a tab
-        // opens that is the address bar ("k" to pause YouTube landed there). Never send one.
+        // A key that types (a letter, a digit, space, delete) goes to whatever has keyboard focus: in a text
+        // field it becomes text ("k" to pause YouTube landed in the address bar after a tab opened). Typing
+        // is a task with inputs; `keys` is for shortcuts. So a typing key is sent only when no text field has
+        // focus (Cua's focused_role). Without that answer (an older Cua), never in a browser.
         const modified = keys.some((k) => ["cmd", "ctrl", "alt"].includes(k));
-        if (!modified && this.target?.surface?.kind === "browser" && !["escape", "tab", "enter", "up", "down", "left", "right", "pageup", "pagedown", "home", "end"].includes(keys[0]!)) {
-          return `FAILED:not sent: a plain key in a browser types into the focused field; click the control instead`;
+        const types = !modified && (keys[0]!.length === 1 || ["space", "delete", "backspace", "forwarddelete"].includes(keys[0]!));
+        if (types) {
+          const win = this.target?.surface?.ref();
+          const state = win ? await cua.call<{ focused_role?: string }>("get_window_state", {
+            pid: win.pid, window_id: win.window_id, include_screenshot: false, max_elements: 1,
+          }).catch(() => undefined) : undefined;
+          const role = state?.focused_role;
+          if (role ? /^AX(TextField|TextArea|ComboBox|SearchField)$/.test(role) : this.target?.surface?.kind === "browser") {
+            return `FAILED:not sent: a text field has the keyboard focus, so "${cmd.keys}" would be typed into it; click the control instead`;
+          }
         }
         if (keys.length > 1) await cua.call("hotkey", { pid, keys, post_action_wait: "none" });
         else await cua.call("press_key", { pid, key: keys[0], post_action_wait: "none" });
+        return undefined;
+      }
+      case "look": return this.lookAndPlan(cmd.why, request);
+      case "click_at":
+      case "drag": {
+        const shot = this.shot;
+        if (!shot || Date.now() - shot.at > 60_000) return "FAILED:look at the screen first (look), then use its coordinates";
+        if (this.target?.surface?.kind === "browser") return "FAILED:click_at and drag work in Mac apps; in a browser use click or task";
+        const at = (x: number, y: number) => [Math.round(x * shot.scale), Math.round(y * shot.scale)] as const;
+        if (cmd.op === "click_at") {
+          const [x, y] = at(cmd.x, cmd.y);
+          await cua.call("click", { pid: shot.pid, window_id: shot.windowId, x, y, capture_id: shot.captureId, post_action_wait: "none" });
+          this.send({ type: "point", id, label: `${cmd.x},${cmd.y}`, kind: "click" });
+          return undefined;
+        }
+        const [fx, fy] = at(cmd.from[0], cmd.from[1]);
+        const [tx, ty] = at(cmd.to[0], cmd.to[1]);
+        const r = await cua.call<{ summary?: string; status?: string; effect?: string }>("drag", {
+          pid: shot.pid, window_id: shot.windowId, from_x: fx, from_y: fy, to_x: tx, to_y: ty,
+        });
+        if (r.status && r.status !== "ok") return `FAILED:the drag didn't go through (${r.status})`;
         return undefined;
       }
       case "ask": {
@@ -672,4 +741,29 @@ export function spokenFailure(note?: string): string {
   // A long driver message (a permission, a blocked browser): its first sentence.
   const first = (note || "that didn't work").split(/(?<=[.!?])\s/)[0]!.replace(/^(needs_user|error):\s*/, "");
   return first.length > 160 ? `${first.slice(0, 157)}...` : first;
+}
+
+/** A PNG scaled down to at most `width` pixels wide (macOS sips), and its size. */
+async function fitImage(png: Buffer, width: number): Promise<{ png: Buffer; width: number; height: number }> {
+  const size0 = pngSize(png);
+  if (size0.width <= width) return { png, ...size0 };
+  const { mkdtemp, readFile, writeFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const dir = await mkdtemp(join(tmpdir(), "jevdrive-look-"));
+  try {
+    const src = join(dir, "in.png"), out = join(dir, "out.png");
+    await writeFile(src, png);
+    await run("sips", ["--resampleWidth", String(width), src, "--out", out]).catch(() => undefined);
+    const fitted = await readFile(out).catch(() => png);
+    const size = (await run("sips", ["-g", "pixelWidth", "-g", "pixelHeight", out]).catch(() => ({ stdout: "" }))).stdout;
+    const w = Number(/pixelWidth: (\d+)/.exec(size)?.[1]), h = Number(/pixelHeight: (\d+)/.exec(size)?.[1]);
+    return w && h ? { png: fitted, width: w, height: h } : { png, ...size0 };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+/** Width and height from a PNG's IHDR. */
+function pngSize(png: Buffer): { width: number; height: number } {
+  return { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
 }

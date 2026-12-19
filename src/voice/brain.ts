@@ -24,8 +24,8 @@ export interface BrainConfig {
   extra?: Record<string, unknown>;
 }
 
-/** A conversation turn. The last one is the user's. */
-export interface Turn { role: "user" | "assistant"; text: string }
+/** A conversation turn. The last one is the user's. `images`: base64 PNGs (a screenshot the brain asked for). */
+export interface Turn { role: "user" | "assistant"; text: string; images?: string[] }
 
 export interface Brain {
   readonly label: string;
@@ -121,7 +121,10 @@ async function openai(c: BrainConfig, model: string, key: Key, system: string, i
     body: JSON.stringify({
       model,
       instructions: system,
-      input: input.map((t) => ({ role: t.role, content: [{ type: t.role === "user" ? "input_text" : "output_text", text: t.text }] })),
+      input: input.map((t) => ({ role: t.role, content: [
+        { type: t.role === "user" ? "input_text" : "output_text", text: t.text },
+        ...(t.role === "user" ? (t.images ?? []).map((b64) => ({ type: "input_image", image_url: `data:image/png;base64,${b64}` })) : []),
+      ] })),
       stream: true,
       store: false,
       reasoning: { effort: c.effort ?? "low" },
@@ -148,7 +151,12 @@ async function compatible(c: BrainConfig, model: string, key: Key, system: strin
     headers: { ...(k ? { authorization: `Bearer ${k}` } : {}), "content-type": "application/json" },
     body: JSON.stringify({
       model, stream: true, temperature: 0,
-      messages: [{ role: "system", content: system }, ...input.map((t) => ({ role: t.role, content: t.text }))],
+      messages: [{ role: "system", content: system }, ...input.map((t) => ({
+        role: t.role,
+        content: t.images?.length && t.role === "user"
+          ? [{ type: "text", text: t.text }, ...t.images.map((b64) => ({ type: "image_url", image_url: { url: `data:image/png;base64,${b64}` } }))]
+          : t.text,
+      }))],
       ...(c.effort ? { reasoning: { effort: c.effort } } : {}),
       ...c.extra,
     }),
@@ -171,7 +179,12 @@ async function anthropic(c: BrainConfig, model: string, key: Key, system: string
     body: JSON.stringify({
       model, max_tokens: 1024, stream: true, temperature: 0,
       system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }],
-      messages: input.map((t) => ({ role: t.role, content: t.text })),
+      messages: input.map((t) => ({
+        role: t.role,
+        content: t.images?.length && t.role === "user"
+          ? [...t.images.map((b64) => ({ type: "image", source: { type: "base64", media_type: "image/png", data: b64 } })), { type: "text", text: t.text }]
+          : t.text,
+      })),
     }),
   });
   await sse(res, (data) => {

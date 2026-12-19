@@ -6,6 +6,9 @@ export type Command =
   | { op: "url"; url: string; browser?: string; tab?: "new" | "current" }
   | { op: "task"; goal: string; app?: string; inputs?: { text: string; field?: string; submit?: boolean }[]; reflex?: boolean; once?: boolean }
   | { op: "keys"; keys: string }
+  | { op: "look"; why?: string }
+  | { op: "click_at"; x: number; y: number }
+  | { op: "drag"; from: [number, number]; to: [number, number] }
   | { op: "say"; text: string }
   | { op: "ask"; question: string }
   | { op: "stop" };
@@ -49,6 +52,9 @@ Reply with commands, one JSON object per line, nothing else:
 {"op":"click","target":"<what to click, as the user said it>"}  one click on something in the current window ("click the second video", "open the first email", "go to my profile"): one press, then stop. Use task only for goals that take several steps.
 {"op":"keys","keys":"cmd+t"}  a key or shortcut in the current app. In a browser: back cmd+[, forward cmd+], reload cmd+r, new tab cmd+t, close tab cmd+w, next tab ctrl+tab, previous tab ctrl+shift+tab, close a popup or menu escape. Only shortcuts with cmd/ctrl/alt, and escape: never a plain letter, digit or space in a browser (it types into whatever has focus, often the address bar). Play or pause a video: click its Pause/Play button.
 {"op":"ask","question":"..."}  a question about the screen, answered from the window's text once earlier commands finish
+{"op":"look","why":"..."}  see the front window yourself (a screenshot, once earlier commands finish) when the decision depends on what it looks like: a timeline or waveform, a canvas, an image, where something is. You then get the screenshot and write the next commands; look again to check a result.
+{"op":"click_at","x":0,"y":0}  click a point in the screenshot you last looked at (Mac apps; in a browser use click or task)
+{"op":"drag","from":[0,0],"to":[0,0]}  press at one point of that screenshot, drag to another, release (Mac apps: move a clip, a slider, a playhead, a handle)
 {"op":"say","text":"..."}  a short reply, only when the user asked you something, or when they must know something failed. Never to acknowledge commands, never an apology, never internal details (drivers, verification, tool results, tab handling, how you work inside).
 {"op":"stop"}  stop running and queued work (stop, cancel, or a correction: "no, in Brave"), then the corrected commands
 {"op":"draft","cmd":{...}}  the last instruction, if it isn't finished yet (not run; you'll see its words again with what follows)
@@ -59,6 +65,7 @@ Rules:
 - Never redo or re-answer what this request already did, and never act on words you already acted on. Nothing new to do: write nothing.
 - Fewest commands: "open chrome, go to youtube, search cats" = app, url, search. A site is a url, not a task.
 - Do only what was asked; nothing that sends, posts, buys, deletes or pays unless clearly asked.
+- In a Mac app, an app command (blade, render, import, new timeline) is a task naming the command: it is found in the app's own menus. Write keys only for keys the user named or ones you are sure of; never guess an app's shortcut.
 - Speech recognition mishears: map names to the closest app ("google crow" = Google Chrome).
 - "this", "it", "the video", "the page" mean what is in the front window. In a browser, a page or section name (settings, messages, notifications, profile, inbox) means that site's page: a task in the browser, not a Mac app, unless the user says the app.
 - An instruction whose words could still change where it goes ("go to settings" before "...YouTube settings") is not finished: draft it until the user moves on or pauses.
@@ -68,7 +75,8 @@ Apps: ${e.apps.join(", ")}
 Browsers the UI agent can work inside: ${e.browsers.join(", ") || "none running"}`;
 }
 
-const OPS = new Set(["app", "url", "task", "keys", "say", "ask", "stop"]);
+const OPS = new Set(["app", "url", "task", "keys", "say", "ask", "stop", "look", "click_at", "drag"]);
+const point = (p: unknown): p is [number, number] => Array.isArray(p) && p.length === 2 && p.every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0);
 /** One press on what the user named: a task that takes one step and stops. */
 const clickTask = (target: string): Extract<Command, { op: "task" }> => ({ op: "task", goal: `Click ${target}`, once: true });
 
@@ -93,6 +101,9 @@ export function parseLine(line: string): { cmd: Command; draft: boolean } | unde
     if (!c.inputs.length) delete c.inputs;
   }
   if (c.op === "keys" && typeof c.keys !== "string") return undefined;
+  if (c.op === "click_at" && !point([c.x, c.y])) return undefined;
+  if (c.op === "drag" && (!point(c.from) || !point(c.to))) return undefined;
+  if (c.op === "look" && c.why !== undefined && typeof c.why !== "string") return undefined;
   if (c.op === "say" && typeof c.text !== "string") return undefined;
   if (c.op === "ask" && typeof c.question !== "string") return undefined;
   return { cmd: c as Command, draft };
