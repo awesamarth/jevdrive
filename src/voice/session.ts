@@ -507,16 +507,19 @@ export class VoiceSession {
         if (!shot || Date.now() - shot.at > 60_000) return "FAILED:look at the screen first (look), then use its coordinates";
         if (this.target?.surface?.kind === "browser") return "FAILED:click_at and drag work in Mac apps; in a browser use click or task";
         const at = (x: number, y: number) => [Math.round(x * shot.scale), Math.round(y * shot.scale)] as const;
+        // The user is watching the app: a real pointer there (Resolve took no background drag from its media
+        // pool to its timeline; Dec 19). An app behind others keeps background input.
+        const fg = (await cua.isFrontmost(shot.pid)) ? { delivery_mode: "foreground" } : {};
         if (cmd.op === "click_at") {
           const [x, y] = at(cmd.x, cmd.y);
-          await cua.call("click", { pid: shot.pid, window_id: shot.windowId, x, y, capture_id: shot.captureId, post_action_wait: "none" });
+          await cua.call("click", { pid: shot.pid, window_id: shot.windowId, x, y, capture_id: shot.captureId, post_action_wait: "none", ...fg });
           this.send({ type: "point", id, label: `${cmd.x},${cmd.y}`, kind: "click" });
           return undefined;
         }
         const [fx, fy] = at(cmd.from[0], cmd.from[1]);
         const [tx, ty] = at(cmd.to[0], cmd.to[1]);
         try {
-          await cua.call("drag", { pid: shot.pid, window_id: shot.windowId, from_x: fx, from_y: fy, to_x: tx, to_y: ty });
+          await cua.call("drag", { pid: shot.pid, window_id: shot.windowId, from_x: fx, from_y: fy, to_x: tx, to_y: ty, ...fg });
         } catch (e) {
           const message = e instanceof Error ? e.message : String(e);
           if (!/background_unavailable/.test(message)) throw e;
@@ -572,7 +575,10 @@ export class VoiceSession {
         // One click is a single irreversible press with no later step to correct it: only when Jev is fairly
         // sure (it pressed T3 Code's "Update this app" at 0.38 for "click Skip on the software update popup").
         const options = cmd.reflex ? { maxSteps: 1, minConfidence: 0.8 } : cmd.once ? { maxSteps: 1, minConfidence: 0.6 } : { maxSteps: 15 };
-        const r = await startRun({ goal: cmd.goal, app: surface.appName, inputs: cmd.inputs, options }, { surface, hooks })
+        // Names come through speech recognition ("AFTERIMAGE" was heard as "author image" every time; Jev then
+        // picked another file). Jev is told, so it matches a name on screen that sounds like it.
+        const goal = `${cmd.goal} (The user spoke this; names in it may be misheard: match them by how they sound.)`;
+        const r = await startRun({ goal, app: surface.appName, inputs: cmd.inputs, options }, { surface, hooks })
           .then(summarize);
         if (cmd.reflex) return r.steps_taken.length ? "acted" : "nothing";
         // One click: pressing it is the whole job (it never wanders on to the next video).
@@ -582,8 +588,9 @@ export class VoiceSession {
         const outcome = r.status === "done" || r.status === "unverified" ? "finished" : `${r.status}${r.reason ? ` (${r.reason})` : ""}${r.error ? `: ${r.error}` : ""}`;
         this.lastResult = `task ${JSON.stringify(cmd.goal)}: ${outcome}. ` +
           `Screen now: ${(r.final_view ?? []).slice(0, 12).join(" | ").slice(0, 1200)}`;
-        // Attended: the user sees the result. Jev unsure whether to stop after progress is not a failure.
-        if (r.status === "done" || r.status === "unverified" || (r.reason === "completion_uncertain" && r.steps_taken.length > 0)) return undefined;
+        // Jev unsure whether the goal was reached is said as such, never as done (Resolve: one press that did
+        // nothing, then "done" with no project created; Dec 19). Later commands of the plan wait for the user.
+        if (r.status === "done" || r.status === "unverified") return undefined;
         if (r.status === "stopped") return "stopped";
         return `FAILED:${r.reason ?? r.status}${r.error ? `: ${plainError(r.error)}` : ""}`;
       }

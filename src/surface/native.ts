@@ -6,6 +6,8 @@ import type { ActOutcome, Frame, Observation, Surface, SurfaceRef, VisionShot } 
 
 /** How long a click whose effect is not visible yet is re-read for (Cua's own post-action wait). */
 const SETTLE_MS = 300;
+/** A window this much uncovered by any element offers "look at the window" (see uncovered()). */
+const UNREAD_SHARE = 0.5;
 /** How long a closed window's replacement may take to appear (a project opening after its dialog closes). */
 const REPLACEMENT_WAIT_MS = 4000;
 
@@ -55,6 +57,13 @@ export class NativeSurface implements Surface {
   static async open(app: string, windowTitle?: string): Promise<NativeSurface> {
     const s = new NativeSurface(app, await cua.openApp(app, windowTitle));
     await s.followWindow();
+    // Start in the window the app has focused when that is another one on screen (a dialog left open, such as
+    // Resolve's Project Manager): the main window behind it is not what the user faces, and its button for
+    // that dialog is a toggle that closes it.
+    if (!windowTitle) {
+      s.toObs(await cua.observe(s.win));
+      if (s.focusedWindow !== undefined && s.focusedWindow !== s.win.window_id) await s.followWindow(0, false, true);
+    }
     return s;
   }
 
@@ -87,6 +96,7 @@ export class NativeSurface implements Surface {
     const frames = new Map((state.elements ?? []).map((e) => [e.element_index, e.frame] as const));
     this.frames = new Map([...frames].filter((e): e is [number, Frame] => !!e[1]));
     const all = parseTree(text);
+    this.winFrame = all[0]?.role === "AXWindow" ? this.frames.get(all[0].index) : undefined;
     const hidden = frames.size ? offscreenListRows(all, frames) : new Set<number>();
     if (hidden.size) text = dropRows(text, hidden);
     // Selection is not in the tree text: mark selected rows and items (a selected file is what Edit > Copy
@@ -107,6 +117,10 @@ export class NativeSurface implements Surface {
       text = text.replace(new RegExp(`^(\\s*- \\[${l.index}\\] [^\\n]*)$`, "m"),
         `$1 (shows items on screen that are not in this text, nor which of them is selected: "look in the ${l.label}" shows them)`);
     }
+    const unseen = this.uncovered(rows);
+    if (unseen >= UNREAD_SHARE) {
+      text += `\n\nAbout ${Math.round(unseen * 100)}% of this window shows things that are not in this text (clips, a timeline, a canvas, pictures or messages may be there). "look at the window" shows it.`;
+    }
     const menu = this.menu;
     this.windowText = text;
     return (this.last = {
@@ -115,18 +129,41 @@ export class NativeSurface implements Surface {
       title: state.window_title ?? "",
       candidates: menu
         ? menu.items.map((item) => ({ id: `menu:${menu.title} > ${item}`, label: item, role: "menuitem", kind: "menu" as const, index: -1, path: [menu.title, item] }))
-        : [...buildCandidates(rows), ...this.scrollOptions(rows), ...this.lookOptions(rows)],
+        : [...buildCandidates(rows), ...this.scrollOptions(rows), ...this.lookOptions(rows, unseen >= UNREAD_SHARE)],
       fields: editableFields(rows),
     });
   }
 
   /** A list that shows items the tree doesn't have: pick one from a screenshot instead. */
-  private lookOptions(rows: Row[]): Candidate[] {
-    return unreadableLists(rows, (i) => { const f = this.frames.get(i); return f ? { w: f.w, h: f.h } : undefined; }).map((l) => ({
+  private lookOptions(rows: Row[], window: boolean): Candidate[] {
+    const whole: Candidate[] = window ? [{
+      id: "look@window", label: "look at the window", role: "look", kind: "look", index: -1,
+      description: "Much of the window shows things that can't be read as text here. Choose this to see the window and " +
+        "pick from a screenshot when what the goal needs is not among the other options.",
+    }] : [];
+    return [...whole, ...unreadableLists(rows, (i) => { const f = this.frames.get(i); return f ? { w: f.w, h: f.h } : undefined; }).map((l) => ({
       id: `look@${l.label}`, label: `look in the ${l.label}`, role: "look", kind: "look" as const, index: l.index,
       description: `The ${JSON.stringify(l.label)} shows items on screen that can't be read as text here (files, clips). ` +
         "Choose this to see it and pick from a screenshot when what the goal needs may be in it.",
-    }));
+    }))];
+  }
+
+  /**
+   * The share of the window (below its title bar) that no element covers: content drawn without accessibility
+   * (DaVinci Resolve's media pool, viewer and timeline: 96%; Finder 1%, System Settings 21%; Dec 19).
+   */
+  private uncovered(rows: Row[]): number {
+    const win = rows[0]?.role === "AXWindow" ? this.frames.get(rows[0].index) : undefined;
+    if (!win || win.w < 200 || win.h < 150) return 0;
+    const SKIP = new Set(["AXWindow", "AXGroup", "AXSplitGroup", "AXLayoutArea", "AXUnknown", "AXMenuBar", "AXMenuBarItem", "AXMenu", "AXMenuItem"]);
+    const boxes = rows.filter((r) => !SKIP.has(r.role)).map((r) => this.frames.get(r.index)).filter((f): f is Frame => !!f);
+    const G = 20, top = 28;
+    let open = 0;
+    for (let i = 0; i < G; i++) for (let j = 0; j < G; j++) {
+      const x = win.x + ((i + 0.5) * win.w) / G, y = win.y + top + ((j + 0.5) * (win.h - top)) / G;
+      if (!boxes.some((f) => x >= f.x && x <= f.x + f.w && y >= f.y && y <= f.y + f.h)) open++;
+    }
+    return open / (G * G);
   }
 
   /** Scroll each list of the window (Cua lists only the items on screen, plus a few). */
@@ -278,8 +315,39 @@ export class NativeSurface implements Surface {
     const read = this.toObs(act.state);
     const followed = await this.followWindow();
     if (followed) return { ok: true, message: act.steps[0]?.message, obs: followed };
-    return { ok: true, message: act.steps[0]?.message, obs: await this.settle(before, read) };
+    const after = await this.settle(before, read);
+    if (c.kind === "click" && before !== undefined && unindexed(after.text) === unindexed(before)) {
+      const pointer = await this.pointerClick(c.index);
+      if (pointer) return { ok: true, message: "the accessibility press did nothing visible, so it was clicked with the pointer", obs: pointer };
+    }
+    return { ok: true, message: act.steps[0]?.message, obs: after };
   }
+
+  /**
+   * Some controls ignore an accessibility press (DaVinci Resolve's page bar: "Project Manager" did nothing
+   * pressed, opened its window clicked; Dec 19). With the user watching the app (voice, app in front), a
+   * press that changed nothing is followed by one real click at the control's center.
+   */
+  private async pointerClick(index: number): Promise<Observation | undefined> {
+    const frame = this.frames.get(index);
+    if (!this.foreground || !frame || !this.winFrame || !(await cua.isFrontmost(this.win.pid))) return undefined;
+    const before = this.last?.text;
+    try {
+      const shot = await cua.call<any>("get_window_state", { pid: this.win.pid, window_id: this.win.window_id, include_screenshot: true, include_accessibility_tree: false });
+      const scale = Number(shot.screenshot_width) / this.winFrame.w;
+      if (!shot.capture_id || !(scale > 0)) return undefined;
+      const x = Math.round((frame.x + frame.w / 2 - this.winFrame.x) * scale), y = Math.round((frame.y + frame.h / 2 - this.winFrame.y) * scale);
+      await cua.call("click", { pid: this.win.pid, window_id: this.win.window_id, x, y, capture_id: shot.capture_id, delivery_mode: "foreground", post_action_wait: "none" });
+    } catch (e) {
+      if (e instanceof cua.NeedsUserError) throw e;
+      return undefined;
+    }
+    const read = await this.observe();
+    return (await this.followWindow()) ?? await this.settle(before, read);
+  }
+
+  /** The window's own frame at the latest read (screen points). */
+  private winFrame?: Frame;
 
   /** The app's focused window at the latest read (Cua's focused_window_id). */
   private focusedWindow?: number;
@@ -292,17 +360,20 @@ export class NativeSurface implements Surface {
    * "Create New Project" panel), or closed the one being worked in: work continues in the window the user
    * now faces. Without this the run kept reading the old window, saw nothing change, and stopped (Dec 19).
    */
-  private async followWindow(waitMs = 0, emptied = false): Promise<Observation | undefined> {
+  private async followWindow(waitMs = 0, emptied = false, toFocused = false): Promise<Observation | undefined> {
     // The latest read says which window the app has focused: still this one, nothing to look for (no window
     // list per action). Unknown (an older Cua) or another window: check the list.
-    if (!waitMs && !emptied && this.focusedWindow === this.win.window_id) return undefined;
+    if (!waitMs && !emptied && !toFocused && this.focusedWindow === this.win.window_id) return undefined;
     const started = performance.now();
     let windows: any[], current: any, front: any;
     const seen = this.known;
     for (;;) {
       ({ windows } = await cua.call<{ windows: any[] }>("list_windows", { pid: this.win.pid }).catch(() => ({ windows: [] as any[] })));
       current = windows.find((w) => w.window_id === this.win.window_id);
-      front = cua.pickWindow(windows.filter((w) => !(emptied && w.window_id === this.win.window_id)));
+      // The app's focused window when it is on screen (Resolve's Project Manager sits at layer 4, which the
+      // ordinary-window pick skips); else the best ordinary window.
+      const focused = windows.find((w) => w.window_id === this.focusedWindow && w.is_on_screen && !(emptied && w.window_id === this.win.window_id));
+      front = focused ?? cua.pickWindow(windows.filter((w) => !(emptied && w.window_id === this.win.window_id)));
       // Only a window that is gone waits for its replacement.
       const gone = emptied || !current || !current.is_on_screen;
       if (!gone || (front && front.is_on_screen && front.window_id !== this.win.window_id) || performance.now() - started >= waitMs) break;
@@ -311,11 +382,11 @@ export class NativeSurface implements Surface {
     if (!windows.length) return undefined;
     // On screen, not merely existing: Resolve keeps its dialogs as hidden windows and shows them again.
     this.known = new Set(windows.filter((w) => w.is_on_screen).map((w) => w.window_id));
-    if (!seen.size && !waitMs) return undefined;
+    if (!seen.size && !waitMs && !toFocused) return undefined;
     if (!front || front.window_id === this.win.window_id || !front.is_on_screen) return undefined;
     const opened = !seen.has(front.window_id);
     const left = emptied || !current || !current.is_on_screen;
-    if (!opened && !left) return undefined;
+    if (!opened && !left && !(toFocused && front.window_id === this.focusedWindow)) return undefined;
     this.win = { pid: front.pid, window_id: front.window_id, app_name: front.app_name ?? this.win.app_name, title: front.title };
     this.menu = undefined;
     return this.toObs(await cua.observe(this.win));
