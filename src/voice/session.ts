@@ -32,7 +32,7 @@ export type VoiceEvent = Record<string, unknown> & { type: string };
 
 interface App { name: string; bundle_id?: string; pid?: number; running?: boolean; active?: boolean }
 
-interface Entry { said: string; navigation?: string; commands: { cmd: Command; status: string; note?: string }[]; looks?: number }
+interface Entry { said: string; navigation?: string; commands: { cmd: Command; status: string; note?: string }[]; looks?: number; handedOver?: boolean }
 
 export class VoiceSession {
   private brain: Brain;
@@ -599,6 +599,14 @@ export class VoiceSession {
           return undefined;
         }
         if (r.status === "stopped") return "stopped";
+        // In a Mac app, a task that found nothing to press goes to the brain once, with a screenshot: it
+        // judges pictures better than Jev's screenshot step (Resolve's first clip: only in the overview strip,
+        // Jev 0.31; Dec 19). Then the brain plans the clicks itself.
+        if ((r.reason === "model_abstained" || r.reason === "low_confidence") && surface.kind === "native" && request && !request.handedOver) {
+          request.handedOver = true;
+          this.issue({ op: "look", why: `a task couldn't find what to press for "${cmd.goal}"; find it yourself and use click_at, drag or a more specific task` }, request);
+          return "the task couldn't find what to press; looking to find it";
+        }
         return `FAILED:${r.reason ?? r.status}${r.error ? `: ${plainError(r.error)}` : ""}`;
       }
     }
