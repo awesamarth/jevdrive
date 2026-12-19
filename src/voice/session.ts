@@ -405,6 +405,13 @@ export class VoiceSession {
         const app = this.appNamed(cmd.name);
         if (!app) return `FAILED:there is no app called ${JSON.stringify(cmd.name)} on this Mac`;
         if (ISOLATED && resolveBrowser(app.name)) { this.target = { app: app.name }; return "(test mode: the isolated browser stands in)"; }
+        // Already in front ("in Resolve, ..." with Resolve open): nothing to do. `open -a` plus the window
+        // wait cost up to 3 s on DaVinci Resolve for no effect.
+        await this.refreshFront();
+        if (this.front && this.front.app === app.name) {
+          if (this.target?.app !== app.name) this.target = { app: app.name };
+          return undefined;
+        }
         await run("open", ["-a", app.name]);
         this.target = { app: app.name };
         // `open` returns before a just-launched app has its window. Wait for it (bounded), so whatever
@@ -508,10 +515,17 @@ export class VoiceSession {
         }
         const [fx, fy] = at(cmd.from[0], cmd.from[1]);
         const [tx, ty] = at(cmd.to[0], cmd.to[1]);
-        const r = await cua.call<{ summary?: string; status?: string; effect?: string }>("drag", {
-          pid: shot.pid, window_id: shot.windowId, from_x: fx, from_y: fy, to_x: tx, to_y: ty,
-        });
-        if (r.status && r.status !== "ok") return `FAILED:the drag didn't go through (${r.status})`;
+        try {
+          await cua.call("drag", { pid: shot.pid, window_id: shot.windowId, from_x: fx, from_y: fy, to_x: tx, to_y: ty });
+        } catch (e) {
+          const message = e instanceof Error ? e.message : String(e);
+          if (!/background_unavailable/.test(message)) throw e;
+          // Cua couldn't confirm a drag-and-drop landed in the background ("no_drop"), but in Finder the file
+          // had moved anyway (Dec 19). Never drag again blind: look, and let the brain see what happened.
+          const checking = this.queue.some((q) => q.request === request && q.cmd.op === "look");
+          if (request && !checking) this.issue({ op: "look", why: "check whether the drag landed (the driver couldn't confirm it)" }, request);
+          return "the drag ran, but whether it landed is unclear; looking to check";
+        }
         return undefined;
       }
       case "ask": {
@@ -555,7 +569,9 @@ export class VoiceSession {
           };
           hooks.matchesAfter = (before, action, after) => !!action.input?.submit && searchResult(before.title, after.title, query);
         }
-        const options = cmd.reflex ? { maxSteps: 1, minConfidence: 0.8 } : cmd.once ? { maxSteps: 1 } : { maxSteps: 15 };
+        // One click is a single irreversible press with no later step to correct it: only when Jev is fairly
+        // sure (it pressed T3 Code's "Update this app" at 0.38 for "click Skip on the software update popup").
+        const options = cmd.reflex ? { maxSteps: 1, minConfidence: 0.8 } : cmd.once ? { maxSteps: 1, minConfidence: 0.6 } : { maxSteps: 15 };
         const r = await startRun({ goal: cmd.goal, app: surface.appName, inputs: cmd.inputs, options }, { surface, hooks })
           .then(summarize);
         if (cmd.reflex) return r.steps_taken.length ? "acted" : "nothing";
@@ -623,7 +639,9 @@ export class VoiceSession {
   private async toFront(s: Surface): Promise<void> {
     const ref = s.ref();
     const windows = await this.refreshFront();
-    if (this.front?.pid === ref.pid && this.front.windowId === ref.window_id) return;
+    // The app is already in front: Cua works in its windows wherever they are, and an exact-window bring
+    // to front of a dialog or panel fails after ~0.9 s on apps like DaVinci Resolve. Only switch apps.
+    if (this.front?.pid === ref.pid) return;
     // With a single visible browser window already selected, activate the app. Exact AX
     // focus verification can time out even though the browser tab is usable via Cua.
     const visible = windows.filter(w => w.pid === ref.pid);
@@ -736,6 +754,7 @@ const SPOKEN: Record<string, string> = {
   action_failed: "That click didn't go through.",
 };
 export function spokenFailure(note?: string): string {
+  if (note?.startsWith("not sent: a text field")) return "A text box has the keyboard focus, so I didn't press that key.";
   const reason = /^([a-z_]+)(?::|$)/.exec(note ?? "")?.[1];
   if (reason && SPOKEN[reason]) return SPOKEN[reason]!;
   // A long driver message (a permission, a blocked browser): its first sentence.

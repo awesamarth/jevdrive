@@ -257,10 +257,13 @@ export async function openApp(app: string, windowTitle?: string): Promise<Window
  * Chrome windows), optionally the frontmost one whose title contains `want`.
  */
 export function pickWindow(windows: any[], want?: string): any | undefined {
+  // Normal windows (layer 0) and on-screen modal panels (layer 8: kCGModalPanelWindowLevel). A modal is
+  // what the user faces and must be answered first: DaVinci Resolve's "Software Update" sits at layer 8
+  // over its Project Manager, and with layer 0 only, tasks went to a hidden "New Project" window (Dec 19).
   const normal = windows
-    .filter((w) => w.layer === 0)
+    .filter((w) => w.layer === 0 || (w.layer === 8 && w.is_on_screen))
     .filter((w) => !want || String(w.title ?? "").toLowerCase().includes(want))
-    .sort((a, b) => Number(b.is_on_screen) - Number(a.is_on_screen) || (b.z_index ?? -1) - (a.z_index ?? -1));
+    .sort((a, b) => Number(b.is_on_screen) - Number(a.is_on_screen) || (b.layer ?? 0) - (a.layer ?? 0) || (b.z_index ?? -1) - (a.z_index ?? -1));
   return normal[0];
 }
 

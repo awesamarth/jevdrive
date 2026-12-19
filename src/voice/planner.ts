@@ -48,13 +48,13 @@ Reply with commands, one JSON object per line, nothing else:
 {"op":"app","name":"<app>"}  open or switch to a Mac app the user named. With a website in front, "settings", "messages", "notifications", "profile" are that site's pages, not apps.
 {"op":"url","url":"https://...","browser":"<app, if named>","tab":"new"}  navigate directly. "tab":"current" when the user means the tab they are on ("this tab", "the tab", "here", "same tab"); otherwise a new tab. Never type a destination URL into a page field.
 {"op":"search","query":"<query>"}  search the current site or app, nothing further. Correct obvious speech recognition errors in names.
-{"op":"task","goal":"<end state>","inputs":[{"text":"<exact text>","submit":true}]}  clicks and typing in the current app or tab, done by the UI agent. goal: the end state the user asked for, no further ("search results for cat videos are showing"): only what the final screen shows, never the page it starts from ("the second MrBeast video is open", not "open the second video in the search results": the UI agent would go back to the results). inputs only when typing: the user's words, or text you write for them; submit presses Enter. Add "app" for another app.
-{"op":"click","target":"<what to click, as the user said it>"}  one click on something in the current window ("click the second video", "open the first email", "go to my profile"): one press, then stop. Use task only for goals that take several steps.
-{"op":"keys","keys":"cmd+t"}  a key or shortcut in the current app. In a browser: back cmd+[, forward cmd+], reload cmd+r, new tab cmd+t, close tab cmd+w, next tab ctrl+tab, previous tab ctrl+shift+tab, close a popup or menu escape. Only shortcuts with cmd/ctrl/alt, and escape: never a plain letter, digit or space in a browser (it types into whatever has focus, often the address bar). Play or pause a video: click its Pause/Play button.
+{"op":"task","goal":"<end state>","inputs":[{"text":"<exact text>","submit":true}]}  clicks and typing in the current app or tab, done by the UI agent. When the user names the app ("in Resolve, ..."), the task (and click) carries "app": otherwise it runs in the front window, whatever that is. goal: the end state the user asked for, no further ("search results for cat videos are showing"): only what the final screen shows, never the page it starts from ("the second MrBeast video is open", not "open the second video in the search results": the UI agent would go back to the results). inputs only when typing: the user's words, or text you write for them; submit presses Enter. Add "app" for another app.
+{"op":"click","target":"<what to click, as the user said it>","app":"<app, if named>"}  one click on something in the current window ("click the second video", "open the first email", "go to my profile"): one press, then stop. Use task only for goals that take several steps.
+{"op":"keys","keys":"cmd+t"}  a key or shortcut in the current app. In a browser: back cmd+[, forward cmd+], reload cmd+r, new tab cmd+t, close tab cmd+w, next tab ctrl+tab, previous tab ctrl+shift+tab, close a popup or menu escape. A plain key (a letter, a digit, space) types into a focused text field, so it is refused while one has focus. Play or pause a video: click its Pause/Play button.
 {"op":"ask","question":"..."}  a question about the screen, answered from the window's text once earlier commands finish
 {"op":"look","why":"..."}  see the front window yourself (a screenshot, once earlier commands finish) when the decision depends on what it looks like: a timeline or waveform, a canvas, an image, where something is. You then get the screenshot and write the next commands; look again to check a result.
 {"op":"click_at","x":0,"y":0}  click a point in the screenshot you last looked at (Mac apps; in a browser use click or task)
-{"op":"drag","from":[0,0],"to":[0,0]}  press at one point of that screenshot, drag to another, release (Mac apps: move a clip, a slider, a playhead, a handle)
+{"op":"drag","from":[0,0],"to":[0,0]}  press at one point of that screenshot, drag to another, release (Mac apps: move a file into a folder, a clip, a slider, a playhead, a handle). Anything that needs a drag: look first, then drag. A task can only click and type, never drag.
 {"op":"say","text":"..."}  a short reply, only when the user asked you something, or when they must know something failed. Never to acknowledge commands, never an apology, never internal details (drivers, verification, tool results, tab handling, how you work inside).
 {"op":"stop"}  stop running and queued work (stop, cancel, or a correction: "no, in Brave"), then the corrected commands
 {"op":"draft","cmd":{...}}  the last instruction, if it isn't finished yet (not run; you'll see its words again with what follows)
@@ -78,7 +78,7 @@ Browsers the UI agent can work inside: ${e.browsers.join(", ") || "none running"
 const OPS = new Set(["app", "url", "task", "keys", "say", "ask", "stop", "look", "click_at", "drag"]);
 const point = (p: unknown): p is [number, number] => Array.isArray(p) && p.length === 2 && p.every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0);
 /** One press on what the user named: a task that takes one step and stops. */
-const clickTask = (target: string): Extract<Command, { op: "task" }> => ({ op: "task", goal: `Click ${target}`, once: true });
+const clickTask = (target: string, app?: string): Extract<Command, { op: "task" }> => ({ op: "task", goal: `Click ${target}`, once: true, ...(app ? { app } : {}) });
 
 /** One command (or draft) from one line of the brain's output; undefined for anything else. */
 export function parseLine(line: string): { cmd: Command; draft: boolean } | undefined {
@@ -89,7 +89,7 @@ export function parseLine(line: string): { cmd: Command; draft: boolean } | unde
   const draft = o.op === "draft";
   const c = draft ? o.cmd : o;
   if (c?.op === "search" && typeof c.query === "string" && c.query.trim() && !/[\r\n]/.test(c.query)) return { cmd: searchTask(c.query.trim()), draft };
-  if (c?.op === "click" && typeof c.target === "string" && c.target.trim()) return { cmd: clickTask(c.target.trim()), draft };
+  if (c?.op === "click" && typeof c.target === "string" && c.target.trim()) return { cmd: clickTask(c.target.trim(), typeof c.app === "string" && c.app.trim() ? c.app.trim() : undefined), draft };
   if (!c || typeof c !== "object" || !OPS.has(c.op)) return undefined;
   if (c.op === "app" && typeof c.name !== "string") return undefined;
   if (c.op === "url" && (typeof c.url !== "string" || !/^https?:\/\//.test(c.url))) return undefined;

@@ -14,9 +14,12 @@ const unindexed = (text: string) => text.replace(/\[\d+\] /g, "");
 const controlsOf = new Map<string, Map<string, number>>(); // by snapshot id (the run copies observations)
 
 /** How a window's controls (role and label; not positions, other text or enabled state) moved since `seen`. */
-function compareControls(seen: Observation, now: Observation): "same" | "grew" | "changed" {
+/** `before`: the seen read's controls, taken once by the caller. Looking them up by snapshot id on every
+ * comparison failed on fast windows: a 15 ms read every ~30 ms evicts the seen read from the 8-entry cache
+ * within one Jev decision, every comparison then said "changed", and Resolve's Skip button was decided 18
+ * times over 6 s before it was pressed (Dec 19). */
+function compareControls(seen: Observation, now: Observation, before = controlsOf.get(seen.snapshotId)): "same" | "grew" | "changed" {
   if (now.title !== seen.title) return "changed";
-  const before = controlsOf.get(seen.snapshotId);
   const after = controlsOf.get(now.snapshotId);
   if (!before || !after) return "changed";
   for (const [k, n] of before) if (after.get(k) !== n) return "changed";
@@ -147,13 +150,14 @@ export class NativeSurface implements Surface {
     let decided = false;
     const arrived = until.then(() => { decided = true; }, () => { decided = true; });
     let grew = false;
+    const before = controlsOf.get(seen.snapshotId);
     while (!decided) {
       const started = performance.now();
       const read = this.observe().then((o) => o, () => undefined);
       const got = await Promise.race([read, arrived.then(() => "decided" as const)]);
       if (got === "decided") { this.pendingRead = read; break; }
       if (!got) return "changed";
-      const moved = compareControls(seen, got);
+      const moved = compareControls(seen, got, before);
       if (moved === "changed") return moved;
       grew ||= moved === "grew";
       if (!decided) await Promise.race([sleep(performance.now() - started), arrived]);
@@ -170,11 +174,12 @@ export class NativeSurface implements Surface {
     if (this.pendingRead) { await this.pendingRead; this.pendingRead = undefined; }
     const seen = this.last;
     if (!seen) return undefined;
+    const before = controlsOf.get(seen.snapshotId);
     const started = performance.now();
     while (performance.now() - started < budgetMs) {
       const t = performance.now();
       const now = await this.observe().catch(() => undefined);
-      if (now && compareControls(seen, now) !== "same") return now;
+      if (now && compareControls(seen, now, before) !== "same") return now;
       await sleep(Math.min(performance.now() - t, Math.max(0, budgetMs - (performance.now() - started))));
     }
     return undefined;
