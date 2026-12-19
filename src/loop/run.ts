@@ -501,6 +501,7 @@ async function drive(
 
     let navigatedAt = r.steps.length ? -Infinity : performance.now();
     let obsAt = performance.now(); // when `obs` was read
+    let lookedEmpty = false; // a look found nothing to click: offer the rest (then the menus) without it
     let settleUntil = 0; // until when an action's follow-up (a confirmation) may still arrive
     while (true) {
       if (existsSync(join(r.run_dir, "STOP"))) return finish("stopped", "stopped");
@@ -520,7 +521,7 @@ async function drive(
       let d: Decision | undefined;
       const settleBy = performance.now() + PAGE_LOAD_BUDGET_MS;
       let loading = false; // the page was seen changing by itself during this step's decisions
-      let view = { ...obs, candidates: [...obs.candidates, ...inputOptions(r, obs)] };
+      let view = { ...obs, candidates: [...obs.candidates.filter((c) => !(lookedEmpty && c.kind === "look")), ...inputOptions(r, obs)] };
       const named = namedInput(r, obs, hooks?.inputField);
       if (named) {
         view = { ...obs, candidates: [...view.candidates.filter((c) => c.id !== named.id), named] };
@@ -640,14 +641,24 @@ async function drive(
       // A list the tree can't read: the next step is decided from a screenshot.
       if (cand.kind === "look" && surface.visionShot && surface.clickAt && r.options.vision !== "off") {
         entry.action = { candidate: cand.id, kind: "look", ok: true, cua_ms: 0 };
-        r.history.push(`looked at the ${cand.label.replace(/^look in the /, "")}, whose items can only be seen in a screenshot`);
+        r.history.push(`looked at the ${cand.label.replace(/^look (in|at) the /, "")}, whose content can only be seen in a screenshot`);
         await record();
         const res = await visionStep(r, surface, log, visionClicks, visionPrev, expected);
+        // Nothing in the picture to click for the goal: the command may be in the app's menus (Resolve's
+        // split is Timeline > Razor; with "look" always on offer there, the menu fallback never came; Dec 19).
+        if (res.stop && !lookedEmpty && (res.stop.reason === "low_confidence" || res.stop.reason === "model_abstained")) {
+          lookedEmpty = true;
+          r.history.push("the screenshot showed nothing to click for the goal");
+          obs = await surface.observe();
+          obsAt = performance.now();
+          continue;
+        }
         if (res.stop) return finish(res.stop.status, res.stop.reason);
         obs = res.obs!;
         obsAt = performance.now();
         continue;
       }
+      lookedEmpty = false;
       const fromHere = tried.get(fp) ?? new Set<string>();
       if (fromHere.has(cand.id) && cand.kind !== "scroll_down" && cand.kind !== "scroll_up" && !successMatches(r.success, obs)) {
         await record();

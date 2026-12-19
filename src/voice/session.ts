@@ -591,6 +591,13 @@ export class VoiceSession {
         // Jev unsure whether the goal was reached is said as such, never as done (Resolve: one press that did
         // nothing, then "done" with no project created; Dec 19). Later commands of the plan wait for the user.
         if (r.status === "done" || r.status === "unverified") return undefined;
+        // In a Mac app, unsure after acting: look, so the brain checks the result by eye and says how it went
+        // (Resolve's split worked, but its timeline is not in the text, so Jev couldn't tell; Dec 19).
+        if (r.reason === "completion_uncertain" && r.steps_taken.length > 0 && surface.kind === "native" && request
+            && !this.queue.some((q) => q.request === request && q.cmd.op === "look")) {
+          this.issue({ op: "look", why: `check whether this happened: ${cmd.goal}` }, request);
+          return undefined;
+        }
         if (r.status === "stopped") return "stopped";
         return `FAILED:${r.reason ?? r.status}${r.error ? `: ${plainError(r.error)}` : ""}`;
       }

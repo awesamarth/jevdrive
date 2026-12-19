@@ -192,8 +192,9 @@ export class NativeSurface implements Surface {
 
   /** The app's menus, offered when nothing in the window fits (see the run loop). */
   menuOptions(): Candidate[] {
-    if (this.menu) return [];
-    return this.rows.filter((r) => r.role === "AXMenuBarItem" && r.title && r.title !== "Apple").map((r) => ({
+    // With a menu open whose items didn't fit, the other menus not yet opened (Resolve: split is under
+    // Timeline, not Clip; Jev's first guess was Clip and the run stopped there; Dec 19).
+    return this.rows.filter((r) => r.role === "AXMenuBarItem" && r.title && r.title !== "Apple" && !this.menusListed.has(r.title)).map((r) => ({
       id: `menu:${r.title}`, label: r.title!, role: "menu", kind: "menu" as const, index: -1, path: [r.title!],
       description: `Open the app's ${JSON.stringify(r.title)} menu to see its commands.`,
     }));
@@ -288,6 +289,7 @@ export class NativeSurface implements Surface {
       return { ok: true, moved, obs };
     }
     this.stuck.clear();
+    this.menusListed.clear();
     if (c.kind === "type" && c.input) {
       try {
         await this.type(c.input.text, { field: c.label === "(unnamed)" ? undefined : c.label, submit: c.input.submit });
@@ -349,6 +351,9 @@ export class NativeSurface implements Surface {
   /** The window's own frame at the latest read (screen points). */
   private winFrame?: Frame;
 
+  /** Menus listed since the last action in the window (not offered again). */
+  private menusListed = new Set<string>();
+
   /** The app's focused window at the latest read (Cua's focused_window_id). */
   private focusedWindow?: number;
 
@@ -402,6 +407,7 @@ export class NativeSurface implements Surface {
       const items = [...listed.matchAll(/"([^"]+)"/g)].map((m) => m[1]!);
       if (!items.length) return { ok: false, message: `could not list the "${path[0]}" menu: ${String(miss?.refusal?.message ?? "").slice(0, 200)}` };
       this.menu = { title: path[0]!, items };
+      this.menusListed.add(path[0]!);
       return { ok: true, obs: await this.observe() };
     }
     this.menu = undefined;
