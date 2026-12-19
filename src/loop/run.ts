@@ -103,6 +103,9 @@ export interface RunRecord {
 }
 
 
+/** A menu this likely is opened to read its items even when Jev is unsure (reading chooses nothing). */
+const MENU_GUESS = 0.15;
+
 /** Below this, a click placed from a screenshot is not made (see visionStep). */
 const MIN_BOX_CONFIDENCE = 0.5;
 
@@ -589,6 +592,14 @@ async function drive(
         await log({ discarded: d.choice, snapshot_id: obs.snapshotId, reason: "nothing in the window fit; asked about the app's menus" });
         d = viaMenu;
         view = { ...view, candidates: menus };
+        // Opening a menu only lists its items (nothing is chosen), so the likeliest one is read even when Jev
+        // is unsure (Resolve: Timeline 0.23 for "add a cross dissolve" stopped the run; it holds Add
+        // Transition). Choosing an item still needs the usual confidence. At most 3 menus per step.
+        const best = Object.entries(d.probabilities).filter(([id]) => menus.some((m) => m.id === id && m.path?.length === 1)).sort((a, b) => b[1] - a[1])[0];
+        const unsure = decideNext(d, r.options.minConfidence);
+        if (best && best[1] >= MENU_GUESS && (unsure === "model_abstained" || unsure === "low_confidence") && (surface.menusRead?.() ?? 0) < 3) {
+          d = { ...d, choice: best[0], confidence: best[1] >= r.options.minConfidence ? best[1] : r.options.minConfidence };
+        }
       }
       const fp = fingerprint(obs.text, volatile, surface.kind === "browser");
       r.snapshot_id = obs.snapshotId;

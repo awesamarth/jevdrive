@@ -351,6 +351,11 @@ export class NativeSurface implements Surface {
   /** The window's own frame at the latest read (screen points). */
   private winFrame?: Frame;
 
+  /** How many menus were read since the last action in the window. */
+  menusRead(): number {
+    return this.menusListed.size;
+  }
+
   /** Menus listed since the last action in the window (not offered again). */
   private menusListed = new Set<string>();
 

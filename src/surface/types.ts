@@ -54,6 +54,8 @@ export interface Surface {
   act(c: Candidate): Promise<ActOutcome>;
   /** Native: the app's menus, offered when nothing in the window fits the goal. */
   menuOptions?(): Candidate[];
+  /** Native: how many menus were read since the last action in the window. */
+  menusRead?(): number;
   /** Type caller-supplied text into `field` (a candidate id or a field's visible name), or the focused field. */
   type(text: string, opts: { field?: string; submit?: boolean }): Promise<string>;
   screenshot(path: string): Promise<string | undefined>;
