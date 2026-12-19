@@ -94,8 +94,15 @@ function labelOf(rows: Row[], i: number): string | undefined {
 export const FIELD_ROLES = new Set(["AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"]);
 
 /** Enabled text fields, by visible name, for the caller's `type` on resume. */
+/** A text field's name for Jev: its title or description; an unnamed field by what it shows now (Resolve's
+ * "Create New Project" panel has two unnamed fields, the project name and a folder path). */
+export function fieldName(r: Row): string {
+  const v = r.value?.trim();
+  return r.title ?? r.description ?? (v ? `the field showing ${JSON.stringify(v.length > 60 ? `${v.slice(0, 57)}...` : v)}` : "(unnamed)");
+}
+
 export function editableFields(rows: Row[]): string[] {
-  return [...new Set(rows.filter((r) => r.enabled && FIELD_ROLES.has(r.role)).map((r) => r.title ?? r.description ?? "(unnamed)"))];
+  return [...new Set(rows.filter((r) => r.enabled && FIELD_ROLES.has(r.role)).map(fieldName))];
 }
 
 const SCROLLERS = new Set(["AXList", "AXOutline", "AXTable", "AXBrowser", "AXScrollArea", "AXCollection"]);

@@ -1,11 +1,13 @@
 // Native window surface: Cua's accessibility tree, clicks by element token.
 import * as cua from "../driver/cua";
 import { sleep } from "../util/rt";
-import { buildCandidates, dropRows, editableFields, FIELD_ROLES, offscreenListRows, parseTree, scrollContainers, windowOnly, type Candidate, type Row } from "../candidates/tree";
+import { buildCandidates, dropRows, editableFields, FIELD_ROLES, fieldName, offscreenListRows, parseTree, scrollContainers, windowOnly, type Candidate, type Row } from "../candidates/tree";
 import type { ActOutcome, Frame, Observation, Surface, SurfaceRef, VisionShot } from "./types";
 
 /** How long a click whose effect is not visible yet is re-read for (Cua's own post-action wait). */
 const SETTLE_MS = 300;
+/** How long a closed window's replacement may take to appear (a project opening after its dialog closes). */
+const REPLACEMENT_WAIT_MS = 4000;
 
 const unindexed = (text: string) => text.replace(/\[\d+\] /g, "");
 
@@ -51,7 +53,9 @@ export class NativeSurface implements Surface {
   ) {}
 
   static async open(app: string, windowTitle?: string): Promise<NativeSurface> {
-    return new NativeSurface(app, await cua.openApp(app, windowTitle));
+    const s = new NativeSurface(app, await cua.openApp(app, windowTitle));
+    await s.followWindow();
+    return s;
   }
 
   /** Reattach to a persisted window, or reopen the app if that window is gone. */
@@ -85,7 +89,7 @@ export class NativeSurface implements Surface {
     this.where = all.map((r) => `${r.index}@${frames.get(r.index)?.y ?? ""}`).join("|");
     const rows = (this.rows = hidden.size ? parseTree(text) : all);
     this.fieldRows = rows.filter((r) => r.enabled && FIELD_ROLES.has(r.role))
-      .map((r) => ({ name: r.title ?? r.description ?? "(unnamed)", index: r.index, value: r.value }));
+      .map((r) => ({ name: fieldName(r), index: r.index, value: r.value }));
     const controls = new Map<string, number>();
     for (const c of buildCandidates(rows.map((r) => ({ ...r, enabled: true })))) controls.set(`${c.role}:${c.label}`, (controls.get(`${c.role}:${c.label}`) ?? 0) + 1);
     controlsOf.set(state.snapshot_id, controls);
@@ -137,7 +141,15 @@ export class NativeSurface implements Surface {
   }
 
   async observe(): Promise<Observation> {
-    return this.toObs(await cua.observe(this.win));
+    const state = await cua.observe(this.win).catch((e) => e as Error);
+    // The window was closed (a dialog answered: Resolve's "Create New Project" closes, then the project's
+    // window opens a moment later): continue in the app's window that replaces it.
+    if (state instanceof Error || !(state.tree_markdown ?? "").trim()) {
+      const followed = await this.followWindow(REPLACEMENT_WAIT_MS);
+      if (followed) return followed;
+      if (state instanceof Error) throw state;
+    }
+    return this.toObs(state as cua.WindowState);
   }
 
   /**
@@ -216,7 +228,7 @@ export class NativeSurface implements Surface {
         if (e instanceof cua.NeedsUserError) throw e;
         return { ok: false, message: e instanceof Error ? e.message.slice(0, 300) : String(e) };
       }
-      return { ok: true, obs: await this.observe() };
+      return { ok: true, obs: (c.input.submit ? await this.followWindow() : undefined) ?? await this.observe() };
     }
     if ((c.kind !== "click" && c.kind !== "open") || !this.last) return { ok: false, message: `unsupported action ${c.kind}` };
     const act = await cua.clickAndObserve(this.win, `${this.last.snapshotId}:${c.index}`, c.kind === "open" ? "double_click" : "click");
@@ -232,7 +244,42 @@ export class NativeSurface implements Surface {
       if (before === undefined || unindexed(now.text) === unindexed(before)) return { ok: false, message: step?.message, retryable: before !== undefined };
       return { ok: true, message: `Cua reported an error, but the window changed: ${step?.message ?? ""}`.slice(0, 300), obs: now };
     }
+    const followed = await this.followWindow();
+    if (followed) return { ok: true, message: act.steps[0]?.message, obs: followed };
     return { ok: true, message: act.steps[0]?.message, obs: await this.settle(before, this.toObs(act.state)) };
+  }
+
+  /** Windows of the app seen so far (to tell a window an action opened from one that was already there). */
+  private known = new Set<number>();
+
+  /**
+   * An action that opened a dialog or a new window of the app (Resolve's "New Project" opens a separate
+   * "Create New Project" panel), or closed the one being worked in: work continues in the window the user
+   * now faces. Without this the run kept reading the old window, saw nothing change, and stopped (Dec 19).
+   */
+  private async followWindow(waitMs = 0): Promise<Observation | undefined> {
+    const started = performance.now();
+    let windows: any[], current: any, front: any;
+    const seen = this.known;
+    for (;;) {
+      ({ windows } = await cua.call<{ windows: any[] }>("list_windows", { pid: this.win.pid }).catch(() => ({ windows: [] as any[] })));
+      current = windows.find((w) => w.window_id === this.win.window_id);
+      front = cua.pickWindow(windows);
+      // Only a window that is gone waits for its replacement.
+      const gone = !current || !current.is_on_screen;
+      if (!gone || (front && front.is_on_screen && front.window_id !== this.win.window_id) || performance.now() - started >= waitMs) break;
+      await sleep(150);
+    }
+    if (!windows.length) return undefined;
+    this.known = new Set(windows.map((w) => w.window_id));
+    if (!seen.size && !waitMs) return undefined;
+    if (!front || front.window_id === this.win.window_id || !front.is_on_screen) return undefined;
+    const opened = !seen.has(front.window_id);
+    const left = !current || !current.is_on_screen;
+    if (!opened && !left) return undefined;
+    this.win = { pid: front.pid, window_id: front.window_id, app_name: front.app_name ?? this.win.app_name, title: front.title };
+    this.menu = undefined;
+    return this.toObs(await cua.observe(this.win));
   }
 
   /** [title]: list the menu's items (Cua names them when a path misses; the menu is not left open).
@@ -256,7 +303,7 @@ export class NativeSurface implements Surface {
       if (e instanceof cua.NeedsUserError) throw e;
       return { ok: false, message: e instanceof cua.CuaError ? String((e.payload as any)?.refusal?.message ?? e.message).slice(0, 300) : String(e) };
     }
-    return { ok: true, obs: await this.settle(before, await this.observe()) };
+    return { ok: true, obs: (await this.followWindow()) ?? await this.settle(before, await this.observe()) };
   }
 
   /** A read taken straight after an action. If the window looks the same, read again briefly (the
@@ -265,6 +312,9 @@ export class NativeSurface implements Surface {
     const same = (o: Observation) => before !== undefined && unindexed(o.text) === unindexed(before);
     for (let waited = 0, backoff = 40; same(obs) && waited < SETTLE_MS; waited += backoff, backoff = Math.min(backoff * 2, 120)) {
       await sleep(backoff);
+      // A dialog the action opened can appear a moment later, as a window of its own.
+      const followed = await this.followWindow();
+      if (followed) return followed;
       obs = await this.observe();
     }
     return obs;
@@ -280,17 +330,32 @@ export class NativeSurface implements Surface {
     // No post-action wait (300 ms on the last step): type_text itself waits until the text lands, and we read back.
     const steps: unknown[] = [{ type_text: { pid: this.win.pid, window_id: this.win.window_id, ...target, text, post_action_wait: "none" } }];
     if (opts.submit) steps.push({ press_key: { pid: this.win.pid, window_id: this.win.window_id, key: "return", post_action_wait: "none" } });
-    const res = await cua.call("run_steps", { pid: this.win.pid, window_id: this.win.window_id, steps }).catch((e) => {
+    const at = { pid: this.win.pid, window_id: this.win.window_id };
+    const run = (steps: unknown[]) => cua.call("run_steps", { ...at, steps }).catch((e) => {
       if (e instanceof cua.CuaError) return e.payload;
       throw e;
     });
+    let res = await run(steps);
+    const refused = res.steps?.find((s: any) => !s.ok);
+    // Some apps never move accessibility focus into a field (Qt: DaVinci Resolve's fields stay "AXWindow"
+    // focused after a click), so Cua won't type in the background. If the app is the one in front (the
+    // user is looking at it), click the field and type as real keystrokes, replacing what it held.
+    if (!res.ok && field && /no_focused_text_input|target_focus_unconfirmed/.test(refused?.code ?? "") && await cua.isFrontmost(this.win.pid)) {
+      const fg = { ...at, delivery_mode: "foreground", post_action_wait: "none" };
+      res = await run([
+        { click: { ...at, element_token: `${this.last!.snapshotId}:${field.index}`, post_action_wait: "none" } },
+        { hotkey: { ...fg, keys: ["cmd", "a"] } },
+        { type_text: { ...fg, text } },
+        ...(opts.submit ? [{ press_key: { ...fg, key: "return" } }] : []),
+      ]);
+    }
     if (!res.ok) throw new Error(`typing failed: ${JSON.stringify(res.steps?.find((s: any) => !s.ok) ?? res).slice(0, 300)}`);
     const where = name ? `the field "${name}"` : field ? "the text field" : "the focused field";
     // Cua reports typing as unverified: read the field back (not after Enter, which may clear or leave it).
     if (field && !opts.submit) {
       await this.observe();
-      const now = this.fieldRows.filter((f) => f.name === field.name);
-      if (now.length === 1 && now[0]!.value !== undefined && !now[0]!.value.includes(text)) {
+      const now = this.fieldRows.find((f) => f.index === field.index);
+      if (now?.value !== undefined && !now.value.includes(text)) {
         throw new Error(`typed into ${where}, but it does not show the text afterwards`);
       }
     }

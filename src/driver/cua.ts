@@ -267,6 +267,12 @@ export function pickWindow(windows: any[], want?: string): any | undefined {
   return normal[0];
 }
 
+/** Is this process the frontmost app (the one the user is looking at)? */
+export async function isFrontmost(pid: number): Promise<boolean> {
+  const { apps } = await call<{ apps: { pid?: number; active?: boolean }[] }>("list_apps").catch(() => ({ apps: [] }));
+  return apps.some((a) => a.pid === pid && a.active === true);
+}
+
 /** Is this window still there? */
 export async function windowExists(win: WindowRef): Promise<boolean> {
   try {
