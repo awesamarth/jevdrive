@@ -534,7 +534,7 @@ async function drive(
         // about what is missing: stopping, handing off, or scrolling to look further.
         const chosen = view.candidates.find((c) => c.id === answer.choice);
         const outcome = decideNext(answer, r.options.minConfidence);
-        const aboutAbsence = !chosen || chosen.kind === "scroll_down" || chosen.kind === "scroll_up" || chosen.kind === "wait" ||
+        const aboutAbsence = !chosen || chosen.kind === "scroll_down" || chosen.kind === "scroll_up" || chosen.kind === "wait" || chosen.kind === "look" ||
           outcome !== "act";
         // A change elsewhere on the page doesn't make pressing what Jev chose stale (see keepsChoice).
         // The page changing by itself still counts as loading (a not-yet-ready control can drop a press);
@@ -634,6 +634,17 @@ async function drive(
       }
 
       const cand = byId.get(d.choice)!;
+      // A list the tree can't read: the next step is decided from a screenshot.
+      if (cand.kind === "look" && surface.visionShot && surface.clickAt && r.options.vision !== "off") {
+        entry.action = { candidate: cand.id, kind: "look", ok: true, cua_ms: 0 };
+        r.history.push(`looked at the ${cand.label.replace(/^look in the /, "")}, whose items can only be seen in a screenshot`);
+        await record();
+        const res = await visionStep(r, surface, log, visionClicks, visionPrev, expected);
+        if (res.stop) return finish(res.stop.status, res.stop.reason);
+        obs = res.obs!;
+        obsAt = performance.now();
+        continue;
+      }
       const fromHere = tried.get(fp) ?? new Set<string>();
       if (fromHere.has(cand.id) && cand.kind !== "scroll_down" && cand.kind !== "scroll_up" && !successMatches(r.success, obs)) {
         await record();

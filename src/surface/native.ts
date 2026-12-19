@@ -1,7 +1,7 @@
 // Native window surface: Cua's accessibility tree, clicks by element token.
 import * as cua from "../driver/cua";
 import { sleep } from "../util/rt";
-import { buildCandidates, dropRows, editableFields, FIELD_ROLES, fieldName, offscreenListRows, parseTree, scrollContainers, windowOnly, type Candidate, type Row } from "../candidates/tree";
+import { buildCandidates, dropRows, editableFields, FIELD_ROLES, fieldName, unreadableLists, offscreenListRows, parseTree, scrollContainers, windowOnly, type Candidate, type Row } from "../candidates/tree";
 import type { ActOutcome, Frame, Observation, Surface, SurfaceRef, VisionShot } from "./types";
 
 /** How long a click whose effect is not visible yet is re-read for (Cua's own post-action wait). */
@@ -94,6 +94,12 @@ export class NativeSurface implements Surface {
     for (const c of buildCandidates(rows.map((r) => ({ ...r, enabled: true })))) controls.set(`${c.role}:${c.label}`, (controls.get(`${c.role}:${c.label}`) ?? 0) + 1);
     controlsOf.set(state.snapshot_id, controls);
     if (controlsOf.size > 8) controlsOf.delete(controlsOf.keys().next().value!);
+    // Say so where the list is: an enabled Open button with an unreadable file list looked like the right
+    // file was already selected, and Jev pressed it (imported the wrong video, Dec 19).
+    for (const l of unreadableLists(rows, (i) => { const f = this.frames.get(i); return f ? { w: f.w, h: f.h } : undefined; })) {
+      text = text.replace(new RegExp(`^(\\s*- \\[${l.index}\\] [^\\n]*)$`, "m"),
+        `$1 (shows items on screen that are not in this text, nor which of them is selected: "look in the ${l.label}" shows them)`);
+    }
     const menu = this.menu;
     this.windowText = text;
     return (this.last = {
@@ -102,9 +108,18 @@ export class NativeSurface implements Surface {
       title: state.window_title ?? "",
       candidates: menu
         ? menu.items.map((item) => ({ id: `menu:${menu.title} > ${item}`, label: item, role: "menuitem", kind: "menu" as const, index: -1, path: [menu.title, item] }))
-        : [...buildCandidates(rows), ...this.scrollOptions(rows)],
+        : [...buildCandidates(rows), ...this.scrollOptions(rows), ...this.lookOptions(rows)],
       fields: editableFields(rows),
     });
+  }
+
+  /** A list that shows items the tree doesn't have: pick one from a screenshot instead. */
+  private lookOptions(rows: Row[]): Candidate[] {
+    return unreadableLists(rows, (i) => { const f = this.frames.get(i); return f ? { w: f.w, h: f.h } : undefined; }).map((l) => ({
+      id: `look@${l.label}`, label: `look in the ${l.label}`, role: "look", kind: "look" as const, index: l.index,
+      description: `The ${JSON.stringify(l.label)} shows items on screen that can't be read as text here (files, clips). ` +
+        "Choose this to see it and pick from a screenshot when what the goal needs may be in it.",
+    }));
   }
 
   /** Scroll each list of the window (Cua lists only the items on screen, plus a few). */
@@ -145,7 +160,8 @@ export class NativeSurface implements Surface {
     // The window was closed (a dialog answered: Resolve's "Create New Project" closes, then the project's
     // window opens a moment later): continue in the app's window that replaces it.
     if (state instanceof Error || !(state.tree_markdown ?? "").trim()) {
-      const followed = await this.followWindow(REPLACEMENT_WAIT_MS);
+      // A closing window can still be listed on screen with nothing left in it: it counts as gone.
+      const followed = await this.followWindow(REPLACEMENT_WAIT_MS, true);
       if (followed) return followed;
       if (state instanceof Error) throw state;
     }
@@ -165,7 +181,7 @@ export class NativeSurface implements Surface {
     const before = controlsOf.get(seen.snapshotId);
     while (!decided) {
       const started = performance.now();
-      const read = this.observe().then((o) => o, () => undefined);
+      const read = this.watchRead().then((o) => o, () => undefined);
       const got = await Promise.race([read, arrived.then(() => "decided" as const)]);
       if (got === "decided") { this.pendingRead = read; break; }
       if (!got) return "changed";
@@ -182,6 +198,12 @@ export class NativeSurface implements Surface {
    * Spotify showed 7 controls on the first read, 165 a moment later), read it again until its controls
    * change or the budget runs out. Returns the newer view, or undefined if it held still.
    */
+  /** A read while waiting for change: a dialog that comes up late (Resolve's File > New Project… shows its
+   * panel 0.5-1.4 s after the menu returns) is a change, in the window the user now faces. */
+  private async watchRead(): Promise<Observation> {
+    return (await this.followWindow()) ?? this.observe();
+  }
+
   async awaitChange(budgetMs: number): Promise<Observation | undefined> {
     if (this.pendingRead) { await this.pendingRead; this.pendingRead = undefined; }
     const seen = this.last;
@@ -190,7 +212,7 @@ export class NativeSurface implements Surface {
     const started = performance.now();
     while (performance.now() - started < budgetMs) {
       const t = performance.now();
-      const now = await this.observe().catch(() => undefined);
+      const now = await this.watchRead().catch(() => undefined);
       if (now && compareControls(seen, now, before) !== "same") return now;
       await sleep(Math.min(performance.now() - t, Math.max(0, budgetMs - (performance.now() - started))));
     }
@@ -249,7 +271,7 @@ export class NativeSurface implements Surface {
     return { ok: true, message: act.steps[0]?.message, obs: await this.settle(before, this.toObs(act.state)) };
   }
 
-  /** Windows of the app seen so far (to tell a window an action opened from one that was already there). */
+  /** Windows of the app on screen at the last look (to tell a window an action brought up from one already there). */
   private known = new Set<number>();
 
   /**
@@ -257,25 +279,26 @@ export class NativeSurface implements Surface {
    * "Create New Project" panel), or closed the one being worked in: work continues in the window the user
    * now faces. Without this the run kept reading the old window, saw nothing change, and stopped (Dec 19).
    */
-  private async followWindow(waitMs = 0): Promise<Observation | undefined> {
+  private async followWindow(waitMs = 0, emptied = false): Promise<Observation | undefined> {
     const started = performance.now();
     let windows: any[], current: any, front: any;
     const seen = this.known;
     for (;;) {
       ({ windows } = await cua.call<{ windows: any[] }>("list_windows", { pid: this.win.pid }).catch(() => ({ windows: [] as any[] })));
       current = windows.find((w) => w.window_id === this.win.window_id);
-      front = cua.pickWindow(windows);
+      front = cua.pickWindow(windows.filter((w) => !(emptied && w.window_id === this.win.window_id)));
       // Only a window that is gone waits for its replacement.
-      const gone = !current || !current.is_on_screen;
+      const gone = emptied || !current || !current.is_on_screen;
       if (!gone || (front && front.is_on_screen && front.window_id !== this.win.window_id) || performance.now() - started >= waitMs) break;
       await sleep(150);
     }
     if (!windows.length) return undefined;
-    this.known = new Set(windows.map((w) => w.window_id));
+    // On screen, not merely existing: Resolve keeps its dialogs as hidden windows and shows them again.
+    this.known = new Set(windows.filter((w) => w.is_on_screen).map((w) => w.window_id));
     if (!seen.size && !waitMs) return undefined;
     if (!front || front.window_id === this.win.window_id || !front.is_on_screen) return undefined;
     const opened = !seen.has(front.window_id);
-    const left = !current || !current.is_on_screen;
+    const left = emptied || !current || !current.is_on_screen;
     if (!opened && !left) return undefined;
     this.win = { pid: front.pid, window_id: front.window_id, app_name: front.app_name ?? this.win.app_name, title: front.title };
     this.menu = undefined;
@@ -383,7 +406,11 @@ export class NativeSurface implements Surface {
   async clickAt(x: number, y: number, captureId: string): Promise<ActOutcome> {
     try {
       const before = this.last?.text;
-      const r = await cua.call("click", { pid: this.win.pid, window_id: this.win.window_id, x, y, capture_id: captureId, post_action_wait: "none" });
+      // A click from a screenshot lands on what is drawn there, which isn't always the app's own view (the
+      // Open panel's file list is drawn by a system service and ignores a background click). With the app
+      // in front, where the user is looking, it is a real click.
+      const front = await cua.isFrontmost(this.win.pid);
+      const r = await cua.call("click", { pid: this.win.pid, window_id: this.win.window_id, x, y, capture_id: captureId, post_action_wait: "none", ...(front ? { delivery_mode: "foreground" } : {}) });
       return { ok: true, message: r.summary, obs: await this.settle(before, await this.observe()) };
     } catch (e) {
       if (e instanceof cua.NeedsUserError) throw e;

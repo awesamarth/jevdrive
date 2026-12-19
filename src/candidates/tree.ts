@@ -19,7 +19,7 @@ export interface Candidate {
   id: string; // stable across snapshots: role + label (+ ancestor / ordinal when needed)
   label: string;
   role: string;
-  kind: "click" | "open" | "find_link" | "scroll_down" | "scroll_up" | "type" | "wait" | "menu"; // open = double-click (Finder items: AXOpen)
+  kind: "click" | "open" | "find_link" | "scroll_down" | "scroll_up" | "type" | "wait" | "menu" | "look"; // open = double-click (Finder items: AXOpen)
   /** kind "menu": [menu title] opens the menu (lists its items), [title, item] runs the item. */
   path?: string[];
   /** kind "type": caller-supplied text (never Jev's), index into the run's inputs, and whether to press Enter. */
@@ -109,6 +109,24 @@ const SCROLLERS = new Set(["AXList", "AXOutline", "AXTable", "AXBrowser", "AXScr
 
 /** Outermost scrollable lists of the window (not one nested in another), by row index and a name for Jev. */
 const LIST_ITEMS = new Set(["AXRow", "AXCell", "AXImage", "AXStaticText", "AXLink"]);
+
+const ITEM_LISTS = new Set(["AXBrowser", "AXList", "AXOutline", "AXTable", "AXCollection"]);
+
+/**
+ * Lists whose items are on screen but not in the tree: the macOS Open panel's file column is drawn by the
+ * panel service, so the app's tree shows its column view with nothing in it (Resolve's Import Media, Dec 19).
+ * `shown(index)`: the list's size on screen, if it is visible.
+ */
+export function unreadableLists(rows: Row[], shown: (index: number) => { w: number; h: number } | undefined): { index: number; label: string }[] {
+  return rows.flatMap((r, i) => {
+    if (!ITEM_LISTS.has(r.role)) return [];
+    const next = rows[i + 1];
+    if (next && next.depth > r.depth) return []; // something of it is in the tree
+    const size = shown(r.index);
+    if (!size || size.w < 80 || size.h < 40) return [];
+    return [{ index: r.index, label: r.title ?? r.description ?? r.role.replace(/^AX/, "").toLowerCase() }];
+  });
+}
 
 export function scrollContainers(rows: Row[]): { index: number; label: string; first?: string; last?: string }[] {
   // Each named list is its own container, nested or not (Cua's tree can put Finder's file list under its

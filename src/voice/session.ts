@@ -756,6 +756,8 @@ const SPOKEN: Record<string, string> = {
 export function spokenFailure(note?: string): string {
   if (note?.startsWith("not sent: a text field")) return "A text box has the keyboard focus, so I didn't press that key.";
   const reason = /^([a-z_]+)(?::|$)/.exec(note ?? "")?.[1];
+  // An internal error (an API's "400 Invalid image dimensions") means nothing to the user.
+  if (reason === "error") return "Something went wrong on my side, so I stopped.";
   if (reason && SPOKEN[reason]) return SPOKEN[reason]!;
   // A long driver message (a permission, a blocked browser): its first sentence.
   const first = (note || "that didn't work").split(/(?<=[.!?])\s/)[0]!.replace(/^(needs_user|error):\s*/, "");
