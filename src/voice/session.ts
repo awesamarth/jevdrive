@@ -225,7 +225,7 @@ export class VoiceSession {
       const front = this.front;
       if (!s && front && (!t || t.app === front.app)) {
         const browser = resolveBrowser(front.app);
-        s = browser ? await BrowserSurface.selected(browser, front.pid, front.windowId) : await NativeSurface.open(front.app);
+        s = browser ? await BrowserSurface.selected(browser, front.pid, front.windowId) : foreground(await NativeSurface.open(front.app));
       }
       if (!s || !this.idle || version !== this.readVersion) return;
       if (this.target?.app === s.appName) this.target.surface ??= s;
@@ -631,7 +631,7 @@ export class VoiceSession {
       return this.target.surface!;
     }
     // The tab the user is looking at in their own browser (voice: they mean the page in front of them).
-    const surface: Surface = chromium ? await BrowserSurface.open("mine", { browser: chromium.name }) : await NativeSurface.open(want);
+    const surface: Surface = chromium ? await BrowserSurface.open("mine", { browser: chromium.name }) : foreground(await NativeSurface.open(want));
     this.target = { app: want, surface };
     return surface;
   }
@@ -753,6 +753,12 @@ const SPOKEN: Record<string, string> = {
   step_budget: "That took too many steps, so I stopped.",
   action_failed: "That click didn't go through.",
 };
+/** Voice works in the app the user is watching: real input there (see NativeSurface.foreground). */
+function foreground(s: NativeSurface): NativeSurface {
+  s.foreground = true;
+  return s;
+}
+
 export function spokenFailure(note?: string): string {
   if (note?.startsWith("not sent: a text field")) return "A text box has the keyboard focus, so I didn't press that key.";
   const reason = /^([a-z_]+)(?::|$)/.exec(note ?? "")?.[1];

@@ -66,6 +66,12 @@ export class NativeSurface implements Surface {
     return NativeSurface.open(ref.app, windowTitle);
   }
 
+  /**
+   * Real keystrokes and clicks when the app is the one in front (voice: the user is watching it). Off for
+   * agents: they work in the background and must never take over the user's pointer or keyboard.
+   */
+  foreground = false;
+
   get appName() {
     return this.win.app_name;
   }
@@ -363,7 +369,7 @@ export class NativeSurface implements Surface {
     // Some apps never move accessibility focus into a field (Qt: DaVinci Resolve's fields stay "AXWindow"
     // focused after a click), so Cua won't type in the background. If the app is the one in front (the
     // user is looking at it), click the field and type as real keystrokes, replacing what it held.
-    if (!res.ok && field && /no_focused_text_input|target_focus_unconfirmed/.test(refused?.code ?? "") && await cua.isFrontmost(this.win.pid)) {
+    if (!res.ok && field && /no_focused_text_input|target_focus_unconfirmed/.test(refused?.code ?? "") && this.foreground && await cua.isFrontmost(this.win.pid)) {
       const fg = { ...at, delivery_mode: "foreground", post_action_wait: "none" };
       res = await run([
         { click: { ...at, element_token: `${this.last!.snapshotId}:${field.index}`, post_action_wait: "none" } },
@@ -409,7 +415,7 @@ export class NativeSurface implements Surface {
       // A click from a screenshot lands on what is drawn there, which isn't always the app's own view (the
       // Open panel's file list is drawn by a system service and ignores a background click). With the app
       // in front, where the user is looking, it is a real click.
-      const front = await cua.isFrontmost(this.win.pid);
+      const front = this.foreground && await cua.isFrontmost(this.win.pid);
       const r = await cua.call("click", { pid: this.win.pid, window_id: this.win.window_id, x, y, capture_id: captureId, post_action_wait: "none", ...(front ? { delivery_mode: "foreground" } : {}) });
       return { ok: true, message: r.summary, obs: await this.settle(before, await this.observe()) };
     } catch (e) {
