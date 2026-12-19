@@ -18,7 +18,7 @@ import type { Surface } from "../surface/types";
 import { makeBrain, type Brain, type Turn } from "./brain";
 import pkg from "../../package.json";
 import { searchQuery, searchTask, systemPrompt, Utterance, type Command } from "./planner";
-import { appAliases, appAt, clause, literalSearch, namedControl, searchResult, words } from "./reflex";
+import { appAliases, appAt, clause, literalSearch, namedControl, quickCommand, searchResult, words } from "./reflex";
 
 const run = promisify(execFile);
 
@@ -108,6 +108,7 @@ export class VoiceSession {
       context: () => this.context(),
       issue: (cmd) => this.issue(cmd, entry),
       local: (text) => this.localPlan(entry, text),
+      quick: (segment) => this.quick(segment),
       log: (e) => this.send(e as VoiceEvent),
     }, id);
     this.utterance = u;
@@ -145,6 +146,16 @@ export class VoiceSession {
     }
     // No click reflex: plans run at each pause now, and a reflex press plus the plan's own click would press
     // twice (it also pressed YouTube's "You" on "why are you ...").
+  }
+
+  /** A browser command said on its own (reflex.ts quickCommand), with a browser in front or being worked in. */
+  private quick(segment: string): Command | undefined {
+    const q = quickCommand(segment);
+    if (!q) return;
+    const inBrowser = this.target?.surface?.kind === "browser" || !!resolveBrowser(this.front?.app ?? "");
+    if (!inBrowser) return;
+    this.reflexes.did.push(q.what);
+    return q.keys ? { op: "keys", keys: q.keys } : { op: "task", goal: `Click ${q.click}`, once: true };
   }
 
   /** Consume a literal instruction only after any preceding navigation has completed. */

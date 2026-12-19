@@ -111,6 +111,8 @@ export interface PlannerIO {
   issue: (cmd: Command) => void;
   /** A complete literal instruction on a known surface. Pure; called again at commit. */
   local?: (text: string) => Command | "handled" | undefined;
+  /** A command said on its own in the new words (reflex.ts quickCommand): runs without the brain. */
+  quick?: (segment: string) => Command | undefined;
   log?: (event: Record<string, unknown>) => void;
 }
 
@@ -218,6 +220,15 @@ export class Utterance {
       this.ahead?.controller.abort();
       this.ahead = undefined;
       if (local !== "handled") this.run([local]);
+      this.markPlanned(words, text);
+      return;
+    }
+    const quick = this.io.quick?.(text);
+    if (quick) {
+      this.ahead?.controller.abort();
+      this.ahead = undefined;
+      this.io.log?.({ type: "reflex", kind: "quick", utterance: this.id, cmd: quick });
+      this.run([quick]);
       this.markPlanned(words, text);
       return;
     }

@@ -9,6 +9,35 @@
 //   search  only an explicit, self-contained query on a page with a known search field. Leave
 //           corrections, site selection and compound requests to the brain.
 
+/**
+ * A browser command said on its own: the whole segment up to a pause is exactly one of these (a polite
+ * prefix or "please" aside). Anything around it ("why did you go back", "go back to the email and reply")
+ * is not a quick command: the brain gets it. No LLM: runs at the pause, ~0.1 s instead of ~1.5–2 s.
+ * Keys are browser-wide shortcuts (cmd/ctrl), which act wherever focus is; never a plain letter.
+ */
+const QUICK: [RegExp, QuickCommand][] = [
+  [/^(?:go )?back$/, { keys: "cmd+[", what: "went back" }],
+  [/^(?:go )?forward$/, { keys: "cmd+]", what: "went forward" }],
+  [/^(?:reload|refresh)(?: (?:the|this) page)?$/, { keys: "cmd+r", what: "reloaded the page" }],
+  [/^(?:open )?(?:a )?new tab$/, { keys: "cmd+t", what: "opened a new tab" }],
+  [/^close (?:this|the|that) tab$/, { keys: "cmd+w", what: "closed the tab" }],
+  [/^(?:go to )?(?:the )?next tab$/, { keys: "ctrl+tab", what: "switched to the next tab" }],
+  [/^(?:go to )?(?:the )?previous tab$/, { keys: "ctrl+shift+tab", what: "switched to the previous tab" }],
+  [/^close (?:the |this |that )?(?:pop ?up|popup|menu|dialog)$/, { keys: "escape", what: "closed the popup" }],
+  [/^scroll down$/, { keys: "pagedown", what: "scrolled down" }],
+  [/^scroll up$/, { keys: "pageup", what: "scrolled up" }],
+  [/^pause(?: (?:the|this|that) video)?$/, { click: "Pause", what: "paused the video" }],
+  [/^(?:play|resume)(?: (?:the|this|that) video)?$/, { click: "Play", what: "played the video" }],
+];
+export interface QuickCommand { keys?: string; click?: string; what: string }
+
+export function quickCommand(segment: string): QuickCommand | undefined {
+  let w = norm(segment).replace(/^(?:(?:okay|ok|now|and|then|please|hey|yo)\s+)*/, "")
+    .replace(/^(?:can|could|would|will) you\s+(?:please\s+)?/, "")
+    .replace(/(?:\s+(?:please|now|again))+$/, "");
+  return QUICK.find(([re]) => re.test(w))?.[1];
+}
+
 export function literalSearch(text: string): string | undefined {
   const q = /^(?:please +)?search +(?:for +)?([\p{L}\p{N}][\p{L}\p{N} '’-]*?)[.?!]?$/iu.exec(text.trim())?.[1]?.trim();
   if (!q || /\b(?:and|or|then|also|but|not|no|don['’]?t|never|instead|rather|actually|sorry|oops|wait|cancel|stop|please|i mean|never mind|on|in|using|with|for|it|that|this|again|search|open|click|play|show|tell|send|type|find|summari[sz]e)\b/i.test(q)) return;
