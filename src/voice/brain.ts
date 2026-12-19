@@ -17,8 +17,11 @@ export interface BrainConfig {
   api_key?: string;
   /** A shell command that prints the key (password managers, `pi auth print-bearer-token ...`). */
   api_key_cmd?: string;
-  /** openai: reasoning effort (default "low": fastest that every OpenAI model accepts). */
+  /** openai: reasoning effort (default "low": fastest that every OpenAI model accepts). compatible: sent as
+   * OpenRouter's `reasoning.effort` only when set. */
   effort?: string;
+  /** compatible: extra request fields (OpenRouter `provider` routing, ...). */
+  extra?: Record<string, unknown>;
 }
 
 /** A conversation turn. The last one is the user's. */
@@ -143,7 +146,12 @@ async function compatible(c: BrainConfig, model: string, key: Key, system: strin
     signal,
     redirect: "error",
     headers: { ...(k ? { authorization: `Bearer ${k}` } : {}), "content-type": "application/json" },
-    body: JSON.stringify({ model, stream: true, temperature: 0, messages: [{ role: "system", content: system }, ...input.map((t) => ({ role: t.role, content: t.text }))] }),
+    body: JSON.stringify({
+      model, stream: true, temperature: 0,
+      messages: [{ role: "system", content: system }, ...input.map((t) => ({ role: t.role, content: t.text }))],
+      ...(c.effort ? { reasoning: { effort: c.effort } } : {}),
+      ...c.extra,
+    }),
   });
   await sse(res, (data) => {
     if (data === "[DONE]") return;

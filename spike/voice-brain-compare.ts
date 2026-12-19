@@ -43,7 +43,12 @@ const CASES: [string, string][] = values.live ? LIVE : SPEECH.map((t) => [t, "Fi
 const APPS = ["Finder", "Google Chrome", "Brave Browser", "Safari", "Calculator", "Notes", "System Settings", "Mail", "Messages", "Music", "Photos", "Preview", "TextEdit", "Terminal", "Calendar", "Reminders", "Maps", "App Store", "Xcode", "Visual Studio Code", "Slack", "Discord", "Spotify", "Notion", "WhatsApp", "Telegram", "Zoom", "Activity Monitor", "Keynote", "Pages", "Numbers", "FaceTime", "Weather", "Clock", "Books", "Podcasts", "QuickTime Player"];
 
 const brain = values.model
-  ? makeBrain({ provider: "compatible", model: values.model, base_url: values["base-url"] ?? "http://127.0.0.1:8080/v1" })
+  ? makeBrain({
+      provider: "compatible", model: values.model, base_url: values["base-url"] ?? "http://127.0.0.1:8080/v1",
+      // OpenRouter etc.: JEVDRIVE_BRAIN_API_KEY_CMD="cat ~/.config/openrouter/api-key", JEVDRIVE_BRAIN_EFFORT, JEVDRIVE_BRAIN_EXTRA='{"provider":{"sort":"latency"}}'
+      api_key_cmd: process.env.JEVDRIVE_BRAIN_API_KEY_CMD, effort: process.env.JEVDRIVE_BRAIN_EFFORT,
+      extra: process.env.JEVDRIVE_BRAIN_EXTRA ? JSON.parse(process.env.JEVDRIVE_BRAIN_EXTRA) : undefined,
+    })
   : makeBrain();
 const system = systemPrompt({ host: "Clicky, a voice app on the user's Mac", brain: await brain.about(), engine: "jevdrive", os: "macOS", apps: APPS, browsers: ["Google Chrome", "Brave Browser"] });
 const fmt = (c: Command) => JSON.stringify(c).replace(/"op":/, "").slice(0, 110);
