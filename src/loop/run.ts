@@ -103,6 +103,9 @@ export interface RunRecord {
 }
 
 
+/** Below this, a click placed from a screenshot is not made (see visionStep). */
+const MIN_BOX_CONFIDENCE = 0.5;
+
 export const DEFAULT_OPTIONS: RunOptions = { maxSteps: 12, minConfidence: 0.35, vision: "auto" };
 
 export function resolveRunOptions(overrides?: Partial<RunOptions>, previous?: Partial<RunOptions>): RunOptions {
@@ -833,6 +836,14 @@ async function visionStep(
     return { stop: { status: next === "model_complete" ? "unverified" : "handoff", reason: next } };
   }
 
+  // Jev's own confidence in where to click. Labelled past clicks (Dec 19): wrong ones at 0.21 (a screenshot
+  // file instead of the video asked for) and 0.44 (the gap beside Pause); right ones at 0.27, 0.66 and 0.9+.
+  if (boxConfidence !== null && boxConfidence < MIN_BOX_CONFIDENCE) {
+    r.history.push(`did not click: unsure where on the screen the goal's target is (${boxConfidence.toFixed(2)})`);
+    r.screenshot = screenshot;
+    await record();
+    return { stop: { status: "handoff", reason: "low_confidence" } };
+  }
   const fx = (box.left + box.right) / 2;
   const fy = (box.top + box.bottom) / 2;
   const where = `${describeSpot(fx, fy)} (${Math.round(fx * 100)}% across, ${Math.round(fy * 100)}% down)`;

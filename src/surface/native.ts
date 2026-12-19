@@ -82,6 +82,7 @@ export class NativeSurface implements Surface {
   private toObs(state: cua.WindowState): Observation {
     let text = windowOnly(state.tree_markdown ?? "");
     this.win.title = String(state.window_title ?? this.win.title);
+    this.focusedWindow = typeof (state as any).focused_window_id === "number" ? (state as any).focused_window_id : undefined;
     // Only what is on screen in a list: items scrolled out of view are in the tree but can't be acted on.
     const frames = new Map((state.elements ?? []).map((e) => [e.element_index, e.frame] as const));
     this.frames = new Map([...frames].filter((e): e is [number, Frame] => !!e[1]));
@@ -207,7 +208,8 @@ export class NativeSurface implements Surface {
   /** A read while waiting for change: a dialog that comes up late (Resolve's File > New Project… shows its
    * panel 0.5-1.4 s after the menu returns) is a change, in the window the user now faces. */
   private async watchRead(): Promise<Observation> {
-    return (await this.followWindow()) ?? this.observe();
+    const obs = await this.observe();
+    return (await this.followWindow()) ?? obs;
   }
 
   async awaitChange(budgetMs: number): Promise<Observation | undefined> {
@@ -256,7 +258,8 @@ export class NativeSurface implements Surface {
         if (e instanceof cua.NeedsUserError) throw e;
         return { ok: false, message: e instanceof Error ? e.message.slice(0, 300) : String(e) };
       }
-      return { ok: true, obs: (c.input.submit ? await this.followWindow() : undefined) ?? await this.observe() };
+      const obs = await this.observe();
+      return { ok: true, obs: (c.input.submit ? await this.followWindow() : undefined) ?? obs };
     }
     if ((c.kind !== "click" && c.kind !== "open") || !this.last) return { ok: false, message: `unsupported action ${c.kind}` };
     const act = await cua.clickAndObserve(this.win, `${this.last.snapshotId}:${c.index}`, c.kind === "open" ? "double_click" : "click");
@@ -272,10 +275,14 @@ export class NativeSurface implements Surface {
       if (before === undefined || unindexed(now.text) === unindexed(before)) return { ok: false, message: step?.message, retryable: before !== undefined };
       return { ok: true, message: `Cua reported an error, but the window changed: ${step?.message ?? ""}`.slice(0, 300), obs: now };
     }
+    const read = this.toObs(act.state);
     const followed = await this.followWindow();
     if (followed) return { ok: true, message: act.steps[0]?.message, obs: followed };
-    return { ok: true, message: act.steps[0]?.message, obs: await this.settle(before, this.toObs(act.state)) };
+    return { ok: true, message: act.steps[0]?.message, obs: await this.settle(before, read) };
   }
+
+  /** The app's focused window at the latest read (Cua's focused_window_id). */
+  private focusedWindow?: number;
 
   /** Windows of the app on screen at the last look (to tell a window an action brought up from one already there). */
   private known = new Set<number>();
@@ -286,6 +293,9 @@ export class NativeSurface implements Surface {
    * now faces. Without this the run kept reading the old window, saw nothing change, and stopped (Dec 19).
    */
   private async followWindow(waitMs = 0, emptied = false): Promise<Observation | undefined> {
+    // The latest read says which window the app has focused: still this one, nothing to look for (no window
+    // list per action). Unknown (an older Cua) or another window: check the list.
+    if (!waitMs && !emptied && this.focusedWindow === this.win.window_id) return undefined;
     const started = performance.now();
     let windows: any[], current: any, front: any;
     const seen = this.known;
@@ -332,7 +342,8 @@ export class NativeSurface implements Surface {
       if (e instanceof cua.NeedsUserError) throw e;
       return { ok: false, message: e instanceof cua.CuaError ? String((e.payload as any)?.refusal?.message ?? e.message).slice(0, 300) : String(e) };
     }
-    return { ok: true, obs: (await this.followWindow()) ?? await this.settle(before, await this.observe()) };
+    const read = await this.observe();
+    return { ok: true, obs: (await this.followWindow()) ?? await this.settle(before, read) };
   }
 
   /** A read taken straight after an action. If the window looks the same, read again briefly (the
@@ -341,10 +352,10 @@ export class NativeSurface implements Surface {
     const same = (o: Observation) => before !== undefined && unindexed(o.text) === unindexed(before);
     for (let waited = 0, backoff = 40; same(obs) && waited < SETTLE_MS; waited += backoff, backoff = Math.min(backoff * 2, 120)) {
       await sleep(backoff);
+      obs = await this.observe();
       // A dialog the action opened can appear a moment later, as a window of its own.
       const followed = await this.followWindow();
       if (followed) return followed;
-      obs = await this.observe();
     }
     return obs;
   }
