@@ -96,6 +96,8 @@ export class VoiceSession {
   begin(): void {
     // A request the user already finished keeps planning (its last command may still be on the way).
     if (this.utterance && !this.utterance.heard) this.utterance.close();
+    // Wakes an idle brain while the user speaks (terra after 30 min idle: 4.9 s cold, 1.3 s warmed).
+    this.brain.warm(this.system);
     const id = ++this.utterances;
     this.t0 = performance.now();
     const entry: Entry = { said: "", commands: [] };

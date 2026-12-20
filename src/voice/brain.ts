@@ -38,7 +38,18 @@ export interface Brain {
   about(): Promise<string>;
   /** Stream one reply; `onText` gets each delta. Resolves with the whole text. */
   stream(system: string, input: string | Turn[], onText: (delta: string) => void, signal?: AbortSignal): Promise<string>;
+  /** The user pressed the key: if this brain has been idle for a while, a tiny request with the system
+   * prompt wakes it before the real one (never awaited). */
+  warm(system: string): void;
 }
+
+/** Idle longer than this: warm up at the next key press. Ollama unloads a model and Anthropic's prompt
+ * cache expires after 5 min; ChatGPT-plan terra was 4.9 s cold after 30 min, 1.3 s after a warm-up. */
+const WARM_AFTER_MS = 4 * 60_000;
+/** A warm-up is cut off after this (one streamed for 173 s on OpenRouter Helium, Dec 20). */
+const WARM_TIMEOUT_MS = 15_000;
+/** Output cap for a warm-up (OpenAI's minimum is 16). */
+const WARM_TOKENS = 16;
 
 const turns = (input: string | Turn[]): Turn[] => typeof input === "string" ? [{ role: "user", text: input }] : input;
 
@@ -92,9 +103,15 @@ export function makeBrain(c: BrainConfig = brainConfig()): Brain {
     } catch {}
     return `${model} via the ${api}${provider === "openai" ? `, reasoning effort ${c.effort ?? "low"}` : ""}${paid}`;
   };
-  if (provider === "anthropic") return { label, about, stream: (s, u, on, sig) => anthropic(c, model, key, s, turns(u), on, sig) };
-  if (provider === "compatible") return { label, about, stream: (s, u, on, sig) => compatible(c, model, key, s, turns(u), on, sig) };
-  return { label, about, stream: (s, u, on, sig) => openai(c, model, key, s, turns(u), on, sig) };
+  const call = provider === "anthropic" ? anthropic : provider === "compatible" ? compatible : openai;
+  let lastUse = 0;
+  const stream: Brain["stream"] = (s, u, on, sig) => { lastUse = Date.now(); return call(c, model, key, s, turns(u), on, sig); };
+  const warm = (s: string) => {
+    if (Date.now() - lastUse < WARM_AFTER_MS) return;
+    lastUse = Date.now(); // once per idle stretch, however often the key is pressed
+    void call(c, model, key, s, [{ role: "user", text: "Warm-up request: reply with nothing." }], () => {}, AbortSignal.timeout(WARM_TIMEOUT_MS), WARM_TOKENS).catch(() => {});
+  };
+  return { label, about, stream, warm };
 }
 
 type Key = () => Promise<string>;
@@ -115,7 +132,7 @@ async function sse(res: Response, onEvent: (data: string) => void): Promise<void
   }
 }
 
-async function openai(c: BrainConfig, model: string, key: Key, system: string, input: Turn[], on: (d: string) => void, signal?: AbortSignal) {
+async function openai(c: BrainConfig, model: string, key: Key, system: string, input: Turn[], on: (d: string) => void, signal?: AbortSignal, maxTokens?: number) {
   let out = "";
   let failed: string | undefined;
   const res = await fetch(`${c.base_url ?? "https://api.openai.com/v1"}/responses`, {
@@ -133,6 +150,7 @@ async function openai(c: BrainConfig, model: string, key: Key, system: string, i
       stream: true,
       store: false,
       reasoning: { effort: c.effort ?? "low" },
+      ...(maxTokens ? { max_output_tokens: maxTokens } : {}),
     }),
   });
   await sse(res, (data) => {
@@ -145,7 +163,7 @@ async function openai(c: BrainConfig, model: string, key: Key, system: string, i
   return out;
 }
 
-async function compatible(c: BrainConfig, model: string, key: Key, system: string, input: Turn[], on: (d: string) => void, signal?: AbortSignal) {
+async function compatible(c: BrainConfig, model: string, key: Key, system: string, input: Turn[], on: (d: string) => void, signal?: AbortSignal, maxTokens?: number) {
   if (!c.base_url) throw new Error("voice brain: provider \"compatible\" needs base_url");
   const k = await key();
   let out = "";
@@ -164,6 +182,7 @@ async function compatible(c: BrainConfig, model: string, key: Key, system: strin
       }))],
       ...(c.effort ? { reasoning: { effort: c.effort } } : {}),
       ...c.extra,
+      ...(maxTokens ? { max_tokens: maxTokens } : {}),
     }),
   });
   await sse(res, (data) => {
@@ -174,7 +193,7 @@ async function compatible(c: BrainConfig, model: string, key: Key, system: strin
   return out;
 }
 
-async function anthropic(c: BrainConfig, model: string, key: Key, system: string, input: Turn[], on: (d: string) => void, signal?: AbortSignal) {
+async function anthropic(c: BrainConfig, model: string, key: Key, system: string, input: Turn[], on: (d: string) => void, signal?: AbortSignal, maxTokens?: number) {
   let out = "";
   const res = await fetch(`${c.base_url ?? "https://api.anthropic.com"}/v1/messages`, {
     method: "POST",
@@ -182,7 +201,7 @@ async function anthropic(c: BrainConfig, model: string, key: Key, system: string
     redirect: "error",
     headers: { "x-api-key": await key(), "anthropic-version": "2023-06-01", "content-type": "application/json" },
     body: JSON.stringify({
-      model, max_tokens: 1024, stream: true, temperature: 0,
+      model, max_tokens: maxTokens ?? 1024, stream: true, temperature: 0,
       system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }],
       messages: input.map((t) => ({
         role: t.role,
