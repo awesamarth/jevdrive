@@ -132,6 +132,10 @@ const PAUSE_MS = Number(process.env.JEVDRIVE_VOICE_PAUSE_MS ?? 700);
 /** Words this still for this long are planned ahead (not run): a pause on them then has its plan ready. */
 const AHEAD_MS = Number(process.env.JEVDRIVE_VOICE_AHEAD_MS ?? 300);
 
+/** A held (draft) last instruction runs once the user has said nothing more for this long: "go to history"
+ * as the last words waited 7 s for Apple's final transcript (Dec 20). */
+const DRAFT_HOLD_MS = Number(process.env.JEVDRIVE_VOICE_DRAFT_HOLD_MS ?? 2000);
+
 interface Plan {
   text: string;
   controller: AbortController;
@@ -157,6 +161,8 @@ export class Utterance {
   private ahead?: Plan;
   private aheadTimer?: ReturnType<typeof setTimeout>;
   private pauseTimer?: ReturnType<typeof setTimeout>;
+  private draftTimer?: ReturnType<typeof setTimeout>;
+  private lastWordAt = performance.now();
   private chain: Promise<void> = Promise.resolve();
   readonly issued: Command[] = [];
   get isClosed(): boolean { return this.closed; }
@@ -171,8 +177,10 @@ export class Utterance {
   partial(text: string): void {
     if (this.finished || this.closed || norm(text) === norm(this.text)) return;
     this.text = text;
+    this.lastWordAt = performance.now();
     clearTimeout(this.pauseTimer);
     clearTimeout(this.aheadTimer);
+    clearTimeout(this.draftTimer);
     this.pauseTimer = setTimeout(() => this.commit(false), PAUSE_MS);
     this.aheadTimer = setTimeout(() => this.planAhead(), AHEAD_MS);
   }
@@ -183,6 +191,7 @@ export class Utterance {
     this.finished = true;
     clearTimeout(this.pauseTimer);
     clearTimeout(this.aheadTimer);
+    clearTimeout(this.draftTimer);
     this.commit(true);
   }
 
@@ -197,6 +206,7 @@ export class Utterance {
     this.closed = true;
     clearTimeout(this.pauseTimer);
     clearTimeout(this.aheadTimer);
+    clearTimeout(this.draftTimer);
     this.resolveDone();
   }
 
@@ -255,8 +265,21 @@ export class Utterance {
     if (this.closed || !r) return;
     this.io.log?.({ type: "plan", utterance: this.id, ms: Math.round(performance.now() - plan.started), final, cmds: r.cmds.length, draft: !!r.draft });
     this.run(r.cmds);
-    // The last instruction isn't finished: keep its words for the next pause (what ran is remembered).
-    if (r.draft && !final) return;
+    // The last instruction isn't finished: keep its words for the next pause (what ran is remembered). If
+    // nothing more is said, it runs DRAFT_HOLD_MS after the last word.
+    if (r.draft && !final) {
+      const draft = r.draft, at = this.text;
+      clearTimeout(this.draftTimer);
+      this.draftTimer = setTimeout(() => {
+        this.chain = this.chain.then(() => {
+          if (this.closed || this.finished || this.text !== at) return;
+          this.io.log?.({ type: "draft_run", utterance: this.id });
+          this.run([draft]);
+          this.markPlanned(words, text);
+        });
+      }, Math.max(0, this.lastWordAt + DRAFT_HOLD_MS - performance.now()));
+      return;
+    }
     this.markPlanned(words, text);
   }
 
