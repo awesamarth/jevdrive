@@ -129,6 +129,9 @@ export interface PlannerIO {
 
 /** No new words for this long while the key is held: the user paused, so what they said so far is finished. */
 const PAUSE_MS = Number(process.env.JEVDRIVE_VOICE_PAUSE_MS ?? 700);
+/** With a speech engine that marks pauses itself (Hex sends text about once a second, so text that
+ * stops changing for PAUSE_MS isn't a pause), the timer is only a backstop for a missed mark. */
+const MARKED_PAUSE_BACKSTOP_MS = 2500;
 /** Words this still for this long are planned ahead (not run): a pause on them then has its plan ready. */
 const AHEAD_MS = Number(process.env.JEVDRIVE_VOICE_AHEAD_MS ?? 300);
 
@@ -172,16 +175,26 @@ export class Utterance {
   /** Resolves when the final transcript has been planned. */
   readonly done = new Promise<void>((r) => (this.resolveDone = r));
 
-  constructor(private readonly io: PlannerIO, readonly id: number) {}
+  /** `markedPauses`: the speech engine says when the user paused (partial(text, true)). */
+  constructor(private readonly io: PlannerIO, readonly id: number, private readonly markedPauses = false) {}
 
-  partial(text: string): void {
-    if (this.finished || this.closed || norm(text) === norm(this.text)) return;
+  partial(text: string, pause = false): void {
+    if (this.finished || this.closed) return;
+    if (pause) {
+      // The engine heard a pause: plan now (on the words so far), without waiting for a timer.
+      if (norm(text) !== norm(this.text)) { this.text = text; this.lastWordAt = performance.now(); }
+      clearTimeout(this.pauseTimer);
+      clearTimeout(this.aheadTimer);
+      this.commit(false);
+      return;
+    }
+    if (norm(text) === norm(this.text)) return;
     this.text = text;
     this.lastWordAt = performance.now();
     clearTimeout(this.pauseTimer);
     clearTimeout(this.aheadTimer);
     clearTimeout(this.draftTimer);
-    this.pauseTimer = setTimeout(() => this.commit(false), PAUSE_MS);
+    this.pauseTimer = setTimeout(() => this.commit(false), this.markedPauses ? MARKED_PAUSE_BACKSTOP_MS : PAUSE_MS);
     this.aheadTimer = setTimeout(() => this.planAhead(), AHEAD_MS);
   }
 

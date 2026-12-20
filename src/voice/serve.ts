@@ -1,8 +1,9 @@
 // `jevdrive voice`: the voice engine for a UI app (stdio, one JSON object per line each way), and
 // `jevdrive voice --say "..."` to try it from a terminal with simulated speech.
 //
-// In:  {"type":"begin"}                  push-to-talk pressed
-//      {"type":"partial","text":"..."}   live transcript so far
+// In:  {"type":"begin"}                  push-to-talk pressed ("pauses":true: the speech engine marks
+//                                         pauses itself, with "pause":true on a partial)
+//      {"type":"partial","text":"..."}   live transcript so far ("pause":true: the user just paused)
 //      {"type":"final","text":"..."}     push-to-talk released (text optional: the last partial)
 //      {"type":"text","text":"..."}      a typed request
 //      {"type":"cancel"}                 stop everything (double Escape)
@@ -44,8 +45,8 @@ export async function serveVoice(): Promise<void> {
     let m: any;
     try { m = JSON.parse(line); } catch { return write({ type: "error", where: "input", message: "not JSON" }); }
     try {
-      if (m.type === "begin") s.begin();
-      else if (m.type === "partial" && typeof m.text === "string") s.partial(m.text);
+      if (m.type === "begin") s.begin(m.pauses === true);
+      else if (m.type === "partial" && typeof m.text === "string") s.partial(m.text, m.pause === true);
       else if (m.type === "final") s.final(typeof m.text === "string" ? m.text : undefined);
       else if (m.type === "text" && typeof m.text === "string") s.text(m.text);
       else if (m.type === "cancel") s.cancel();
