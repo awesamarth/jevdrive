@@ -163,13 +163,8 @@ export class VoiceSession {
     const surface = await this.surfaceFor().catch(() => undefined);
     const win = surface?.ref() ?? (this.front ? { pid: this.front.pid, window_id: this.front.windowId } : undefined);
     if (!win) return "FAILED:no window to look at";
-    const { json, images } = await cua.callWithImages<{ capture_id?: string; screenshot_width?: number; screenshot_height?: number }>("get_window_state", {
-      pid: win.pid, window_id: win.window_id, include_screenshot: true, include_accessibility_tree: false,
-    });
-    const img = images[0];
-    if (!img?.dataBase64 || !json.capture_id) return "FAILED:could not capture the window";
-    const fitted = await fitImage(Buffer.from(img.dataBase64, "base64"), LOOK_WIDTH);
-    this.shot = { pid: win.pid, windowId: win.window_id, captureId: String(json.capture_id), scale: Number(json.screenshot_width) / fitted.width, at: Date.now() };
+    const fitted = await this.capture(win);
+    if (!fitted) return "FAILED:could not capture the window";
     const done = request.commands.filter((c) => c.status !== "queued").map((c) => `${JSON.stringify(c.cmd)} [${c.status}${c.note ? `: ${c.note.slice(0, 120)}` : ""}]`);
     const text = [
       await this.context(),
@@ -206,6 +201,18 @@ export class VoiceSession {
     const cmds = out.split("\n").map((l) => parseLine(l)).filter((p) => p && !p.draft).map((p) => p!.cmd);
     if (!cmds.length) { this.send({ type: "say", id, text: plain }); return; }
     for (const c of cmds) this.issue(c, request);
+  }
+
+  /** A screenshot of a window for the brain (scaled to LOOK_WIDTH); click_at and drag then use its pixels. */
+  private async capture(win: { pid: number; window_id: number }): Promise<{ png: Buffer; width: number; height: number } | undefined> {
+    const { json, images } = await cua.callWithImages<{ capture_id?: string; screenshot_width?: number; screenshot_height?: number }>("get_window_state", {
+      pid: win.pid, window_id: win.window_id, include_screenshot: true, include_accessibility_tree: false,
+    });
+    const img = images[0];
+    if (!img?.dataBase64 || !json.capture_id) return undefined;
+    const fitted = await fitImage(Buffer.from(img.dataBase64, "base64"), LOOK_WIDTH);
+    this.shot = { pid: win.pid, windowId: win.window_id, captureId: String(json.capture_id), scale: Number(json.screenshot_width) / fitted.width, at: Date.now() };
+    return fitted;
   }
 
   /** A browser command said on its own (reflex.ts quickCommand), with a browser in front or being worked in. */
@@ -554,12 +561,16 @@ export class VoiceSession {
         return undefined;
       }
       case "ask": {
+        // The screenshot and the window's text together: the text alone missed what was only drawn (a YouTube
+        // Short's thumbnail and title outside the read part of the page; Dec 20).
         const surface = await this.surfaceFor();
-        const text = screenText(await surface.observe()).join("\n").slice(0, 8000);
+        const [obs, shot] = await Promise.all([surface.observe(), this.capture(surface.ref()).catch(() => undefined)]);
+        const text = screenText(obs).join("\n").slice(0, 8000);
         const answer = await this.brain.stream(
-          "You answer the user's question about their screen out loud, in one or two short sentences, from the screen text below. " +
-            "Plain spoken words: no lists, no markdown. If the screen text doesn't answer it, say so briefly.",
-          `Question: ${cmd.question}\n\nScreen (${surface.appName}):\n${text}`,
+          "You answer the user's question about their screen out loud, in one or two short sentences, from the screenshot and the screen text. " +
+            "Plain spoken words: no lists, no markdown. Who a person is: from names shown with them (title, channel, caption), never from their face. " +
+            "If the screen doesn't answer it, say so briefly.",
+          [{ role: "user", text: `Question: ${cmd.question}\n\nScreen text (${surface.appName}):\n${text}`, ...(shot ? { images: [shot.png.toString("base64")] } : {}) }],
           () => {},
         );
         if (answer.trim()) this.send({ type: "say", id, text: answer.trim() });
