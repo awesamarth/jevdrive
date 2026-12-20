@@ -14,34 +14,63 @@ jevdrive voice --say "open calculator and then multiply twelve by thirty four"
 
 ## Connect a model
 
-The model turns speech into commands. It reads the conversation so far, the live transcript and a short description of what's on screen (the front window's title, the current tab, results of its commands); clicks are chosen by Jev. It knows what it is: its model, the app it runs in, and how it sees and acts, so it can answer questions about itself.
+The model turns speech into commands. It reads the conversation so far, what you said since its last plan and a short description of what's on screen (the front window's title, the current tab, results of its commands); clicks are chosen by Jev. It can ask for a screenshot of the window when it needs to see something. It knows what it is: its model, the app it runs in, and how it sees and acts, so it can answer questions about itself.
 
-- **Your ChatGPT plan:** `jevdrive voice login` (Sign in with ChatGPT). Default model `gpt-6.1-terra`.
-- **A key**, in `~/.jevdrive/config.json`:
+**Your ChatGPT plan** (the default): `jevdrive voice login` (Sign in with ChatGPT). Model `gpt-6.1-terra`, nothing to pay per call.
+
+**Anything else** goes in `~/.jevdrive/config.json` under `voice.brain`. Some examples:
+
+OpenRouter (one key, many models; here Gemini Helium):
 
 ```json
-{
-  "voice": {
-    "brain": { "provider": "openai", "model": "gpt-6.1-terra", "api_key": "sk-..." }
-  }
-}
+{ "voice": { "brain": {
+  "provider": "compatible", "base_url": "https://openrouter.ai/api/v1", "model": "google/gemini-helium",
+  "api_key_cmd": "cat ~/.config/openrouter/api-key", "effort": "low",
+  "extra": { "provider": { "sort": "latency" } }
+} } }
 ```
 
-`provider` is `openai` (Responses API), `anthropic`, or `compatible` (any OpenAI-compatible `/chat/completions`: OpenRouter, Gemini, Groq, Ollama; set `base_url`). Instead of `api_key`, `api_key_cmd` runs a command that prints the key. Environment variables `JEVDRIVE_BRAIN_PROVIDER`, `_MODEL`, `_BASE_URL`, `_API_KEY`, `_API_KEY_CMD`, `_EFFORT` override the file.
+An OpenAI or Anthropic key:
 
-A faster model makes the last command start sooner after you stop talking. Earlier commands already run while you talk.
+```json
+{ "voice": { "brain": { "provider": "openai", "model": "gpt-6.1-terra", "api_key_cmd": "cat ~/.config/openai/api-key" } } }
+{ "voice": { "brain": { "provider": "anthropic", "model": "claude-haiku-5-5", "api_key_cmd": "cat ~/.config/anthropic/api-key" } } }
+```
+
+A model on your Mac (Ollama, LM Studio, llama.cpp server; no key):
+
+```json
+{ "voice": { "brain": { "provider": "compatible", "base_url": "http://127.0.0.1:11434/v1", "model": "qwen3:8b" } } }
+```
+
+Fields:
+
+| Field | Meaning |
+|---|---|
+| `provider` | `openai` (Responses API), `anthropic` (Messages API) or `compatible` (any OpenAI-compatible `/chat/completions`: OpenRouter, Gemini, Groq, Ollama) |
+| `model` | the model id at that provider |
+| `base_url` | the API's address (needed for `compatible`) |
+| `api_key_cmd` | a command that prints the key, run when needed (keeps the key out of the file). Or `api_key` with the key itself |
+| `effort` | reasoning effort, for models that have it (`low` is a good start) |
+| `extra` | extra request fields sent as they are (OpenRouter's `provider` routing, for example) |
+
+Environment variables `JEVDRIVE_BRAIN_PROVIDER`, `_MODEL`, `_BASE_URL`, `_API_KEY`, `_API_KEY_CMD`, `_EFFORT` override the file for one run.
+
+**Speed.** What you wait for after you stop talking is mostly one model call, so a fast model matters. Measured on the same requests (Dec 20, median from the end of speech to the last command): `gpt-6.1-terra` 1.8–2.0 s, Gemini Helium on OpenRouter 1.5–1.7 s. A model that sits idle can be slow to answer its first call (terra: 4.9 s after 30 minutes idle; a local model that was unloaded has to load again), so when you press the key after 4 minutes or more of quiet, voice sends the model a tiny request right away, while you talk. That brought terra's first call down to 1.2–1.3 s. It is sent at most once per quiet stretch, capped at a few tokens and cut off after 15 s, so an accidental press costs almost nothing.
 
 ## How it works
 
-- The transcript is planned as it grows. A brain call starts when a new instruction begins ("... and then") and every half second otherwise, up to two at a time. Each finished command is run at once; commands that build on each other run in order.
-- While you're still talking, the model also drafts the instruction you're in the middle of. When you pause (0.7 s without new words, key still held) or let go on exactly those words, the draft runs without waiting for another model call. So "open Brave … go to YouTube … search for cats", with pauses, acts at each pause.
-- Replies wait until you pause or let go.
-- Reflexes act before the model answers. "Open <app>" (or launch, switch to, go to) opens the app the moment its name is said, for any installed app. When the words just said name something clickable in the window being worked on ("… go to the displays page"), Jev decides in one step, from the window itself, whether to click it now; it acts only when sure. The model is told what the reflexes did.
-- On an HTTPS page with a clearly labelled search field, a simple “search for …” can run locally at pause or release. The exact words come from the transcript. Voice checks the selected page and resolves the field again before typing. Compound requests and corrections still go to the planner. For a search-only command, a changed title containing the query can establish completion without another click or scroll.
-- A site opens in a new tab by default. Say “open example.com in the same tab” to navigate the selected tab instead. This uses Cua's browser navigation, not a page search field. If the tab can't be identified or navigation is refused, Clicky stops rather than opening another tab.
-- A `task` runs jevdrive's normal loop on the current window or tab: Jev picks each click from the accessibility tree, and the task stops when its goal (an end state) is reached. Text that has to be typed always comes from your words, never from Jev.
-- Voice is attended: the window being worked on comes to the front.
-- If a command fails, voice stops that plan and reports the failure. It does not ask the model to retry the request on whatever tab is now selected.
+- Commands run at each pause, not at the end: when you pause (0.7 s without new words, key still held) or let go, the model plans the words said since its last plan. It starts planning a little earlier, on words that have stopped changing, so a pause usually finds its plan ready. So "open Brave … go to YouTube … search for cats", with pauses, acts at each pause.
+- An instruction that could still change ("go to settings" before "… YouTube settings") waits for what follows; if nothing follows, it runs 2 s after your last word.
+- Speech engines that report pauses themselves (Hex) mark each one, and the model plans right then.
+- Reflexes act before the model answers. "Open <app>" (or launch, switch to, go to) opens the app the moment its name is said, for any installed app. In a browser, a few commands said on their own run at the pause without the model: back, forward, reload, new tab, close the tab, next or previous tab, close the popup, scroll up or down, pause or play the video. The model is told what the reflexes did.
+- On an HTTPS page with a clearly labelled search field, a simple "search for …" can run locally at pause or release. The exact words come from the transcript. Voice checks the selected page and resolves the field again before typing. Compound requests and corrections still go to the model.
+- A site opens in a new tab by default. Say "open example.com in the same tab" to navigate the selected tab instead. If the tab can't be identified or navigation is refused, voice stops rather than opening another tab.
+- A `task` runs jevdrive's normal loop on the current window or tab: Jev picks each click from the accessibility tree (in a browser, the page and the bookmarks bar), and the task stops when its goal is reached. Text that has to be typed always comes from your words, never from Jev.
+- Questions about the screen ("what does it say", "who is this") are answered from a screenshot of the window together with its text. A person is named only from names shown with them (a title, a channel, a caption), never from their face.
+- In Mac apps whose content is drawn rather than described to accessibility (video editors, canvases), the model can look at a screenshot and click or drag at a point on it. A task that can't find what to press hands over to the model once, with a screenshot.
+- Voice works in the window you're watching: it comes to the front, and in Mac apps clicks and keys are real input there. (Agents using jevdrive through the CLI or MCP stay fully in the background.)
+- If a command fails, voice stops that plan and tells you in plain words. It does not retry the request on whatever tab is now selected.
 - "Stop", "cancel" or a correction ("no, in Brave") stops running and queued work.
 
 ## Protocol (for apps)
@@ -53,7 +82,7 @@ In:
 | Message | When |
 |---|---|
 | `{"type":"begin"}` | push-to-talk pressed |
-| `{"type":"partial","text":"..."}` | the live transcript so far |
+| `{"type":"partial","text":"..."}` | the live transcript so far. `"marks":true`: this speech engine reports pauses itself; `"pause":true`: the user just paused (plan now) |
 | `{"type":"final","text":"..."}` | push-to-talk released (`text` optional: the last partial) |
 | `{"type":"text","text":"..."}` | a typed request |
 | `{"type":"cancel"}` | stop everything |
@@ -64,14 +93,14 @@ Out (every event has `t`, ms since the request began):
 |---|---|
 | `ready` | started; `brain` names the model |
 | `heard` | the final transcript |
-| `command` | a planned command `{id, cmd}`; `cmd.op` is `app`, `url`, `task`, `keys`, `say` or `stop` |
+| `command` | a planned command `{id, cmd}`; `cmd.op` is `app`, `url`, `task`, `keys`, `ask`, `look`, `click_at`, `drag`, `say` or `stop` |
 | `start` / `done` | a command began / ended (`status`: `done`, `failed`, `stopped`; `note`) |
 | `point` | about to act on an element: `label`, `kind`, `frame` (screen points, top-left origin of the main display) |
 | `step` | what the last action did |
 | `say` | something to say out loud |
 | `idle` | no work left |
 | `planned` | everything said in a request has been planned (`commands`: how many) |
-| `reflex` | a reflex fired before the model: `kind` `app` (with `app`), `click` (with `label`), or `search` (at pause or release) |
+| `reflex` | a reflex fired before the model: `kind` `app` (with `app`) or `quick` (with `cmd`) |
 | `plan`, `plan_call`, `error` | timings and problems |
 
 Every message in and out is also appended, with the time, to `~/.jevdrive/voice.log`.
