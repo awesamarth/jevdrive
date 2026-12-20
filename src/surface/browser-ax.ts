@@ -4,7 +4,8 @@
 // Why: on long pages semantic_v2 costs ~2.5 s per read (Wikipedia's Calculator article, every
 // read), while Chrome's AX tree costs ~2.4 s once per browser process (Chrome turning accessibility
 // on) and then ~0.03–0.5 s per read, on any page. Only elements inside the page's web area
-// (`in_web_content`) are used: never the tab strip (other tabs' titles), toolbar or menus.
+// (`in_web_content`) are used, plus the bookmarks bar: never the tab strip (other tabs' titles), toolbar or
+// menus.
 import type { BrowserSnapshot } from "./browser-readiness";
 import type { PageLinkRef } from "./link-search";
 
@@ -86,8 +87,21 @@ export function axSnapshot(read: AxRead, url?: string): BrowserSnapshot {
   const byIndex = new Map(els.map((e) => [e.element_index, e]));
   const inPage = els.filter((e) => e.in_web_content && e !== web);
   const refs: PageLinkRef[] = [];
-  const content: { ref?: string; role: string; name?: string; visibility?: string }[] = [];
   const lines: string[] = [];
+  // The bookmarks bar: the toolbar drawn right on top of the page (found by place, not by its localized
+  // name). Its bookmarks are what the user sees and asks for ("open the Reddit bookmark": Jev only had the
+  // page and couldn't find it, Dec 20). Pressed with AXPress (they are outside the page).
+  const bar = els.find((e) => e.role === "AXToolbar" && !e.in_web_content && e.frame && e.frame.w >= view.w * 0.5 &&
+    Math.abs(e.frame.y + e.frame.h - view.y) <= 8);
+  if (bar) {
+    const marks = els.filter((e) => e.parent_index === bar.element_index && (e.role === "AXButton" || e.role === "AXPopUpButton") &&
+      e.actions?.includes("AXPress") && nameOf(e));
+    for (const e of marks) {
+      refs.push({ ref: e.element_token, name: nameOf(e), role: "bookmark", actions: ["click"], visibility: "in_viewport", states: { disabled: false }, ...(e.frame ? { frame: e.frame } : {}) });
+      lines.push(`- bookmark ${JSON.stringify(nameOf(e))}`);
+    }
+  }
+  const content: { ref?: string; role: string; name?: string; visibility?: string }[] = [];
   let offscreen = 0;
   for (const e of inPage) {
     const vis = visibility(e.frame, view);
