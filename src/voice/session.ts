@@ -32,7 +32,7 @@ export type VoiceEvent = Record<string, unknown> & { type: string };
 
 interface App { name: string; bundle_id?: string; pid?: number; running?: boolean; active?: boolean }
 
-interface Entry { said: string; navigation?: string; commands: { cmd: Command; status: string; note?: string }[]; looks?: number; handedOver?: boolean }
+interface Entry { said: string; navigation?: string; commands: { cmd: Command; status: string; note?: string }[]; looks?: number; handedOver?: boolean; explained?: boolean }
 
 export class VoiceSession {
   private brain: Brain;
@@ -184,6 +184,27 @@ export class VoiceSession {
       if (p && !p.draft) this.issue(p.cmd, request);
     }
     return undefined;
+  }
+
+  /** A failure with no fixed sentence ("no window for ultraclicky" was read out as is): the brain, which
+   * knows the request, says what happened in plain words or does it another way. Once per request. */
+  private async explainFailure(cmd: Command, id: number, note: string | undefined, request?: Entry): Promise<void> {
+    const plain = "That didn't work, so I stopped.";
+    if (!request || request.explained) { this.send({ type: "say", id, text: plain }); return; }
+    request.explained = true;
+    const text = [
+      await this.context(),
+      `The user said: ${JSON.stringify(request.said)}`,
+      `This command failed: ${JSON.stringify(cmd)} (${(note ?? "no reason given").slice(0, 300)}).`,
+      "Tell the user in one short plain sentence what happened, with no error text or internal names (say), or write commands that do the request another way.",
+    ].join("\n");
+    let out = "";
+    try {
+      await this.brain.stream(this.system, [...this.turns(), { role: "user", text }], (d) => { out += d; }, AbortSignal.timeout(10_000));
+    } catch { /* falls back to the plain sentence */ }
+    const cmds = out.split("\n").map((l) => parseLine(l)).filter((p) => p && !p.draft).map((p) => p!.cmd);
+    if (!cmds.length) { this.send({ type: "say", id, text: plain }); return; }
+    for (const c of cmds) this.issue(c, request);
   }
 
   /** A browser command said on its own (reflex.ts quickCommand), with a browser in front or being worked in. */
@@ -374,9 +395,9 @@ export class VoiceSession {
           // End this plan. Never turn a failed action into a fresh request against the front tab.
           for (const q of this.queue) q.entry.status = "cancelled";
           this.queue = [];
-          this.send({ type: "say", id: item.id, text: searchQuery(item.cmd)
-            ? "I couldn’t confirm the search, so I stopped."
-            : spokenFailure(note) });
+          const known = searchQuery(item.cmd) ? "I couldn’t confirm the search, so I stopped." : spokenFailure(note);
+          if (known) this.send({ type: "say", id: item.id, text: known });
+          else void this.explainFailure(item.cmd, item.id, note, item.request);
         }
         void this.refreshFront();
       }
@@ -781,15 +802,14 @@ function foreground(s: NativeSurface): NativeSurface {
   return s;
 }
 
-export function spokenFailure(note?: string): string {
+export function spokenFailure(note?: string): string | undefined {
   if (note?.startsWith("not sent: a text field")) return "A text box has the keyboard focus, so I didn't press that key.";
   const reason = /^([a-z_]+)(?::|$)/.exec(note ?? "")?.[1];
   // An internal error (an API's "400 Invalid image dimensions") means nothing to the user.
   if (reason === "error") return "Something went wrong on my side, so I stopped.";
   if (reason && SPOKEN[reason]) return SPOKEN[reason]!;
-  // A long driver message (a permission, a blocked browser): its first sentence.
-  const first = (note || "that didn't work").split(/(?<=[.!?])\s/)[0]!.replace(/^(needs_user|error):\s*/, "");
-  return first.length > 160 ? `${first.slice(0, 157)}...` : first;
+  // Anything else (a driver message, a permission): the brain says it in plain words (explainFailure).
+  return undefined;
 }
 
 /** A PNG scaled down to at most `width` pixels wide (macOS sips), and its size. */
