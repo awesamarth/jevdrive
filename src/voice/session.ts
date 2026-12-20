@@ -93,7 +93,7 @@ export class VoiceSession {
   // ---- speech in ----------------------------------------------------------------------------
 
   /** Push-to-talk pressed: a new utterance. Work already running keeps running. */
-  begin(pauses = false): void {
+  begin(): void {
     // A request the user already finished keeps planning (its last command may still be on the way).
     if (this.utterance && !this.utterance.heard) this.utterance.close();
     const id = ++this.utterances;
@@ -113,19 +113,19 @@ export class VoiceSession {
       local: (text) => this.localPlan(entry, text),
       quick: (segment) => this.quick(segment),
       log: (e) => this.send(e as VoiceEvent),
-    }, id, pauses);
+    }, id);
     this.utterance = u;
     void this.refreshFront().then(() => this.look());
     this.send({ type: "listening", utterance: id });
   }
 
-  /** `pause`: the speech engine heard the user stop (begin(true)). */
-  partial(text: string, pause = false): void {
+  /** `marks`: the speech engine marks pauses itself; `pause`: it heard the user stop. */
+  partial(text: string, pause = false, marks = false): void {
     if (!this.utterance) this.begin();
     if (this.utterance!.isClosed) return;
     this.history.at(-1)!.said = text;
     this.reflex(text);
-    this.utterance!.partial(text, pause);
+    this.utterance!.partial(text, pause, marks);
   }
 
   /** Act on the words just said, before the brain answers (reflex.ts). */

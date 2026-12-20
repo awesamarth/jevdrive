@@ -175,11 +175,14 @@ export class Utterance {
   /** Resolves when the final transcript has been planned. */
   readonly done = new Promise<void>((r) => (this.resolveDone = r));
 
-  /** `markedPauses`: the speech engine says when the user paused (partial(text, true)). */
-  constructor(private readonly io: PlannerIO, readonly id: number, private readonly markedPauses = false) {}
+  /** The speech engine says when the user paused (partial(text, true)); set by its first partial. */
+  private markedPauses = false;
 
-  partial(text: string, pause = false): void {
+  constructor(private readonly io: PlannerIO, readonly id: number) {}
+
+  partial(text: string, pause = false, marks = false): void {
     if (this.finished || this.closed) return;
+    if (marks) this.markedPauses = true;
     if (pause) {
       // The engine heard a pause: plan now (on the words so far), without waiting for a timer.
       if (norm(text) !== norm(this.text)) { this.text = text; this.lastWordAt = performance.now(); }
