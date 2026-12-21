@@ -214,7 +214,7 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
 
     // 3b. Your browser: attach once, the way a run does, so a blocked permission shows up now and not on
     // the user's first task. macOS 27+ blocks reading the browser's profile folder until the user turns
-    // the browser on for Cua Driver (Privacy & Security); the daemon must then restart to pick it up.
+    // the browser on for the driver app (Privacy & Security); the daemon must then restart to pick it up.
     for (const target of grant && !o.dryRun && running() ? (chosen.length ? chosen : o.ownBrowser ? [undefined] : []) : []) {
       say(`\nChecking ${target?.name ?? "your browser"}. It may ask "Allow remote debugging?": click Allow.`);
       let check = await checkOwnBrowser(target?.name);
@@ -229,7 +229,7 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
       if (!check.ok && check.needsUser && /profile folder/.test(check.message)) {
         say(`\n${check.message}\n`);
         if (process.platform === "darwin") run(["open", "x-apple.systempreferences:com.apple.preference.security?Privacy"]);
-        if (await ask(`Turned ${check.browser} on for Cua Driver? Restart the daemon and check again?`)) {
+        if (await ask(`Turned ${check.browser} on for ${installedDriver()?.shown ?? "the driver"}? Restart the daemon and check again?`)) {
           await closeCua();
           run([c, "stop"]);
           for (let i = 0; i < 40 && running(); i++) await sleep(250);
