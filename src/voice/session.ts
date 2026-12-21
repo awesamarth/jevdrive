@@ -500,7 +500,7 @@ export class VoiceSession {
           this.target = { app: chromium.name };
           if (/blocking|not permitted|grant/i.test(message)) {
             this.blocked.add(chromium.name);
-            this.send({ type: "say", id, text: `I can open pages in ${chromium.name} but can't click in it yet. Allow it once: System Settings › Privacy & Security, turn on ${chromium.name} for Cua Driver Local, then run jevdrive setup --own-browser.` });
+            this.send({ type: "say", id, text: `I can open pages in ${chromium.name} but can't click in it yet. Allow it once: System Settings › Privacy & Security, turn on ${chromium.name} for ${cua.DAEMON_APP_NAME}, then run jevdrive setup --own-browser.` });
             return `FAILED:no permission to work inside ${chromium.name} (the user was told how to allow it; don't retry or reopen the page)`;
           }
           return `opened, but can't work inside ${chromium.name}: ${message}`;
@@ -725,7 +725,7 @@ export class VoiceSession {
       if (r && !/no open window/.test(r.message)) this.checked.add(b.name);
       if (!r || r.ok || !/blocking|not permitted|grant/i.test(r.message)) continue;
       this.blocked.add(b.name);
-      this.send({ type: "permission", browser: b.name, message: `Allow ${b.name}: System Settings › Privacy & Security, turn on ${b.name} for Cua Driver Local, then run jevdrive setup --own-browser. Until then I can open pages in it but not click or type.` });
+      this.send({ type: "permission", browser: b.name, message: `Allow ${b.name}: System Settings › Privacy & Security, turn on ${b.name} for ${cua.DAEMON_APP_NAME}, then run jevdrive setup --own-browser. Until then I can open pages in it but not click or type.` });
     }
   }
 

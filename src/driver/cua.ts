@@ -1,4 +1,4 @@
-// Thin adapter over Cua Driver via @trycua/cua-driver, connected to the CuaDriver.app daemon.
+// Thin adapter over the driver daemon (Poltergeist, jevdrive's build of Cua Driver; or Cua Driver) via @trycua/cua-driver.
 import { existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
@@ -18,11 +18,26 @@ export class CuaError extends Error {
   }
 }
 
-const LOCAL_APP = "/Applications/CuaDriverLocal.app";
-const LOCAL_SOCKET = join(homedir(), "Library/Caches/cua-driver-local/cua-driver-local.sock");
+/** A driver app jevdrive can run: Poltergeist (jevdrive's build of Cua Driver), the earlier jevdrive build,
+ * or upstream Cua Driver. Each has its own daemon socket. */
+export interface DriverApp {
+  path: string; // the .app
+  open: string; // its name for `open -a`
+  bin: string; // its CLI, inside the app
+  socket?: string; // undefined: the SDK's default (upstream Cua)
+  shown: string; // how macOS lists it in Privacy & Security
+}
+const caches = join(homedir(), "Library/Caches");
+export const DRIVERS: DriverApp[] = [
+  { path: "/Applications/Poltergeist.app", open: "Poltergeist", bin: "/Applications/Poltergeist.app/Contents/MacOS/poltergeist-driver", socket: join(caches, "poltergeist/poltergeist.sock"), shown: "Poltergeist" },
+  { path: "/Applications/CuaDriverLocal.app", open: "CuaDriverLocal", bin: "/Applications/CuaDriverLocal.app/Contents/MacOS/cua-driver-local", socket: join(caches, "cua-driver-local/cua-driver-local.sock"), shown: "Cua Driver Local" },
+  { path: "/Applications/CuaDriver.app", open: "CuaDriver", bin: "/Applications/CuaDriver.app/Contents/MacOS/cua-driver", shown: "CuaDriver" },
+];
+/** The driver jevdrive uses: the first one installed. */
+export const installedDriver = (): DriverApp | undefined => DRIVERS.find((d) => existsSync(d.path));
 
 /** The app macOS lists in Privacy & Security for the daemon jevdrive uses. */
-export const DAEMON_APP_NAME = existsSync(LOCAL_APP) && !process.env.JEVDRIVE_CUA_SOCKET ? "Cua Driver Local" : "CuaDriver";
+export const DAEMON_APP_NAME = process.env.JEVDRIVE_CUA_SOCKET ? "the Cua daemon" : installedDriver()?.shown ?? "CuaDriver";
 
 let driver: ReturnType<typeof CuaDriver.connect> | undefined;
 let traceT0: number | undefined;
@@ -32,9 +47,8 @@ let session: Promise<string> | undefined;
 export const grantsOwnBrowser = () => readConfig().own_browser !== false;
 /** The daemon's command line (after the binary). */
 export const daemonArgs = (grant = grantsOwnBrowser()) => ["serve", ...(grant ? ["--grant", "existing-profile"] : [])];
-/** The installed Cua app jevdrive starts its daemon from: its own build, else upstream CuaDriver.app. */
-export const daemonApp = () =>
-  existsSync(LOCAL_APP) ? "CuaDriverLocal" : existsSync("/Applications/CuaDriver.app") ? "CuaDriver" : undefined;
+/** The installed driver app jevdrive starts its daemon from (its `open -a` name). */
+export const daemonApp = () => installedDriver()?.open;
 
 /** Start the daemon through LaunchServices, so macOS attributes its permissions to the app, not to us. */
 export function launchDaemon(grant = grantsOwnBrowser()): boolean {
@@ -60,10 +74,10 @@ let starting: Promise<void> | undefined;
 
 async function getDriver() {
   if (driver) return driver;
-  // jevdrive's Cua build (cua-driver-local: exact new tabs, one-call typing) when installed, else upstream
-  // Cua. JEVDRIVE_CUA_SOCKET picks a daemon's socket explicitly (never started by us).
+  // The installed driver's daemon (Poltergeist when installed). JEVDRIVE_CUA_SOCKET picks a daemon's
+  // socket explicitly (never started by us).
   const explicit = process.env.JEVDRIVE_CUA_SOCKET;
-  const socket = explicit || (existsSync(LOCAL_APP) ? LOCAL_SOCKET : undefined);
+  const socket = explicit || installedDriver()?.socket;
   let d = CuaDriver.connect(socket);
   if (!d.isAvailable() && !explicit && daemonApp()) {
     // Not running: start it (one start for concurrent callers) and wait for its socket.
@@ -78,7 +92,7 @@ async function getDriver() {
     throw new Error(explicit
       ? `No Cua Driver daemon at JEVDRIVE_CUA_SOCKET (${explicit}).`
       : daemonApp()
-        ? `Cua Driver's daemon did not start (tried \`open -g -a ${daemonApp()} --args ${daemonArgs().join(" ")}\`). Run \`jevdrive setup\` to check it.`
+        ? `The driver's daemon did not start (tried \`open -g -a ${daemonApp()} --args ${daemonArgs().join(" ")}\`). Run \`jevdrive setup\` to check it.`
         : "Cua Driver is not installed. Run `jevdrive setup`.");
   }
   return (driver = d);

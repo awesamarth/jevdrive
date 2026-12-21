@@ -1,8 +1,8 @@
 // `jevdrive setup`: one command from zero to working, safe to re-run.
-//  1. Cua Driver: find it, or install jevdrive's build of it (Apple Silicon: a pinned, checksummed
-//     GitHub release), or Cua's official installer (after showing the command).
-//  2. macOS permissions for CuaDriver.app (Cua's own `permissions grant` flow).
-//  3. The Cua daemon: running, optionally with the grant that lets jevdrive use your own browser.
+//  1. The driver: Poltergeist, jevdrive's build of Cua Driver (Apple Silicon: a pinned, checksummed
+//     GitHub release signed with one certificate), else Cua's official installer (after showing the command).
+//  2. macOS permissions for the driver app (its own `permissions grant` flow).
+//  3. The driver daemon: running, optionally with the grant that lets jevdrive use your own browser.
 //  4. TypeSafe API key: checked with one tiny Jev call, saved to ~/.jevdrive/config.json (0600).
 //  5. MCP server registered with each installed agent through its own CLI (Claude Code, Codex /
 //     ChatGPT desktop, Pi), and the jevdrive skill linked where those agents look for skills.
@@ -22,7 +22,7 @@ import { JEV_MODEL } from "./decide/jev";
 import { sleep, which } from "./util/rt";
 import { checkOwnBrowser } from "./surface/browser";
 import { CHROMIUM_BROWSERS, frontmostRunningBrowser, resolveBrowser, type BrowserApp } from "./surface/browsers";
-import { shutdown as closeCua, daemonArgs, daemonHasGrant } from "./driver/cua";
+import { shutdown as closeCua, daemonApp, daemonArgs, daemonHasGrant, installedDriver, DRIVERS } from "./driver/cua";
 
 const MIN_CUA = [0, 73, 7]; // the daemon version tested with the pinned @trycua/cua-driver SDK
 const INSTALL_CMD =
@@ -86,28 +86,26 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
 
   say(`jevdrive setup${o.dryRun ? " (dry run: nothing will be changed)" : ""}\n`);
   try {
-    // 1. Cua Driver -------------------------------------------------------------------------
+    // 1. Driver ------------------------------------------------------------------------------
     let cua = findCua();
-    // jevdrive's build of Cua (exact new tabs, one-call typing, selected-tab detection): Apple Silicon only.
-    const outdated = forkOutdated();
-    if (outdated) {
-      say(`Your jevdrive build of Cua Driver is older than ${FORK.tag}, which this jevdrive needs for faster page reads and safer clicks.\nUpdating replaces ${LOCAL_APP} (downloaded from GitHub, checked against a pinned SHA-256). macOS may ask you to turn on its permissions again.\n`);
-      if (o.dryRun) record("Cua Driver (jevdrive build)", "would-change", `would update to ${FORK.tag}`);
-      else if (await ask("Update it now?")) {
-        await closeCua().catch(() => {});
-        run([`${LOCAL_APP}/Contents/MacOS/cua-driver-local`, "stop"]);
-        const r = await installFork(LOCAL_APP, true);
-        record("Cua Driver (jevdrive build)", r.ok ? "changed" : "failed", r.message);
-      } else record("Cua Driver (jevdrive build)", "skipped", "older build kept; jevdrive falls back to slower reads");
-    }
-    if (process.platform === "darwin" && process.arch === "arm64" && !existsSync(LOCAL_APP)) {
-      say(`jevdrive works best with its own build of Cua Driver (Cua 0.76.2 plus browser fixes; MIT, source:\n  ${FORK.source}).\nIt installs to ${LOCAL_APP}; downloaded from GitHub and checked against a pinned SHA-256.\n`);
-      if (o.dryRun) record("Cua Driver (jevdrive build)", "would-change", `would install ${FORK.tag}`);
-      else if (await ask("Install it now?")) {
-        const r = await installFork(LOCAL_APP);
-        record("Cua Driver (jevdrive build)", r.ok ? "changed" : "failed", r.message);
-        cua = findCua();
-      } else record("Cua Driver (jevdrive build)", "skipped", cua ? "using the Cua Driver already installed" : "not installed");
+    const polt = DRIVERS[0]!, oldBuild = DRIVERS[1]!;
+    if (process.platform === "darwin" && process.arch === "arm64") {
+      const installedVersion = appVersion(polt.path);
+      if (!installedVersion || older(installedVersion, POLTERGEIST.version)) {
+        const update = !!installedVersion;
+        say(update
+          ? `Poltergeist ${installedVersion} is older than ${POLTERGEIST.version}, which this jevdrive needs.\n`
+          : `jevdrive runs on Poltergeist, its own build of Cua Driver (MIT; source: ${POLTERGEIST.source}).\nIt installs to ${polt.path}, downloaded from GitHub and checked against a pinned SHA-256 and its signing certificate.\n`);
+        if (o.dryRun) record("Poltergeist", "would-change", `would ${update ? "update to" : "install"} ${POLTERGEIST.version}`);
+        else if (await ask(update ? "Update it now?" : "Install it now?")) {
+          await closeCua().catch(() => {});
+          for (const d of [polt, oldBuild]) if (existsSync(d.bin)) run([d.bin, "stop"]);
+          const r = await installPoltergeist(polt.path, update);
+          record("Poltergeist", r.ok ? "changed" : "failed", r.message);
+          if (r.ok && existsSync(oldBuild.path)) say(`The earlier jevdrive build at ${oldBuild.path} is no longer used; you can delete it.`);
+          cua = findCua();
+        } else record("Poltergeist", "skipped", cua ? `using ${installedDriver()?.shown ?? cua}` : "not installed");
+      }
     }
     if (!cua) {
       say(`Cua Driver is not installed. jevdrive is built on it. Cua's official installer is:\n\n    ${INSTALL_CMD}\n`);
@@ -125,21 +123,22 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
     const version = run([c, "--version"]).out.trim().split(/\s+/).pop() ?? "";
     if (!atLeast(version, MIN_CUA)) {
       record("Cua Driver", "failed", `version ${version || "?"} is older than ${MIN_CUA.join(".")}; update with \`cua-driver update --apply\``);
-    } else if (!results.some((r) => r.step === "Cua Driver")) {
-      record("Cua Driver", "ok", `${version} (${c})`);
+    } else if (!results.some((r) => r.step === "Cua Driver" || r.step === "Poltergeist")) {
+      record("Driver", "ok", `${installedDriver()?.shown ?? "Cua Driver"} (Cua ${version})`);
     }
 
     // 2. macOS permissions -------------------------------------------------------------------
     if (process.platform === "darwin") {
       const perm = run([c, "permissions", "status"]).out;
       const on = (perm.match(/✅ on/g) ?? []).length;
-      if (on >= 2) record("macOS permissions", "ok", "Accessibility and Screen Recording are on for CuaDriver.app");
-      else if (o.dryRun) record("macOS permissions", "would-change", "would run `cua-driver permissions grant`");
-      else if (await ask("CuaDriver.app needs Accessibility and Screen Recording. Walk through granting them now?")) {
+      const app = installedDriver()?.shown ?? "CuaDriver";
+      if (on >= 2) record("macOS permissions", "ok", `Accessibility and Screen Recording are on for ${app}`);
+      else if (o.dryRun) record("macOS permissions", "would-change", `would ask macOS for ${app}'s permissions`);
+      else if (await ask(`${app} needs Accessibility and Screen Recording. Walk through granting them now?`)) {
         run([c, "permissions", "grant"], { inherit: true });
         const again = (run([c, "permissions", "status"]).out.match(/✅ on/g) ?? []).length;
-        record("macOS permissions", again >= 2 ? "changed" : "failed", again >= 2 ? "granted" : "still missing; run `cua-driver permissions grant`");
-      } else record("macOS permissions", "skipped", "run `cua-driver permissions grant` later");
+        record("macOS permissions", again >= 2 ? "changed" : "failed", again >= 2 ? "granted" : "still missing; run `jevdrive setup` again");
+      } else record("macOS permissions", "skipped", "run `jevdrive setup` again later");
     }
 
     // 3a. Which of your browsers jevdrive may use, with your logins ---------------------------
@@ -185,8 +184,8 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
     const running = () => run([c, "status"]).out.includes("is running");
     const startArgs = daemonArgs(grant);
     const start = async () => {
-      // Through LaunchServices, so macOS attributes the grants to CuaDriver.app (as Cua's SDK does).
-      const appName = existsSync(LOCAL_APP) ? "CuaDriverLocal" : existsSync("/Applications/CuaDriver.app") ? "CuaDriver" : undefined;
+      // Through LaunchServices, so macOS attributes the grants to the driver app (as Cua's SDK does).
+      const appName = daemonApp();
       if (process.platform === "darwin" && appName) {
         run(["open", "-n", "-g", "-a", appName, "--args", ...startArgs], { env: daemonEnv() });
       } else {
@@ -198,19 +197,19 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
     // The grant is given at start only; the running daemon's command line says whether it has it.
     const has = running() ? daemonHasGrant() : undefined;
     if (running() && (has === grant || (has === undefined && !grant))) {
-      record("Cua daemon", "ok", grant ? "running, may use your browser" : "running");
+      record("Driver daemon", "ok", grant ? "running, may use your browser" : "running");
     } else if (running()) {
       const what = grant ? "so jevdrive can use your browser and its logins" : "without access to your browser";
-      if (o.dryRun) record("Cua daemon", "would-change", `would restart it ${what}`);
-      else if (await ask(`Restart the Cua daemon ${what}? Other agents using Cua lose their session.`)) {
+      if (o.dryRun) record("Driver daemon", "would-change", `would restart it ${what}`);
+      else if (await ask(`Restart the driver daemon ${what}? Other agents using it lose their session.`)) {
         run([c, "stop"]);
         for (let i = 0; i < 40 && running(); i++) await sleep(250);
-        record("Cua daemon", (await start()) ? "changed" : "failed", `restarted \`cua-driver ${startArgs.join(" ")}\``);
-      } else record("Cua daemon", "skipped", grant ? "running without access to your browser" : "running with access to your browser");
+        record("Driver daemon", (await start()) ? "changed" : "failed", `restarted \`${installedDriver()?.open ?? "cua-driver"} ${startArgs.join(" ")}\``);
+      } else record("Driver daemon", "skipped", grant ? "running without access to your browser" : "running with access to your browser");
     } else if (o.dryRun) {
-      record("Cua daemon", "would-change", `would start \`cua-driver ${startArgs.join(" ")}\``);
+      record("Driver daemon", "would-change", `would start \`${installedDriver()?.open ?? "cua-driver"} ${startArgs.join(" ")}\``);
     } else {
-      record("Cua daemon", (await start()) ? "changed" : "failed", `started \`cua-driver ${startArgs.join(" ")}\``);
+      record("Driver daemon", (await start()) ? "changed" : "failed", `started \`${installedDriver()?.open ?? "cua-driver"} ${startArgs.join(" ")}\``);
     }
 
     // 3b. Your browser: attach once, the way a run does, so a blocked permission shows up now and not on
@@ -331,40 +330,46 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
 // ---- pieces ------------------------------------------------------------------------------------
 
 /** jevdrive's Cua build, when installed: jevdrive's driver talks to its daemon (driver/cua.ts). */
-const LOCAL_APP = "/Applications/CuaDriverLocal.app";
-
-const FORK = {
-  tag: "cua-0.76.2-jd.3",
-  url: "https://github.com/awesamarth/jevdrive/releases/download/cua-0.76.2-jd.3/CuaDriverLocal-macos-arm64.zip",
-  sha256: "8bbd8911b4e4e8313e2b6b1e603b0616d53a0aa01894caebd182226d1161fb2e",
-  source: "https://github.com/awesamarth/cua/tree/jevdrive",
-  marker: "browser_close_tab", // first shipped in jd.3; older builds lack it
+const POLTERGEIST = {
+  version: "0.1.0",
+  url: "https://github.com/awesamarth/poltergeist/releases/download/v0.1.0/Poltergeist-0.1.0-macos-arm64.zip",
+  sha256: "66dd384af1bf50c5b5250d2c6ff8cff189a4a78b064bae3e2f6e8f5babffbc1b",
+  // SHA-1 of the "Poltergeist (awesamarth)" signing certificate: every release is signed with it, so macOS
+  // keeps the app's permissions across updates.
+  certificate: "7cde2d3a21a63adf6025a36e3ad377cb2ea2d119",
+  source: "https://github.com/awesamarth/poltergeist",
 };
 
-/** An installed jevdrive Cua build older than FORK: it lacks FORK.marker (a tool new in FORK). Reading the
- * tool list doesn't need the daemon. A local build that has it counts as current. */
-function forkOutdated(): boolean {
-  if (!existsSync(LOCAL_APP)) return false;
-  const tools = run([`${LOCAL_APP}/Contents/MacOS/cua-driver-local`, "list-tools"]);
-  return tools.code === 0 && !tools.out.split("\n").some((l) => l.startsWith(`${FORK.marker}:`));
+/** An app's CFBundleShortVersionString, or undefined when it isn't installed. */
+function appVersion(app: string): string | undefined {
+  if (!existsSync(app)) return undefined;
+  const v = run(["plutil", "-extract", "CFBundleShortVersionString", "raw", "-o", "-", `${app}/Contents/Info.plist`]).out.trim();
+  return v || "0";
 }
+const older = (a: string, b: string) => !atLeast(a, b.split(".").map((x) => parseInt(x, 10)));
 
-/** Download jevdrive's Cua build, check its SHA-256 and signature, put it at `target`. Replaces an
- * existing app only when `replace` (an update), and only after the new one verified. */
-export async function installFork(target: string, replace = false): Promise<{ ok: boolean; message: string }> {
-  const dir = mkdtempSync(join(tmpdir(), "jevdrive-cua-"));
+/** Download Poltergeist, check its SHA-256 and signing certificate, put it at `target`. Replaces an
+ * existing app only when `replace` (an update), and only after the new one verified.
+ * JEVDRIVE_POLTERGEIST_ZIP: a local zip to install instead of the download (testing a release). */
+export async function installPoltergeist(target: string, replace = false): Promise<{ ok: boolean; message: string }> {
+  const dir = mkdtempSync(join(tmpdir(), "jevdrive-poltergeist-"));
   try {
-    const res = await fetch(FORK.url);
-    if (!res.ok) return { ok: false, message: `download failed (HTTP ${res.status}): ${FORK.url}` };
-    const zip = Buffer.from(await res.arrayBuffer());
+    const local = process.env.JEVDRIVE_POLTERGEIST_ZIP;
+    let zip: Buffer;
+    if (local) zip = readFileSync(local);
+    else {
+      const res = await fetch(POLTERGEIST.url);
+      if (!res.ok) return { ok: false, message: `download failed (HTTP ${res.status}): ${POLTERGEIST.url}` };
+      zip = Buffer.from(await res.arrayBuffer());
+    }
     const sum = createHash("sha256").update(zip).digest("hex");
-    if (sum !== FORK.sha256) return { ok: false, message: `checksum mismatch (got ${sum}); not installed` };
-    const file = join(dir, "cua.zip");
+    if (sum !== POLTERGEIST.sha256) return { ok: false, message: `checksum mismatch (got ${sum}); not installed` };
+    const file = join(dir, "poltergeist.zip");
     writeFileSync(file, zip);
     if (run(["ditto", "-x", "-k", file, dir]).code !== 0) return { ok: false, message: "could not unpack the download" };
-    const app = join(dir, "CuaDriverLocal.app");
-    const sig = run(["codesign", "--verify", "--deep", "--strict", app]);
-    if (sig.code !== 0) return { ok: false, message: `the app's signature does not verify: ${sig.err.trim().slice(0, 200)}` };
+    const app = join(dir, "Poltergeist.app");
+    const sig = run(["codesign", "--verify", "--deep", "--strict", `-R=certificate leaf = H"${POLTERGEIST.certificate}"`, app]);
+    if (sig.code !== 0) return { ok: false, message: `the app is not signed with Poltergeist's certificate: ${sig.err.trim().slice(0, 200)}` };
     if (existsSync(target) && !replace) return { ok: false, message: `${target} already exists; left alone` };
     // Copy next to the target first, then swap: a failed copy leaves the old app in place.
     const next = `${target}.new`, old = `${target}.old`;
@@ -372,14 +377,14 @@ export async function installFork(target: string, replace = false): Promise<{ ok
     const copy = run(["ditto", app, next]);
     if (copy.code !== 0) {
       rmSync(next, { recursive: true, force: true });
-      return { ok: false, message: `could not write ${target} (${copy.err.trim().slice(0, 160)}); copy it there yourself from ${FORK.url}` };
+      return { ok: false, message: `could not write ${target} (${copy.err.trim().slice(0, 160)}); copy it there yourself from ${POLTERGEIST.url}` };
     }
     rmSync(old, { recursive: true, force: true });
     if (existsSync(target)) renameSync(target, old);
     renameSync(next, target);
     rmSync(old, { recursive: true, force: true });
     run(["/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", "-f", target]);
-    return { ok: true, message: `${replace ? "updated to" : "installed"} ${FORK.tag} at ${target}` };
+    return { ok: true, message: `${replace ? "updated to" : "installed"} Poltergeist ${POLTERGEIST.version} at ${target}` };
   } catch (e) {
     return { ok: false, message: `download failed: ${e instanceof Error ? e.message : String(e)}` };
   } finally {
@@ -389,7 +394,7 @@ export async function installFork(target: string, replace = false): Promise<{ ok
 
 function findCua(): string | undefined {
   const candidates = [
-    existsSync(LOCAL_APP) ? `${LOCAL_APP}/Contents/MacOS/cua-driver-local` : undefined,
+    installedDriver()?.bin,
     which("cua-driver"),
     join(home, ".local", "bin", "cua-driver"),
     "/Applications/CuaDriver.app/Contents/MacOS/cua-driver",
