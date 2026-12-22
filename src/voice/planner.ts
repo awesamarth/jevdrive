@@ -91,7 +91,7 @@ export function parseLine(line: string): { cmd: Command; draft: boolean } | unde
   if (c?.op === "search" && typeof c.query === "string" && c.query.trim() && !/[\r\n]/.test(c.query)) return { cmd: searchTask(c.query.trim()), draft };
   if (c?.op === "click" && typeof c.target === "string" && c.target.trim()) return { cmd: clickTask(c.target.trim(), typeof c.app === "string" && c.app.trim() ? c.app.trim() : undefined), draft };
   if (!c || typeof c !== "object" || !OPS.has(c.op)) return undefined;
-  if (c.op === "app" && typeof c.name !== "string") return undefined;
+  if (c.op === "app" && !(typeof c.name === "string" && c.name.trim())) return undefined;
   if (c.op === "url" && (typeof c.url !== "string" || !/^https?:\/\//.test(c.url))) return undefined;
   if (c.op === "url" && c.tab !== undefined && c.tab !== "new" && c.tab !== "current") return undefined;
   if (c.op === "task" && typeof c.goal !== "string") return undefined;
@@ -104,7 +104,7 @@ export function parseLine(line: string): { cmd: Command; draft: boolean } | unde
   if (c.op === "click_at" && !point([c.x, c.y])) return undefined;
   if (c.op === "drag" && (!point(c.from) || !point(c.to))) return undefined;
   if (c.op === "look" && c.why !== undefined && typeof c.why !== "string") return undefined;
-  if (c.op === "say" && typeof c.text !== "string") return undefined;
+  if (c.op === "say" && !(typeof c.text === "string" && c.text.trim())) return undefined;
   if (c.op === "ask" && typeof c.question !== "string") return undefined;
   return { cmd: c as Command, draft };
 }
@@ -301,6 +301,9 @@ export class Utterance {
 
   /** These words are planned: remember them and what they gave. */
   private markPlanned(words: number, text: string): void {
+    // A draft waiting from an earlier plan of these words is superseded (Dec 23: four closes planned, then
+    // the stale draft closed a fifth tab, one of the user's).
+    clearTimeout(this.draftTimer);
     this.parts.push({ said: text, cmds: this.issuedFor.splice(0) });
     this.planned = words;
   }
