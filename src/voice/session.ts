@@ -11,8 +11,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { clearDeadLocks } from "../loop/lock";
 import { requestStop, screenText, startRun, summarize, type RunHooks } from "../loop/run";
-import { BrowserSurface, checkOwnBrowser, userTabs } from "../surface/browser";
-import { sleep } from "../util/rt";
+import { BrowserSurface, checkOwnBrowser } from "../surface/browser";
 import { NativeSurface } from "../surface/native";
 import { CHROMIUM_BROWSERS, resolveBrowser } from "../surface/browsers";
 import type { Surface } from "../surface/types";
@@ -55,8 +54,7 @@ export class VoiceSession {
   private aliases = new Map<string, string>();
   /** Browsers macOS doesn't let Cua work inside (no per-app grant yet). */
   private blocked = new Set<string>();
-  /** Tabs jevdrive opened in the user's browser this session, oldest first (Cua's stable tab key). */
-  private openedTabs: { pid: number; app: string; key: string }[] = [];
+
   /** This request's reflexes: what fired, and what they did (told to the brain). */
   private reflexes = { fired: new Set<string>(), apps: new Set<string>(), did: [] as string[], prev: [] as string[] };
   /** Clickable labels of the window work happens in, read while idle (for click reflexes). */
@@ -509,7 +507,6 @@ export class VoiceSession {
           const s = await BrowserSurface.open("mine", { url: cmd.url, browser: chromium.name, tab: "new" });
           this.target = { app: chromium.name, surface: s };
           await this.toFront(s);
-          void this.noteOpenedTab(s.pid);
           return undefined;
         } catch (e) {
           const message = e instanceof Error ? e.message : String(e);
@@ -546,10 +543,8 @@ export class VoiceSession {
         }
         if (keys.length > 1) await cua.call("hotkey", { pid, keys, post_action_wait: "none" });
         else await cua.call("press_key", { pid, key: keys[0], post_action_wait: "none" });
-        if (keys.join("+") === "cmd+t") void this.noteOpenedTab(pid);
         return undefined;
       }
-      case "close_tabs": return this.closeOpenedTabs(cmd.last);
       case "look": return this.lookAndPlan(cmd.why, request);
       case "click_at":
       case "drag": {
@@ -728,40 +723,6 @@ export class VoiceSession {
     const visible = windows.filter(w => w.pid === ref.pid);
     const single = ref.kind === "browser" && visible.length === 1 && visible[0].window_id === ref.window_id;
     await cua.call("bring_to_front", single ? { pid: ref.pid } : { pid: ref.pid, window_id: ref.window_id }).catch(() => {});
-  }
-
-  /** A tab jevdrive just opened (it is the selected one): remember it, after the fact, so opening stays
-   * as fast as the keystroke. Its key appears within a moment; a browser in the background reports no
-   * selected tab, and then it is not remembered (close_tabs won't touch what it can't name). */
-  private async noteOpenedTab(pid: number): Promise<void> {
-    const app = this.apps.find((a) => a.pid === pid)?.name ?? this.target?.app;
-    if (!app || !resolveBrowser(app)) return;
-    for (let i = 0; i < 5; i++) {
-      await sleep(100);
-      const t = await userTabs(pid, app).catch(() => undefined);
-      const active = t?.tabs.filter((x) => x.active === true && x.key);
-      const tab = active?.length === 1 ? active[0]! : undefined;
-      if (tab && !this.openedTabs.some((o) => o.key === tab.key)) { this.openedTabs.push({ pid, app, key: tab.key! }); return; }
-    }
-  }
-
-  /** Close tabs jevdrive opened, newest first: each by its own id, only while it still shows the address
-   * read just before, so the user's tabs are never touched. */
-  private async closeOpenedTabs(last?: number): Promise<string | undefined> {
-    const want = this.openedTabs.slice(-(last ?? this.openedTabs.length)).reverse();
-    if (!want.length) return "FAILED:I haven't opened any tabs in this conversation";
-    let closed = 0;
-    for (const o of want) {
-      const t = await userTabs(o.pid, o.app).catch(() => undefined);
-      const tab = t?.tabs.find((x) => x.key === o.key);
-      this.openedTabs = this.openedTabs.filter((x) => x !== o);
-      if (!t || !tab) continue; // already closed
-      const r = await cua.call<{ status?: string }>("browser_close_tab", { target_id: t.target_id, tab_id: tab.tab_id, ...(tab.url ? { expect_url: tab.url } : {}) })
-        .catch(() => undefined);
-      if (r?.status === "ok") closed++;
-    }
-    const asked = last ?? want.length;
-    return closed === asked ? undefined : closed ? `closed ${closed} of the ${asked}; the others were already closed` : "FAILED:the tabs I opened were already closed";
   }
 
   private async targetPid(): Promise<number | undefined> {

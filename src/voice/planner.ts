@@ -6,7 +6,6 @@ export type Command =
   | { op: "url"; url: string; browser?: string; tab?: "new" | "current" }
   | { op: "task"; goal: string; app?: string; inputs?: { text: string; field?: string; submit?: boolean }[]; reflex?: boolean; once?: boolean }
   | { op: "keys"; keys: string }
-  | { op: "close_tabs"; last?: number }
   | { op: "look"; why?: string }
   | { op: "click_at"; x: number; y: number }
   | { op: "drag"; from: [number, number]; to: [number, number] }
@@ -51,7 +50,6 @@ Reply with commands, one JSON object per line, nothing else:
 {"op":"search","query":"<query>"}  search the current site or app, nothing further. Correct obvious speech recognition errors in names.
 {"op":"task","goal":"<end state>","inputs":[{"text":"<exact text>","submit":true}]}  clicks and typing in the current app or tab, done by the UI agent. When the user names the app ("in Resolve, ..."), the task (and click) carries "app": otherwise it runs in the front window, whatever that is. goal: the end state the user asked for, no further ("search results for cat videos are showing"): only what the final screen shows, never the page it starts from ("the second MrBeast video is open", not "open the second video in the search results": the UI agent would go back to the results). inputs only when typing: the user's words, or text you write for them; submit presses Enter. One task per goal, with the text it needs in its inputs ("create a project called X" is one task with input X, not "create" then "name"). Add "app" for another app.
 {"op":"click","target":"<what to click, as the user said it>","app":"<app, if named>"}  one click on something in the current window ("click the second video", "open the first email", "go to my profile"): one press, then stop. Use task only for goals that take several steps.
-{"op":"close_tabs","last":2}  close tabs you opened yourself in this conversation, newest first; leave out "last" for all of them. Never for tabs the user opened: say you don't know those.
 {"op":"keys","keys":"cmd+t"}  a key or shortcut in the current app. In a browser: back cmd+[, forward cmd+], reload cmd+r, new tab cmd+t, close the tab in front cmd+w (one tab; never several), next tab ctrl+tab, previous tab ctrl+shift+tab, the browser's own history cmd+y, close a popup or menu escape. A plain key (a letter, a digit, space) types into a focused text field, so it is refused while one has focus. Play or pause a video: click its Pause/Play button.
 {"op":"ask","question":"..."}  a question about what is on the screen ("who is this", "what does it say", "can you see ..."), answered from a screenshot of the window and its text once earlier commands finish. Asked whether you can see something: ask, don't just say you can. Who a person is: from names shown with them (title, channel, caption), never from their face.
 {"op":"look","why":"..."}  see the front window yourself (a screenshot, once earlier commands finish) when the decision depends on what it looks like: a timeline or waveform, a canvas, an image, where something is. You then get the screenshot and write the next commands; look again to check a result.
@@ -77,7 +75,7 @@ Apps: ${e.apps.join(", ")}
 Browsers the UI agent can work inside: ${e.browsers.join(", ") || "none running"}`;
 }
 
-const OPS = new Set(["app", "url", "task", "keys", "close_tabs", "say", "ask", "stop", "look", "click_at", "drag"]);
+const OPS = new Set(["app", "url", "task", "keys", "say", "ask", "stop", "look", "click_at", "drag"]);
 const point = (p: unknown): p is [number, number] => Array.isArray(p) && p.length === 2 && p.every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0);
 /** One press on what the user named: a task that takes one step and stops. */
 const clickTask = (target: string, app?: string): Extract<Command, { op: "task" }> => ({ op: "task", goal: `Click ${target}`, once: true, ...(app ? { app } : {}) });
@@ -103,7 +101,6 @@ export function parseLine(line: string): { cmd: Command; draft: boolean } | unde
     if (!c.inputs.length) delete c.inputs;
   }
   if (c.op === "keys" && typeof c.keys !== "string") return undefined;
-  if (c.op === "close_tabs" && c.last !== undefined && !(Number.isInteger(c.last) && c.last > 0)) return undefined;
   if (c.op === "click_at" && !point([c.x, c.y])) return undefined;
   if (c.op === "drag" && (!point(c.from) || !point(c.to))) return undefined;
   if (c.op === "look" && c.why !== undefined && typeof c.why !== "string") return undefined;
@@ -325,7 +322,7 @@ export class Utterance {
       const key = JSON.stringify(cmd), nth = (seen.get(key) ?? 0) + 1;
       seen.set(key, nth);
       // cmd+w closes whatever tab is in front: several in a row closed the user's own tabs (Dec 23, 14 of
-      // them, counted from memory). Tabs jevdrive opened close by close_tabs.
+      // them, counted from memory).
       if (cmd.op === "keys" && /^(cmd|command|⌘)\s*\+\s*w$/i.test(cmd.keys.trim()) && nth > 1) continue;
       if (this.issuedFor.filter((c) => JSON.stringify(c) === key).length >= nth) continue;
       this.issued.push(cmd);
