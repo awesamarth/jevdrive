@@ -17,6 +17,8 @@ export interface Decision {
   costUsd: number;
   ms: number;
   calls: number; // Jev requests made for this decision (2 when a large window needed a final pick)
+  /** The step after the chosen one, asked in the same request (see followUps). */
+  then?: { id: string; confidence: number };
 }
 
 export interface DecideInput {
@@ -29,6 +31,23 @@ export interface DecideInput {
   tree: string;
   history: string[];
   candidates: Candidate[];
+  /** Also ask what follows each control, so the press after this one needs no request of its own. */
+  lookahead?: boolean;
+}
+
+/**
+ * The controls whose follow-up is asked along with the decision: "if this one is pressed now, what next?".
+ * A Jev request takes ~300 ms whatever is in it, so knowing the step after the chosen one saves a whole
+ * request (a calculator, a form page: choose, then Continue). Asked of every control because the answer must
+ * belong to the one that gets chosen; so only in small windows, and not of links or list items, which leave
+ * the page. Simulated on whole sequences in
+ * internal/cua-bench/lookahead.ts: none wrong.
+ */
+const MAX_FOLLOW_UPS = 24;
+function followUps(cands: Candidate[]): Candidate[] {
+  if (cands.length > 2 * MAX_FOLLOW_UPS) return [];
+  const controls = cands.filter((c) => c.kind === "click" && !c.href && !/link|row|cell|menuitem/i.test(c.role));
+  return controls.length >= 2 && controls.length <= MAX_FOLLOW_UPS ? controls : [];
 }
 
 let client: ReturnType<typeof createTypeSafeClient> | undefined;
@@ -63,6 +82,17 @@ async function ask(input: DecideInput, groups: Candidate[][], note?: string) {
       optionsFor(cands),
     );
   });
+  const controls = input.lookahead && groups.length === 1 && !note ? followUps(groups[0]!) : [];
+  controls.forEach((c, i) => {
+    questions[`then_${i}`] = choice(
+      // Wording from an offline test with traps (internal/cua-bench/followup-wording.ts): 24/24 right follow-ups
+      // at >= 0.9 and no wrong one; "Suppose it is chosen, what is the step after?" was sure of 15/24.
+      `After ${JSON.stringify(c.label)} is done, what is the next step toward the goal on this same page or window? ` +
+        "The next step may be the one that moves on to another page. " +
+        `Pick none_of_these if the goal is reached by then, or if ${JSON.stringify(c.label)} itself already moves on.`,
+      optionsFor(groups[0]!),
+    );
+  });
   const res = await client.systemOne({
     model: JEV_MODEL,
     state: {
@@ -79,6 +109,7 @@ async function ask(input: DecideInput, groups: Candidate[][], note?: string) {
   return {
     answers: groups.map((_, i) => res.answers[`next_${i}`] ?? { choice: HANDOFF, confidence: 1, probabilities: { [HANDOFF]: 1 } }),
     completion: readCompletion(res.answers.completion),
+    then: new Map(controls.map((c, i) => [c.id, res.answers[`then_${i}`]] as const)),
     inputTokens: res.usage?.input_tokens ?? 0,
   };
 }
@@ -112,7 +143,9 @@ export async function decide(input: DecideInput): Promise<Decision> {
     }
   }
 
+  const then = first.then.get(final.choice);
   return {
+    ...(then && byId.has(then.choice) ? { then: { id: then.choice, confidence: then.confidence ?? 0 } } : {}),
     choice: byId.has(final.choice) ? final.choice : HANDOFF,
     confidence: final.confidence ?? 0,
     probabilities: final.probabilities ?? {},

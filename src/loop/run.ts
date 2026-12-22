@@ -104,6 +104,8 @@ export interface RunRecord {
 
 
 /** A menu this likely is opened to read its items even when Jev is unsure (reading chooses nothing). */
+/** How sure Jev must be of the press after this one to make it without asking again. */
+const FOLLOW_UP_CONFIDENCE = 0.9;
 const MENU_GUESS = 0.15;
 
 /** Below this, a click placed from a screenshot is not made (see visionStep). */
@@ -505,6 +507,7 @@ async function drive(
     let navigatedAt = r.steps.length ? -Infinity : performance.now();
     let obsAt = performance.now(); // when `obs` was read
     let lookedEmpty = false; // a look found nothing to click: offer the rest (then the menus) without it
+    let planned: Decision | undefined; // the press after the last one, already decided with it
     let settleUntil = 0; // until when an action's follow-up (a confirmation) may still arrive
     while (true) {
       if (existsSync(join(r.run_dir, "STOP"))) return finish("stopped", "stopped");
@@ -520,7 +523,8 @@ async function drive(
         continue;
       }
       const ask = (o: Observation) =>
-        decide({ goal: r.goal, app: surface!.appName, title: o.title, url: o.url, expected, tree: o.text, history: r.history, candidates: o.candidates });
+        decide({ goal: r.goal, app: surface!.appName, title: o.title, url: o.url, expected, tree: o.text, history: r.history, candidates: o.candidates,
+          lookahead: !expected && r.options.maxSteps - stepsThisCall > 1 });
       let d: Decision | undefined;
       const settleBy = performance.now() + PAGE_LOAD_BUDGET_MS;
       let loading = false; // the page was seen changing by itself during this step's decisions
@@ -530,6 +534,8 @@ async function drive(
         view = { ...obs, candidates: [...view.candidates.filter((c) => c.id !== named.id), named] };
         d = { choice: named.id, confidence: 1, probabilities: { [named.id]: 1 }, inputTokens: 0, costUsd: 0, ms: 0, calls: 0 };
       }
+      d ??= planned;
+      planned = undefined;
       while (!d) {
         // Re-decide while the page keeps changing, until a decision lands on a view that held still;
         // past the load budget, act on the latest view (a page that never stops changing).
@@ -763,6 +769,12 @@ async function drive(
 
       // No progress: two no-op actions in a row. (A cycle, the same action again from a state already
       // acted on, is caught before acting, above.)
+      // The next press was decided with this one: made without asking again when this one visibly worked and
+      // the same page or window still offers it. Anything else (a new page, a dialog, no effect) is asked about.
+      if (d.then && d.then.confidence >= FOLLOW_UP_CONFIDENCE && entry.changed && !loading && obs.url === oldUrl && !titleChanged && !r.success &&
+          obs.candidates.filter((c) => c.id === d!.then!.id).length === 1) {
+        planned = { choice: d.then.id, confidence: d.then.confidence, probabilities: { [d.then.id]: d.then.confidence }, inputTokens: 0, costUsd: 0, ms: 0, calls: 0 };
+      }
       const noops = r.steps.slice(-2).filter((s) => s.changed === false).length;
       if (noops >= 2 && !successMatches(r.success, obs)) {
         return finish("handoff", "no_progress");
