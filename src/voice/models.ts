@@ -124,9 +124,11 @@ export function listModels(kind: Kind, baseUrl?: string, refresh = false): Promi
   return p;
 }
 
-async function getJson(url: string, headers: Record<string, string>): Promise<any> {
+async function getJson(url: string, headers: Record<string, string>, retried = false): Promise<any> {
   const r = await fetch(url, { headers, redirect: "error", signal: AbortSignal.timeout(15_000) })
     .catch(() => { throw new Error(`couldn't reach ${new URL(url).origin}`); });
+  // A server error (OpenAI's list answered 504 once, Dec 22) is asked again once.
+  if (r.status >= 500 && !retried) return getJson(url, headers, true);
   const body: any = await r.json().catch(() => ({}));
   if (!r.ok) {
     const msg = body?.error?.message ?? body?.error ?? body?.message;
