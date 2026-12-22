@@ -12,6 +12,8 @@ import { join } from "node:path";
 import { clearDeadLocks } from "../loop/lock";
 import { requestStop, screenText, startRun, summarize, type RunHooks } from "../loop/run";
 import { BrowserSurface, checkOwnBrowser } from "../surface/browser";
+import { sleep } from "../util/rt";
+import { simpleCommand } from "./route";
 import { NativeSurface } from "../surface/native";
 import { CHROMIUM_BROWSERS, resolveBrowser } from "../surface/browsers";
 import type { Surface } from "../surface/types";
@@ -128,10 +130,11 @@ export class VoiceSession {
       issue: (cmd) => this.issue(cmd, entry),
       local: (text) => this.localPlan(entry, text),
       quick: (segment) => this.quick(segment),
+      simple: (segment, before) => simpleCommand(segment, before, ISOLATED || !!resolveBrowser(this.front?.app ?? "")),
       log: (e) => this.send(e as VoiceEvent),
     }, id);
     this.utterance = u;
-    void this.refreshFront().then(() => this.look());
+    void this.syncToFront().then(() => this.look());
     this.send({ type: "listening", utterance: id });
   }
 
@@ -235,8 +238,7 @@ export class VoiceSession {
   private quick(segment: string): Command | undefined {
     const q = quickCommand(segment);
     if (!q) return;
-    const inBrowser = this.target?.surface?.kind === "browser" || !!resolveBrowser(this.front?.app ?? "");
-    if (!inBrowser) return;
+    if (ISOLATED ? this.target?.surface?.kind !== "browser" : !resolveBrowser(this.front?.app ?? "")) return;
     this.reflexes.did.push(q.what);
     return q.keys ? { op: "keys", keys: q.keys } : { op: "task", goal: `Click ${q.click}`, once: true };
   }
@@ -266,14 +268,14 @@ export class VoiceSession {
     try {
       const t = this.target;
       let s = t?.surface;
-      if (s && !(await s.alive())) return;
+      if (s && !(await onScreen(s))) s = undefined;
       const front = this.front;
       if (!s && front && (!t || t.app === front.app)) {
         const browser = resolveBrowser(front.app);
         s = browser ? await BrowserSurface.selected(browser, front.pid, front.windowId) : foreground(await NativeSurface.open(front.app));
       }
       if (!s || !this.idle || version !== this.readVersion) return;
-      if (this.target?.app === s.appName) this.target.surface ??= s;
+      if (this.target?.app === s.appName) this.target.surface = s;
       const obs = await s.observe();
       if (!this.idle || version !== this.readVersion) return;
       const searchUrl = s instanceof BrowserSurface && searchField(obs.fields) && obs.url?.startsWith("https://") &&
@@ -445,6 +447,7 @@ export class VoiceSession {
         this.send({ type: "note", message: `Cua cursor: ${plainError(e)}` });
       }
     }
+    if (cmd.op !== "say" && cmd.op !== "stop") await this.syncToFront();
     switch (cmd.op) {
       case "app": {
         const app = this.appNamed(cmd.name);
@@ -452,7 +455,6 @@ export class VoiceSession {
         if (ISOLATED && resolveBrowser(app.name)) { this.target = { app: app.name }; return "(test mode: the isolated browser stands in)"; }
         // Already in front ("in Resolve, ..." with Resolve open): nothing to do. `open -a` plus the window
         // wait cost up to 3 s on DaVinci Resolve for no effect.
-        await this.refreshFront();
         if (this.front && this.front.app === app.name) {
           if (this.target?.app !== app.name) this.target = { app: app.name };
           return undefined;
@@ -462,6 +464,7 @@ export class VoiceSession {
         // `open` returns before a just-launched app has its window. Wait for it (bounded), so whatever
         // comes next finds the app running and attaches to it instead of launching it again.
         await this.windowOf(app.name, 3000);
+        await this.untilFront(app.name);
         if (resolveBrowser(app.name)) void this.checkBrowsers([app.name]);
         return undefined;
       }
@@ -494,12 +497,14 @@ export class VoiceSession {
         const chromium = resolveBrowser(browser);
         if (!chromium) {
           await run("open", ["-a", browser, cmd.url]);
+          await this.untilFront(browser);
           this.target = { app: browser };
           return undefined;
         }
         if (this.blocked.has(chromium.name)) {
           // No permission to work inside it: show the page once, don't stack tabs.
           await run("open", ["-a", chromium.name, cmd.url]);
+          await this.untilFront(chromium.name);
           this.target = { app: chromium.name };
           return `opened, but can't work inside ${chromium.name} until the user allows it (they were told how)`;
         }
@@ -511,6 +516,7 @@ export class VoiceSession {
         } catch (e) {
           const message = e instanceof Error ? e.message : String(e);
           await run("open", ["-a", chromium.name, cmd.url]);
+          await this.untilFront(chromium.name);
           this.target = { app: chromium.name };
           if (/blocking|not permitted|grant/i.test(message)) {
             this.blocked.add(chromium.name);
@@ -597,7 +603,6 @@ export class VoiceSession {
         let surface: Surface;
         if (local && !ISOLATED) {
           // Never redirect dictated text to a different tab or a newly launched browser.
-          await this.refreshFront();
           const f = this.front;
           if (!f || f.pid !== local.surface.pid || f.windowId !== local.surface.ref().window_id ||
               !(await local.surface.selectedAt(local.url))) return "FAILED:could not confirm the selected search page";
@@ -692,42 +697,43 @@ export class VoiceSession {
   }
 
   private async surfaceFor(app?: string): Promise<Surface> {
-    const want = app ? this.appNamed(app)?.name ?? app : this.target?.app ?? this.front?.app;
+    const f = ISOLATED ? undefined : this.front;
+    const want = app ? this.appNamed(app)?.name ?? app : f?.app ?? this.target?.app;
     if (!want) throw new Error("no app to work in");
     const t = this.target;
-    if (t?.surface && t.app === want) {
-      // The user means the page in front of them: a browser binding holds only while its tab is still the
-      // selected one. Switched tabs, a link that opened a new tab, a closed tab: bind the selected tab again.
-      if (t.surface instanceof BrowserSurface ? await t.surface.isSelected() : await t.surface.alive()) return t.surface;
-    }
+    // Already bound to the front window (syncToFront): the same tab still has to be the one showing.
+    if (t?.surface && t.app === want && (await onScreen(t.surface))) return t.surface;
     const chromium = resolveBrowser(want);
     if (ISOLATED && chromium) {
       if (t?.surface instanceof BrowserSurface && (await t.surface.alive())) return t.surface;
       this.target = { app: chromium.name, surface: await BrowserSurface.open("isolated", { url: "about:blank" }) };
       return this.target.surface!;
     }
-    // The tab the user is looking at in their own browser (voice: they mean the page in front of them).
-    const surface: Surface = chromium ? await BrowserSurface.open("mine", { browser: chromium.name }) : foreground(await NativeSurface.open(want));
+    const surface: Surface = !chromium ? foreground(await NativeSurface.open(want))
+      : f?.app === want ? await BrowserSurface.selected(chromium, f.pid, f.windowId) // the front window's active tab
+      : await BrowserSurface.open("mine", { browser: chromium.name });
     this.target = { app: want, surface };
     return surface;
   }
 
   private async toFront(s: Surface): Promise<void> {
     const ref = s.ref();
-    const windows = await this.refreshFront();
     // The app is already in front: Cua works in its windows wherever they are, and an exact-window bring
     // to front of a dialog or panel fails after ~0.9 s on apps like DaVinci Resolve. Only switch apps.
-    if (this.front?.pid === ref.pid) return;
+    if (ISOLATED || this.front?.pid === ref.pid) return;
     // With a single visible browser window already selected, activate the app. Exact AX
     // focus verification can time out even though the browser tab is usable via Cua.
-    const visible = windows.filter(w => w.pid === ref.pid);
+    const visible = (await cua.call<{ windows: any[] }>("list_windows", { pid: ref.pid }).catch(() => ({ windows: [] as any[] }))).windows
+      .filter((w) => w.is_on_screen && w.on_current_space !== false && w.kind !== "window_sharing_indicator");
     const single = ref.kind === "browser" && visible.length === 1 && visible[0].window_id === ref.window_id;
     await cua.call("bring_to_front", single ? { pid: ref.pid } : { pid: ref.pid, window_id: ref.window_id }).catch(() => {});
+    await this.untilFront(s.appName);
   }
 
   private async targetPid(): Promise<number | undefined> {
     if (this.target?.surface) return this.target.surface.pid;
-    const name = this.target?.app ?? this.front?.app;
+    if (!ISOLATED && this.front) return this.front.pid;
+    const name = this.target?.app;
     const { apps } = await cua.call<{ apps: App[] }>("list_apps");
     return apps.find((a) => a.running && a.name === name)?.pid;
   }
@@ -758,15 +764,37 @@ export class VoiceSession {
     }
   }
 
-  private async refreshFront(): Promise<any[]> {
+  private async refreshFront(): Promise<void> {
     try {
-      const { windows } = await cua.call<{ windows: any[] }>("list_windows", {});
-      const visible = windows.filter((x) => x.is_on_screen && x.on_current_space !== false && x.kind !== "window_sharing_indicator");
-      const w = visible.filter(x => x.layer === 0 && Number.isInteger(x.z_index))
-        .sort((a, b) => b.z_index - a.z_index)[0];
+      const usable = (ws: any[]) => ws.filter((x) => x.is_on_screen && x.on_current_space !== false && x.kind !== "window_sharing_indicator" &&
+        (x.bounds?.height ?? 0) > 60); // not a tooltip or a browser's link bubble
+      // The active app's own windows (~25 ms); every window on the Mac took up to 290 ms.
+      const { apps } = await cua.call<{ apps: App[] }>("list_apps");
+      const active = apps.find((a) => a.active && a.pid);
+      let w = active && cua.pickWindow(usable((await cua.call<{ windows: any[] }>("list_windows", { pid: active.pid })).windows));
+      // An app with no window of its own in front (a menu-bar app, the desktop): the topmost window.
+      w ??= usable((await cua.call<{ windows: any[] }>("list_windows", {})).windows)
+        .filter((x) => x.layer === 0 && Number.isInteger(x.z_index)).sort((a, b) => b.z_index - a.z_index)[0];
       this.front = w ? { app: w.app_name, title: w.title, pid: w.pid, windowId: w.window_id } : undefined;
-      return visible;
-    } catch { this.front = undefined; return []; }
+    } catch { this.front = undefined; }
+  }
+
+  /** Voice works in the window in front, and only there: whatever it was in before is dropped once another
+   * window is in front. Run before every command; to work elsewhere, that window is brought to front first. */
+  private async syncToFront(): Promise<void> {
+    if (ISOLATED) return;
+    await this.refreshFront();
+    const ref = this.target?.surface?.ref(), f = this.front;
+    if (!f || !this.target) return;
+    if (ref ? ref.pid !== f.pid || ref.window_id !== f.windowId : this.target.app !== f.app) this.target = undefined;
+  }
+
+  /** After asking an app to come to front: until it is (bounded). */
+  private async untilFront(app: string): Promise<void> {
+    for (const until = performance.now() + 1500; performance.now() < until; await sleep(40)) {
+      await this.refreshFront();
+      if (this.front?.app === app) return;
+    }
   }
 
   /** Earlier requests as conversation turns: what was said, the commands written, and (in the next user
@@ -872,3 +900,6 @@ async function fitImage(png: Buffer, width: number): Promise<{ png: Buffer; widt
 function pngSize(png: Buffer): { width: number; height: number } {
   return { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
 }
+
+/** Whether this surface is what its window shows now (a browser: its tab is the one showing). */
+const onScreen = (s: Surface): Promise<boolean> => s instanceof BrowserSurface ? s.isSelected() : s.alive();

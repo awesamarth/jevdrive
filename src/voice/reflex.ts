@@ -20,7 +20,7 @@ const QUICK: [RegExp, QuickCommand][] = [
   [/^(?:go )?forward$/, { keys: "cmd+]", what: "went forward" }],
   [/^(?:reload|refresh)(?: (?:the|this) page)?$/, { keys: "cmd+r", what: "reloaded the page" }],
   [/^(?:open )?(?:a )?new tab$/, { keys: "cmd+t", what: "opened a new tab" }],
-  [/^close (?:this|the|that) tab$/, { keys: "cmd+w", what: "closed the tab" }],
+  [/^close (?:(?:this|the|that) )?tab$/, { keys: "cmd+w", what: "closed the tab" }],
   [/^(?:go to )?(?:the )?next tab$/, { keys: "ctrl+tab", what: "switched to the next tab" }],
   [/^(?:go to )?(?:the )?previous tab$/, { keys: "ctrl+shift+tab", what: "switched to the previous tab" }],
   [/^close (?:the |this |that )?(?:pop ?up|popup|menu|dialog)$/, { keys: "escape", what: "closed the popup" }],

@@ -325,7 +325,9 @@ export class BrowserSurface implements Surface {
   }
 
   async observe(): Promise<Observation> {
-    return this.build(await this.read(true));
+    const obs = this.build(await this.read(true));
+    this.restTabs = this.tabUrls();
+    return obs;
   }
 
   /** Read immediately. After a click, briefly retry an unchanged view; an empty loading shell
@@ -604,6 +606,15 @@ export class BrowserSurface implements Surface {
     let snap = await snapshot();
     if (!waitReady) return snap;
     let backoff = beforeClick ? 50 : 100;
+    // The link may have opened a new tab: then this one never changes. Asked alongside the retries, so a
+    // link that navigates here (almost all of them) never waits for the answer.
+    const tabs = beforeClick && this.linkTabs;
+    let opened: Tab | undefined, asking = false;
+    const ask = () => {
+      if (!tabs || asking || opened) return;
+      asking = true;
+      void this.openedTab(tabs).then((t) => { opened = t; asking = false; });
+    };
     while (true) {
       // A new URL over the old page's exact content: the browser committed the navigation but still
       // shows the previous document. Not ready yet (reading it made Jev see one page under another's URL).
@@ -612,7 +623,15 @@ export class BrowserSurface implements Surface {
       if (usable && (!beforeClick || clickViewChanged(beforeClick, snap))) return snap;
       const budget = usable ? UNCHANGED_CLICK_RETRY_MS : EMPTY_PAGE_RETRY_MS;
       const remaining = started + budget - performance.now();
+      if (remaining <= 0 && tabs && !opened) opened = await this.openedTab(tabs);
+      if (opened) {
+        this.tab = opened;
+        this.linkTabs = undefined;
+        this.followed = true;
+        return this.read(true);
+      }
       if (remaining <= 0) return snap === NAVIGATING_SNAPSHOT ? this.semanticRead() : snap;
+      ask();
       await sleep(Math.min(backoff, remaining));
       snap = await snapshot();
       // Polling a navigation is a ~25 ms probe (axRead): keep it frequent so the full read starts soon
@@ -622,8 +641,17 @@ export class BrowserSurface implements Surface {
   }
 
   private async observeAfterClick(): Promise<Observation> {
-    return this.build(await this.read(true, { page: this.page, outline: this.lastOutline }));
+    const obs = this.build(await this.read(true, { page: this.page, outline: this.lastOutline }));
+    this.restTabs = this.tabUrls();
+    return obs;
   }
+
+  /** The window's tab URLs, read while Jev decides (never waited for before that): what a link click's
+   * new tab is told apart from. */
+  private restTabs?: Promise<string[] | undefined>;
+  /** Set for the click of a link: the tabs before it. */
+  private linkTabs?: string[];
+  private followed = false;
 
   /** Turn a snapshot into what Jev sees. Uses the current scroll position / end-of-page state. */
   private build(snap: BrowserSnapshot): Observation {
@@ -862,35 +890,38 @@ export class BrowserSurface implements Surface {
         : "it wasn't found where the page was read";
       return { ok: false, retryable: true, message: `"${c.label}" was not clicked: ${why}; nothing was pressed` };
     };
-    if (c.kind === "find_link") {
-      const before = await this.tabUrls(), from = this.page.url;
-      const out = await this.findLink(c.label).catch(moved);
-      return out.ok ? this.followNewTab(before, from, out) : out;
-    }
+    if (c.kind === "find_link") return this.linkClick(() => this.findLink(c.label).catch(moved));
     if (c.kind === "type" && c.input) return this.fill(c.label, c.input.text, c.input.submit);
     // The page may have been re-read since this candidate was built (watch); use the current ref.
-    // A link to another page may open it in a new tab (target=_blank): know the tabs before the click.
-    const pressed = this.refs.find((r) => r.ref === this.current.get(c.id)?.ref);
-    // A semantic read gives links no address: then any link may.
-    const before = pressed?.role === "link" && !pressed.url
-      || pressed?.url && /^https?:/i.test(pressed.url) && canonicalUrl(pressed.url) !== canonicalUrl(this.page.url)
-      ? await this.tabUrls() : undefined;
-    const from = this.page.url;
+    const click = async (): Promise<ActOutcome> => {
+      try {
+        const ref = this.current.get(c.id)?.ref;
+        if (!ref) return { ok: false, retryable: true, message: `"${c.label}" is no longer on the page` };
+        await this.clickRef(ref);
+      } catch (e) {
+        if (e instanceof TargetMoved) return moved(e);
+        // AX tokens belong to the window's latest read; after any newer read, re-resolve the same option once.
+        if (!(e instanceof CuaError) || !/stale_element_token/.test(JSON.stringify(e.payload))) throw e;
+        this.build(await this.snapshot());
+        const ref = this.current.get(c.id)?.ref;
+        if (!ref) return { ok: false, retryable: true, message: `"${c.label}" is no longer on the page` };
+        try { await this.clickRef(ref); } catch (e2) { return moved(e2); }
+      }
+      return { ok: true, obs: await this.observeAfterClick() };
+    };
+    return this.refs.find((r) => r.ref === this.current.get(c.id)?.ref)?.role === "link" ? this.linkClick(click) : click();
+  }
+
+  /** A link click: if it opened a new tab, the surface now works there, and says so. */
+  private async linkClick(click: () => Promise<ActOutcome>): Promise<ActOutcome> {
+    this.linkTabs = await this.restTabs;
+    this.followed = false;
     try {
-      const ref = this.current.get(c.id)?.ref;
-      if (!ref) return { ok: false, retryable: true, message: `"${c.label}" is no longer on the page` };
-      await this.clickRef(ref);
-    } catch (e) {
-      if (e instanceof TargetMoved) return moved(e);
-      // AX tokens belong to the window's latest read; after any newer read, re-resolve the same option once.
-      if (!(e instanceof CuaError) || !/stale_element_token/.test(JSON.stringify(e.payload))) throw e;
-      this.build(await this.snapshot());
-      const ref = this.current.get(c.id)?.ref;
-      if (!ref) return { ok: false, retryable: true, message: `"${c.label}" is no longer on the page` };
-      try { await this.clickRef(ref); } catch (e2) { return moved(e2); }
+      const out = await click();
+      return out.ok && this.followed ? { ...out, newTab: this.page.title || this.page.url || "a new page" } : out;
+    } finally {
+      this.linkTabs = undefined;
     }
-    const out: ActOutcome = { ok: true, obs: await this.observeAfterClick() };
-    return before ? this.followNewTab(before, from, out) : out;
   }
 
   /** The window's tab URLs, in Cua's order (for newTab); undefined when they can't be read. */
@@ -900,27 +931,12 @@ export class BrowserSurface implements Surface {
     return b?.status === "ok" && b.tabs ? b.tabs.map((t) => t.url ?? "") : undefined;
   }
 
-  /** After a link click that left this tab's page as it was: if the link opened a new tab, work there
-   * from now on (the user sees that tab; this one only looked unchanged, Dec 22: four clicks, four tabs). */
-  private async followNewTab(before: string[] | undefined, from: string | undefined, out: ActOutcome): Promise<ActOutcome> {
-    // This tab went to another page: the link opened here.
-    if (!before || !out.ok || canonicalUrl(this.page.url) !== canonicalUrl(from)) return out;
-    for (let i = 0; i < 8; i++) {
-      const b = await cua.call<{ status: string; target_id?: string; tabs?: { tab_id: string; url?: string; active?: boolean | null }[] }>(
-        "get_browser_state", { pid: this.pid, window_id: this.windowId }).catch(() => undefined);
-      const opened = b?.status === "ok" && b.target_id && b.tabs ? newTab(before, b.tabs) : undefined;
-      if (opened && b?.target_id) {
-        this.tab = { target_id: b.target_id, tab_id: opened.tab_id };
-        const obs = this.build(await this.read(true));
-        return { ok: true, obs, newTab: this.page.title || this.page.url || "a new page" };
-      }
-      // The browser adds the tab as the click lands, and gives it its address soon after (the first
-      // read can show it without one). The page was read after the click, so a tab it opened exists by
-      // now; one more look covers a script that opens it a moment later.
-      if (!b?.tabs || b.tabs.length < before.length + 1 && i >= 1 || b.tabs.length > before.length + 1) break;
-      await sleep(120);
-    }
-    return out;
+  /** The tab opened since `before`, once it has an address. */
+  private async openedTab(before: string[]): Promise<Tab | undefined> {
+    const b = await cua.call<{ status: string; target_id?: string; tabs?: { tab_id: string; url?: string; active?: boolean | null }[] }>(
+      "get_browser_state", { pid: this.pid, window_id: this.windowId }).catch(() => undefined);
+    const tab = b?.status === "ok" && b.target_id && b.tabs ? newTab(before, b.tabs) : undefined;
+    return tab && { target_id: b!.target_id!, tab_id: tab.tab_id };
   }
 
   frameOf(c: Candidate): Frame | undefined {

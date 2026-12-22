@@ -124,6 +124,8 @@ export interface PlannerIO {
   local?: (text: string) => Command | "handled" | undefined;
   /** A command said on its own in the new words (reflex.ts quickCommand): runs without the brain. */
   quick?: (segment: string) => Command | undefined;
+  /** Jev's answer when the new words are surely one simple command (route.ts); runs without the brain. */
+  simple?: (segment: string, before: string) => Promise<Command | undefined>;
   log?: (event: Record<string, unknown>) => void;
 }
 
@@ -162,6 +164,7 @@ export class Utterance {
   /** Earlier parts of this hold and the commands they gave. */
   private readonly parts: { said: string; cmds: Command[] }[] = [];
   private ahead?: Plan;
+  private simple?: { text: string; result: Promise<Command | undefined> };
   private aheadTimer?: ReturnType<typeof setTimeout>;
   private pauseTimer?: ReturnType<typeof setTimeout>;
   private draftTimer?: ReturnType<typeof setTimeout>;
@@ -238,7 +241,16 @@ export class Utterance {
     if (!norm(text) || this.ahead?.text === text) return;
     if (/^(?:please )?(?:open|launch|go to|switch to|search(?: for)?|type|click(?: on)?)$/.test(norm(text))) return;
     this.ahead?.controller.abort();
+    this.askSimple(text);
     this.ahead = this.call(text, false);
+  }
+
+  private askSimple(text: string): Promise<Command | undefined> | undefined {
+    if (this.simple?.text !== text) {
+      const result = this.io.simple?.(text, this.parts.at(-1)?.said ?? "").catch(() => undefined);
+      this.simple = result && { text, result };
+    }
+    return this.simple?.result;
   }
 
   private commit(final: boolean): void {
@@ -274,6 +286,16 @@ export class Utterance {
     if (!plan || plan.text !== text) {
       plan?.controller.abort();
       plan = this.call(text, final);
+    }
+    // Asked next to the brain's plan, and whichever is ready first counts: it can only save time.
+    const simple = await Promise.race([this.askSimple(text), plan.result.then(() => undefined)]);
+    if (this.closed) return;
+    if (simple) {
+      plan.controller.abort();
+      this.io.log?.({ type: "reflex", kind: "simple", utterance: this.id, cmd: simple });
+      this.run([simple]);
+      this.markPlanned(words, text);
+      return;
     }
     const r = await plan.result;
     // At release nothing is left unfinished: a draft planned ahead is the last instruction.
