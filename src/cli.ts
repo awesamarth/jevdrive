@@ -6,10 +6,12 @@ import { shutdown } from "./driver/cua";
 import { loadKeyIntoEnv } from "./config";
 // Static imports: a bundler can give a dynamically imported module its own copy of shared modules,
 // and a second copy of the Cua driver module means a second session that exit cleanup never ends.
-import { setup } from "./setup";
+import { readSecret, setup } from "./setup";
 import { serveMcp } from "./mcp";
 import { serveVoice, simulate } from "./voice/serve";
 import { signIn, signedInAs } from "./voice/signin";
+import { brainState, isKind, listModels, setBrain, KINDS, KEY_KINDS } from "./voice/models";
+import { keychainSet } from "./voice/keychain";
 
 loadKeyIntoEnv();
 
@@ -30,6 +32,12 @@ Usage:
   jevdrive voice --say "<speech>" [--wps 2.5] [--typed] [--json]
                                 try it: speak the text word by word (simulated) and watch it work
   jevdrive voice login          sign in with ChatGPT so your plan powers the voice brain
+  jevdrive voice models [kind] [--base-url <url>]
+                                the models a provider offers (kind: chatgpt, openai, anthropic, openrouter, custom)
+  jevdrive voice use <kind> <model> [--base-url <url>]
+                                choose the voice brain (custom: any OpenAI-compatible server)
+  jevdrive voice key <openai|anthropic|openrouter|custom>
+                                save an API key in the macOS Keychain (paste it, then Enter)
 
 Step limit: 12 by default, 1–50 per call. Use resume to continue a handoff or correct an unverified stop.
 With --url, --tab current navigates the selected tab in your browser (implies --browser mine).
@@ -79,6 +87,7 @@ const { values, positionals } = parseArgs({
     wps: { type: "string" },
     typed: { type: "boolean" },
     json: { type: "boolean" },
+    "base-url": { type: "string" },
   },
 });
 
@@ -161,7 +170,27 @@ async function main(): Promise<number> {
         return r.planUsage ? 0 : 1;
       }
       if (arg === "status") {
-        out({ chatgpt: signedInAs() ?? "not signed in" });
+        out({ chatgpt: signedInAs() ?? "not signed in", ...(await brainState()) });
+        return 0;
+      }
+      if (arg === "models") {
+        const kind = positionals[2] ?? (await brainState()).kind;
+        if (!isKind(kind)) throw new Error(`unknown kind "${kind}"; use one of ${KINDS.join(", ")}`);
+        for (const m of await listModels(kind, values["base-url"])) console.log(m.name === m.id ? m.id : `${m.id}  (${m.name})`);
+        return 0;
+      }
+      if (arg === "use") {
+        const [, , kind, model] = positionals;
+        if (!isKind(kind) || !model) throw new Error(`usage: jevdrive voice use <${KINDS.join("|")}> <model> [--base-url <url>]`);
+        out(setBrain(kind, model, values["base-url"]));
+        return 0;
+      }
+      if (arg === "key") {
+        const name = positionals[2];
+        if (!name || !(KEY_KINDS as readonly string[]).includes(name)) throw new Error(`usage: jevdrive voice key <${KEY_KINDS.join("|")}>`);
+        const key = await readSecret(`${name} API key (input hidden): `);
+        await keychainSet(name, key);
+        out({ saved: name, where: "macOS Keychain (service jevdrive)" });
         return 0;
       }
       if (values.say !== undefined) {

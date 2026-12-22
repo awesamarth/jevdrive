@@ -60,6 +60,9 @@ export class VoiceSession {
   private view?: { app: string; labels: string[]; surface: Surface; searchUrl?: string };
   private readVersion = 0;
 
+  /** What the system prompt says besides the brain (kept to rebuild it when the brain changes). */
+  private prompt?: Omit<Parameters<typeof systemPrompt>[0], "brain">;
+
   constructor(private readonly emit: (e: VoiceEvent) => void, brain?: Brain) {
     loadKeyIntoEnv();
     this.brain = brain ?? makeBrain();
@@ -77,17 +80,27 @@ export class VoiceSession {
     const names = [...new Set(this.apps.map((a) => a.name))].sort((a, b) => a.localeCompare(b));
     const browsers = CHROMIUM_BROWSERS.filter((b) => this.apps.some((a) => a.bundle_id === b.bundleId)).map((b) => b.name);
     const os = await run("sw_vers", ["-productVersion"]).then((r) => `macOS ${r.stdout.trim()}`, () => "macOS");
-    this.system = systemPrompt({
+    this.prompt = {
       host: process.env.JEVDRIVE_VOICE_HOST || "jevdrive voice, a voice assistant run from the command line",
-      brain: await this.brain.about(),
       engine: `jevdrive ${pkg.version}`,
       os, apps: names, browsers,
-    });
+    };
+    this.system = systemPrompt({ ...this.prompt, brain: await this.brain.about() });
     const cleared = await clearDeadLocks(join(homedir(), ".jevdrive", "locks"));
     if (cleared.length) this.send({ type: "note", message: `removed ${cleared.length} lock(s) left by an engine that was killed` });
     await this.refreshFront();
     this.send({ type: "ready", brain: this.brain.label, apps: names.length });
     void this.checkBrowsers();
+  }
+
+  /** Switch to another brain (the user picked a model). Work already planned keeps its brain. */
+  async useBrain(brain: Brain): Promise<void> {
+    this.brain = brain;
+    if (this.prompt) this.system = systemPrompt({ ...this.prompt, brain: await brain.about() });
+  }
+
+  get brainLabel(): string {
+    return this.brain.label;
   }
 
   // ---- speech in ----------------------------------------------------------------------------

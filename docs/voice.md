@@ -18,7 +18,19 @@ The model turns speech into commands. It reads the conversation so far, what you
 
 **Your ChatGPT plan** (the default): `jevdrive voice login` (Sign in with ChatGPT). Model `gpt-6.1-terra`, nothing to pay per call.
 
-**Anything else** goes in `~/.jevdrive/config.json` under `voice.brain`. Some examples:
+**Choose from the command line** (or in ultraclicky's panel, which does the same):
+
+```sh
+jevdrive voice models openrouter          # the models a provider offers, fetched from the provider
+jevdrive voice key openrouter             # paste the key; it is saved in the macOS Keychain
+jevdrive voice use openrouter google/gemini-helium
+jevdrive voice use custom qwen3:8b --base-url http://127.0.0.1:11434/v1
+jevdrive voice use chatgpt gpt-6.1-terra  # back to your ChatGPT plan
+```
+
+Kinds: `chatgpt` (your plan, after `jevdrive voice login`), `openai`, `anthropic`, `openrouter` (an API key in the Keychain) and `custom` (any OpenAI-compatible server: Ollama, LM Studio, Groq, Gemini; key optional). Keys are saved in the login keychain under the service `jevdrive`. Switching kinds keeps each kind's last settings, so switching back restores them.
+
+**Or edit** `~/.jevdrive/config.json` under `voice.brain` yourself. Some examples:
 
 OpenRouter (one key, many models; here Gemini Helium):
 
@@ -51,6 +63,7 @@ Fields:
 | `model` | the model id at that provider |
 | `base_url` | the API's address (needed for `compatible`) |
 | `api_key_cmd` | a command that prints the key, run when needed (keeps the key out of the file). Or `api_key` with the key itself |
+| `keychain` | the name of a key saved with `jevdrive voice key <name>` (`openai`, `anthropic`, `openrouter`, `custom`) |
 | `effort` | reasoning effort, for models that have it (`low` is a good start) |
 | `extra` | extra request fields sent as they are (OpenRouter's `provider` routing, for example) |
 
@@ -86,6 +99,11 @@ In:
 | `{"type":"final","text":"..."}` | push-to-talk released (`text` optional: the last partial) |
 | `{"type":"text","text":"..."}` | a typed request |
 | `{"type":"cancel"}` | stop everything |
+| `{"type":"brain_get"}` | answered with `brain`: `kind`, `model`, `base_url`, `label`, `keys` (which kinds have a saved key), `chatgpt` (who is signed in), `custom_base_url` |
+| `{"type":"models","kind":"..."}` | answered with `models`: `[{id, name, image}]` from the provider (`image`: it can see screenshots), or `error`. Fetched once per start; `"refresh":true` fetches again; `"base_url"` for `custom` |
+| `{"type":"brain_set","kind":"...","model":"..."}` | switch the brain now (`base_url` for `custom`); answered with `brain` |
+| `{"type":"key_set","name":"...","key":"..."}` | save a key in the Keychain (never written to the log); answered with `brain` |
+| `{"type":"login"}` | Sign in with ChatGPT in the browser; answered with `login` (`ok`, `email` or `error`) and `brain` |
 
 Out (every event has `t`, ms since the request began):
 
@@ -102,6 +120,7 @@ Out (every event has `t`, ms since the request began):
 | `planned` | everything said in a request has been planned (`commands`: how many) |
 | `reflex` | a reflex fired before the model: `kind` `app` (with `app`) or `quick` (with `cmd`) |
 | `plan`, `plan_call`, `error` | timings and problems |
+| `brain`, `models`, `login`, `brain_error` | answers to the settings messages above |
 
 Every message in and out is also appended, with the time, to `~/.jevdrive/voice.log`.
 

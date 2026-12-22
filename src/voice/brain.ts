@@ -8,6 +8,7 @@
 import { execFileSync } from "node:child_process";
 import { readConfig } from "../config";
 import { chatgptToken } from "./signin";
+import { keychainGet } from "./keychain";
 
 export interface BrainConfig {
   provider?: "openai" | "compatible" | "anthropic";
@@ -17,6 +18,8 @@ export interface BrainConfig {
   api_key?: string;
   /** A shell command that prints the key (password managers, `pi auth print-bearer-token ...`). */
   api_key_cmd?: string;
+  /** The name of a key saved in the macOS Keychain with `jevdrive voice key <name>` (see keychain.ts). */
+  keychain?: string;
   /** openai: reasoning effort (default "low": fastest that every OpenAI model accepts). compatible: sent as
    * OpenRouter's `reasoning.effort` only when set. */
   effort?: string;
@@ -67,13 +70,13 @@ export function brainConfig(): BrainConfig {
 
 const DEFAULT_MODEL = { openai: "gpt-6.1-terra", compatible: "", anthropic: "claude-haiku-5-5" } as const;
 
-export function makeBrain(c: BrainConfig = brainConfig()): Brain {
+/** Where this config's key comes from, in order: the key itself, a command, the Keychain, the environment,
+ * the ChatGPT sign-in (OpenAI only). Local servers need none. */
+export function keySource(c: BrainConfig): () => Promise<string> {
   const provider = c.provider ?? "openai";
-  const model = c.model || DEFAULT_MODEL[provider];
-  if (!model) throw new Error(`voice brain: set a model for provider "${provider}"`);
   // A key command is re-run when its key may have expired (OAuth tokens last about an hour).
   let cached: { key: string; at: number } | undefined;
-  const key = async (): Promise<string> => {
+  return async (): Promise<string> => {
     if (c.api_key) return c.api_key;
     if (c.api_key_cmd) {
       if (cached && Date.now() - cached.at < 10 * 60_000) return cached.key;
@@ -81,6 +84,13 @@ export function makeBrain(c: BrainConfig = brainConfig()): Brain {
       if (!k) throw new Error("voice brain: api_key_cmd printed nothing");
       cached = { key: k, at: Date.now() };
       return k;
+    }
+    if (c.keychain) {
+      if (cached && Date.now() - cached.at < 10 * 60_000) return cached.key;
+      const k = await keychainGet(c.keychain);
+      if (k) { cached = { key: k, at: Date.now() }; return k; }
+      if (provider !== "compatible") throw new Error(`voice brain: no ${c.keychain} key saved; add it in ultraclicky or with \`jevdrive voice key ${c.keychain}\``);
+      return "";
     }
     if (provider === "openai") {
       if (process.env.OPENAI_API_KEY) return process.env.OPENAI_API_KEY;
@@ -92,6 +102,13 @@ export function makeBrain(c: BrainConfig = brainConfig()): Brain {
     if (provider === "compatible") return ""; // local servers (Ollama) need none
     throw new Error(`voice brain: no API key for ${provider}`);
   };
+}
+
+export function makeBrain(c: BrainConfig = brainConfig()): Brain {
+  const provider = c.provider ?? "openai";
+  const model = c.model || DEFAULT_MODEL[provider];
+  if (!model) throw new Error(`voice brain: set a model for provider "${provider}"`);
+  const key = keySource(c);
   const label = `${provider}/${model}`;
   const about = async () => {
     const api = { openai: "OpenAI Responses API", compatible: `an OpenAI-compatible API at ${c.base_url}`, anthropic: "Anthropic Messages API" }[provider];

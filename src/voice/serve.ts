@@ -7,6 +7,13 @@
 //      {"type":"final","text":"..."}     push-to-talk released (text optional: the last partial)
 //      {"type":"text","text":"..."}      a typed request
 //      {"type":"cancel"}                 stop everything (double Escape)
+//      {"type":"brain_get"}              -> brain: which kind/model is in use, saved keys, ChatGPT sign-in
+//      {"type":"models","kind":"openrouter"}  -> models: that provider's list (fetched once per start;
+//                                         "base_url" for kind custom, "refresh":true to fetch again)
+//      {"type":"brain_set","kind":"openrouter","model":"..."}  switch the brain now -> brain
+//      {"type":"key_set","name":"openrouter","key":"..."}  save a key in the Keychain -> brain
+//      {"type":"login"}                  Sign in with ChatGPT in the browser -> login, brain
+//      Kinds: chatgpt, openai, anthropic, openrouter, custom (see models.ts).
 // Out: ready, listening, heard, command, start, point {frame: screen points, top-left origin}, step,
 //      done, say, idle, cancelled, plan / plan_call (timing), error. Every event has t: ms since the
 //      utterance began.
@@ -16,6 +23,10 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { VoiceSession, type VoiceEvent } from "./session";
+import { makeBrain } from "./brain";
+import { brainState, isKind, listModels, setBrain, KEY_KINDS } from "./models";
+import { keychainSet } from "./keychain";
+import { signIn } from "./signin";
 
 /** Every message in and out, with wall-clock time, in ~/.jevdrive/voice.log (to see what happened when). */
 const LOG = join(homedir(), ".jevdrive", "voice.log");
@@ -40,10 +51,44 @@ export async function serveVoice(): Promise<void> {
     write({ type: "error", where: "start", message: e instanceof Error ? e.message : String(e) });
   }
   const rl = createInterface({ input: process.stdin });
+  const brainEvent = async () => write({ type: "brain", label: s.brainLabel, ...(await brainState()) });
+  /** Settings messages: answered when done, errors come back as events of the same type. */
+  const settings = async (m: any) => {
+    try {
+      if (m.type === "brain_get") return await brainEvent();
+      if (m.type === "models") {
+        if (!isKind(m.kind)) throw new Error(`unknown kind: ${m.kind}`);
+        const models = await listModels(m.kind, typeof m.base_url === "string" ? m.base_url : undefined, m.refresh === true);
+        return write({ type: "models", kind: m.kind, models });
+      }
+      if (m.type === "brain_set") {
+        if (!isKind(m.kind)) throw new Error(`unknown kind: ${m.kind}`);
+        setBrain(m.kind, m.model, typeof m.base_url === "string" ? m.base_url : undefined);
+        await s.useBrain(makeBrain());
+        return await brainEvent();
+      }
+      if (m.type === "key_set") {
+        if (!(KEY_KINDS as readonly string[]).includes(m.name)) throw new Error(`unknown key: ${m.name}`);
+        await keychainSet(m.name, String(m.key ?? ""));
+        await s.useBrain(makeBrain()); // a brain that read no key yet reads the new one
+        return await brainEvent();
+      }
+      if (m.type === "login") {
+        const r = await signIn({ log: () => {} });
+        write({ type: "login", ok: r.planUsage, email: r.email });
+        await s.useBrain(makeBrain());
+        return await brainEvent();
+      }
+    } catch (e) {
+      write({ type: m.type === "brain_get" || m.type === "brain_set" || m.type === "key_set" ? "brain_error" : m.type, kind: m.kind, error: e instanceof Error ? e.message : String(e) });
+    }
+  };
   rl.on("line", (line) => {
-    logLine("in", line);
     let m: any;
-    try { m = JSON.parse(line); } catch { return write({ type: "error", where: "input", message: "not JSON" }); }
+    try { m = JSON.parse(line); } catch { logLine("in", line); return write({ type: "error", where: "input", message: "not JSON" }); }
+    // Keys never reach the log.
+    logLine("in", m?.type === "key_set" ? JSON.stringify({ type: "key_set", name: m.name, key: "(hidden)" }) : line);
+    if (["brain_get", "models", "brain_set", "key_set", "login"].includes(m?.type)) return void settings(m);
     try {
       if (m.type === "begin") s.begin();
       else if (m.type === "partial" && typeof m.text === "string") s.partial(m.text, m.pause === true, m.marks === true);

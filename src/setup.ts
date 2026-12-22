@@ -445,7 +445,7 @@ function installedBrowsers(): BrowserApp[] {
     run(["mdfind", `kMDItemCFBundleIdentifier == '${b.bundleId}'`]).out.trim() !== "");
 }
 
-async function readSecret(prompt: string): Promise<string> {
+export async function readSecret(prompt: string): Promise<string> {
   process.stderr.write(prompt);
   if (!process.stdin.isTTY) {
     for await (const line of console) return line.trim();
