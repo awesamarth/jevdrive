@@ -310,10 +310,15 @@ export class Utterance {
 
   private run(cmds: Command[]): void {
     let said = false;
+    const seen = new Map<string, number>();
     for (const cmd of cmds) {
       // One reply per pause: a second is the brain talking over itself.
       if (cmd.op === "say") { if (said) continue; said = true; }
-      if (this.issuedFor.some((c) => JSON.stringify(c) === JSON.stringify(cmd))) continue;
+      // A re-plan of the same words repeats what already ran: skip it. But the same command twice in one
+      // plan is meant twice ("open two new tabs": cmd+t, cmd+t; Dec 23 it opened one).
+      const key = JSON.stringify(cmd), nth = (seen.get(key) ?? 0) + 1;
+      seen.set(key, nth);
+      if (this.issuedFor.filter((c) => JSON.stringify(c) === key).length >= nth) continue;
       this.issued.push(cmd);
       this.issuedFor.push(cmd);
       this.io.issue(cmd);
