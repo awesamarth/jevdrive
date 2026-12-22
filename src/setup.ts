@@ -333,7 +333,7 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
 const POLTERGEIST = {
   version: "0.1.2",
   url: "https://github.com/awesamarth/poltergeist/releases/download/v0.1.2/Poltergeist-0.1.2-macos-arm64.zip",
-  sha256: "82a6a1cf46b160987625d96589806bc7ddcc2281f757662628556f276aa19331",
+  sha256: "8a4864339e451831c22b3646ecd018a233a10c840f727e3e96e9b101ca3e24e1",
   // SHA-1 of the "Poltergeist (awesamarth)" signing certificate: every release is signed with it, so macOS
   // keeps the app's permissions across updates.
   certificate: "7cde2d3a21a63adf6025a36e3ad377cb2ea2d119",

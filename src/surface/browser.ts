@@ -1271,6 +1271,13 @@ async function waitForWindow(pid: number, title?: string, exact?: { windowId: nu
  * ("could not prove this page belongs to that window") while its windows settle, so each retry
  * re-lists the windows. For the user's Chrome, run the browser_prepare call Cua asks for, once.
  */
+/** The user's browser window's tabs (front window of `pid`), each with Cua's `key`, which stays the same
+ * across reads (tab ids don't; Poltergeist 0.1.2+). */
+export async function userTabs(pid: number, appName: string): Promise<{ target_id: string; tabs: { tab_id: string; key?: string; url?: string; active?: boolean | null }[] }> {
+  const a = await attach(pid, "mine", undefined, appName);
+  return { target_id: a.tab.target_id, tabs: a.tabs };
+}
+
 async function attach(
   pid: number,
   mode: BrowserMode,
