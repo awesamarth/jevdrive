@@ -1,5 +1,6 @@
 // Live speech → commands, at each pause and at key release, from the words said since (see Utterance).
 import type { Brain, Turn } from "./brain";
+import { norm } from "./reflex";
 
 export type Command =
   | { op: "app"; name: string }
@@ -109,7 +110,6 @@ export function parseLine(line: string): { cmd: Command; draft: boolean } | unde
   return { cmd: c as Command, draft };
 }
 
-const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 const split = (s: string) => s.trim().split(/\s+/).filter(Boolean);
 
 export interface PlannerIO {

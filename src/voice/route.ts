@@ -8,6 +8,7 @@ import { createTypeSafeClient } from "../decide/client";
 import { JEV_MODEL } from "../decide/jev";
 import type { Observation } from "../surface/types";
 import type { Command } from "./planner";
+import { norm } from "./reflex";
 
 const MIN_CONFIDENCE = 0.8;
 export const OPTIONS: Record<string, string> = {
@@ -44,6 +45,10 @@ export async function simpleCommand(said: string, before: string, browser: boole
   client ??= createTypeSafeClient();
   const words = { user_just_said: said, user_said_before_that: before || "(nothing)" };
   const buttons = screen?.obs.candidates.filter((c) => c.kind === "click" || c.kind === "open") ?? [];
+  // The words are a button's own name ("close", "click mark as read"): that button, no model asked.
+  const name = norm(said).replace(/^(?:(?:okay|ok|now|and|then|please|can you|just) )*(?:(?:click|press|tap|hit|open)(?: on)? )?(?:the )?/, "").replace(/ (?:button|link|tab|please)$/, "");
+  const called = name ? buttons.filter((b) => norm(b.label) === name) : [];
+  if (called.length === 1) return { cmd: { op: "task", goal: said, once: true }, pick: { id: called[0]!.id, confidence: 1 } };
   const [alone, seen] = await Promise.all([
     client.systemOne({ model: JEV_MODEL, state: words, questions: { kind: choice(QUESTION, OPTIONS) } }),
     !screen || !buttons.length || buttons.length > 250 ? undefined : client.systemOne({

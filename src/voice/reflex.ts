@@ -51,7 +51,7 @@ export function searchResult(before: string, after: string, query: string): bool
   return !!q && norm(before) !== norm(after) && (` ${norm(after)} `).includes(` ${q} `);
 }
 
-const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+export const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 const tokens = (s: string) => norm(s).split(" ").filter(Boolean);
 
 const VERBS = ["open", "open up", "launch", "start", "switch to", "go to", "bring up", "pull up", "show me", "jump to", "khol", "kholo"]
