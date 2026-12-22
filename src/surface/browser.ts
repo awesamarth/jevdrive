@@ -169,15 +169,30 @@ export class BrowserSurface implements Surface {
   /** Confirm the visible page without re-attaching or starting another AX warm-up. Tab ids can
    * rotate between reads; require a unique URL in this window as well as an active tab. */
   async selectedAt(url: string): Promise<boolean> {
+    const shown = await this.shown();
+    if (shown) return shown.visible && shown.url === url;
     const state = await cua.call<{ status: string; tabs?: { url?: string; active?: boolean }[] }>(
       "get_browser_state", { pid: this.pid, window_id: this.windowId });
     const matches = state.tabs?.filter(t => t.url === url);
     return state.status === "ok" && matches?.length === 1 && matches[0]?.active === true;
   }
 
+  /** Asked of this tab itself, by its id: is it the one shown (a page is "visible" only while it is the
+   * selected tab of a window on screen), and its URL. CDP has no selected-tab bit; going through the window
+   * meant matching window titles, which broke on an elided title (Dec 23). Undefined before Poltergeist
+   * 0.1.2, or when the tab is gone (false then). */
+  private async shown(): Promise<{ visible: boolean; url?: string } | undefined> {
+    if (!(await cua.accepts("get_browser_state", "visibility"))) return undefined;
+    const r = await cua.call<{ status: string; visible?: boolean; url?: string }>("get_browser_state", { ...this.tab, visibility: true })
+      .catch(() => undefined);
+    return { visible: r?.status === "ok" && r.visible === true, url: r?.url };
+  }
+
   /** Whether this tab is still the one selected in its window: the user may have switched tabs, or a link
    * opened another and the browser moved to it. False when the tab is gone or selection can't be shown. */
   async isSelected(): Promise<boolean> {
+    const shown = await this.shown();
+    if (shown) return shown.visible;
     const snap = await cua.call<{ status: string; page?: { url?: string } }>("get_browser_state", { ...this.tab }).catch(() => undefined);
     return snap?.status === "ok" && !!snap.page?.url && this.selectedAt(snap.page.url).catch(() => false);
   }
