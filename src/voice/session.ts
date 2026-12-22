@@ -16,7 +16,7 @@ import { sleep } from "../util/rt";
 import { simpleCommand } from "./route";
 import { NativeSurface } from "../surface/native";
 import { CHROMIUM_BROWSERS, resolveBrowser } from "../surface/browsers";
-import type { Surface } from "../surface/types";
+import type { Observation, Surface } from "../surface/types";
 import { makeBrain, type Brain, type Turn } from "./brain";
 import pkg from "../../package.json";
 import { parseLine, searchQuery, searchTask, systemPrompt, Utterance, type Command } from "./planner";
@@ -60,7 +60,9 @@ export class VoiceSession {
   /** This request's reflexes: what fired, and what they did (told to the brain). */
   private reflexes = { fired: new Set<string>(), apps: new Set<string>(), did: [] as string[], prev: [] as string[] };
   /** Clickable labels of the window work happens in, read while idle (for click reflexes). */
-  private view?: { app: string; labels: string[]; surface: Surface; searchUrl?: string };
+  private view?: { app: string; labels: string[]; surface: Surface; searchUrl?: string; obs: Observation };
+  /** What a simple command presses, picked on `view` while the user was still pausing. */
+  private picks = new WeakMap<Command, { id: string; confidence: number }>();
   private readVersion = 0;
 
   /** What the system prompt says besides the brain (kept to rebuild it when the brain changes). */
@@ -130,7 +132,13 @@ export class VoiceSession {
       issue: (cmd) => this.issue(cmd, entry),
       local: (text) => this.localPlan(entry, text),
       quick: (segment) => this.quick(segment),
-      simple: (segment, before) => simpleCommand(segment, before, ISOLATED || !!resolveBrowser(this.front?.app ?? "")),
+      simple: async (segment, before) => {
+        // The screen counts only while nothing is running that will change it.
+        const v = this.idle ? this.view : undefined;
+        const r = await simpleCommand(segment, before, ISOLATED || !!resolveBrowser(this.front?.app ?? ""), v && { app: v.app, obs: v.obs });
+        if (r?.pick) this.picks.set(r.cmd, r.pick);
+        return r?.cmd;
+      },
       log: (e) => this.send(e as VoiceEvent),
     }, id);
     this.utterance = u;
@@ -281,7 +289,7 @@ export class VoiceSession {
       const searchUrl = s instanceof BrowserSurface && searchField(obs.fields) && obs.url?.startsWith("https://") &&
         (ISOLATED || await s.selectedAt(obs.url).catch(() => false)) ? obs.url : undefined;
       if (!this.idle || version !== this.readVersion) return;
-      this.view = { app: s.appName, surface: s, searchUrl, labels: obs.candidates.filter((c) => c.kind === "click" || c.kind === "open").map((c) => c.label) };
+      this.view = { app: s.appName, surface: s, searchUrl, obs, labels: obs.candidates.filter((c) => c.kind === "click" || c.kind === "open").map((c) => c.label) };
     } catch {
       if (version === this.readVersion) this.view = undefined;
     }
@@ -617,6 +625,7 @@ export class VoiceSession {
           onAction: (a) => this.send({ type: "point", id, label: a.label, kind: a.kind, ...(a.frame ? { frame: a.frame } : {}) }),
           onStep: (s) => this.send({ type: "step", id, text: s.text }),
         };
+        hooks.decided = this.picks.get(cmd);
         const query = searchQuery(cmd);
         if (surface.kind === "browser" && query) {
           hooks.inputField = obs => {

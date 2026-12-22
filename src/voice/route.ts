@@ -6,10 +6,11 @@
 import { choice } from "@typesafe-ai/sdk";
 import { createTypeSafeClient } from "../decide/client";
 import { JEV_MODEL } from "../decide/jev";
+import type { Observation } from "../surface/types";
 import type { Command } from "./planner";
 
 const MIN_CONFIDENCE = 0.8;
-const OPTIONS: Record<string, string> = {
+export const OPTIONS: Record<string, string> = {
   click: "Press exactly one thing visible in the current window, named or described by the user (a button, link, tab, post, video, notification, menu, page of this site). One press finishes the request.",
   "cmd+[": "Go back to the previous page.",
   "cmd+]": "Go forward to the next page.",
@@ -29,19 +30,41 @@ const KEYS: Record<string, string> = {
   scroll_down: "pagedown", scroll_up: "pageup",
 };
 
-let client: ReturnType<typeof createTypeSafeClient> | undefined;
+/** What is in front, as last read. */
+export interface Screen { app: string; obs: Observation }
+export interface Simple { cmd: Command; /** The element to press, when it was already picked on that screen. */ pick?: { id: string; confidence: number } }
 
-/** The command, when these words are surely a simple one. `browser`: a browser is in front. */
-export async function simpleCommand(said: string, before: string, browser: boolean): Promise<Command | undefined> {
+let client: ReturnType<typeof createTypeSafeClient> | undefined;
+const QUESTION = "The user controls their Mac by voice. What does what they just said ask for?";
+
+/** The command, when these words are surely a simple one. `browser`: a browser is in front. Two requests side
+ * by side: the words alone, and the words with the screen, which also picks what to press. The second takes
+ * "open my notifications" for the link it is (alone it could be anything) and finds nothing when it isn't there. */
+export async function simpleCommand(said: string, before: string, browser: boolean, screen?: Screen): Promise<Simple | undefined> {
   client ??= createTypeSafeClient();
-  const res = await client.systemOne({
-    model: JEV_MODEL,
-    state: { user_just_said: said, user_said_before_that: before || "(nothing)" },
-    questions: { kind: choice("The user controls their Mac by voice. What does what they just said ask for?", OPTIONS) },
-  });
-  const a = res.answers.kind;
-  if (!a || (a.confidence ?? 0) < MIN_CONFIDENCE) return;
-  if (a.choice === "click") return { op: "task", goal: said, once: true };
-  const keys = browser ? KEYS[a.choice] : undefined;
-  return keys ? { op: "keys", keys } : undefined;
+  const words = { user_just_said: said, user_said_before_that: before || "(nothing)" };
+  const buttons = screen?.obs.candidates.filter((c) => c.kind === "click" || c.kind === "open") ?? [];
+  const [alone, seen] = await Promise.all([
+    client.systemOne({ model: JEV_MODEL, state: words, questions: { kind: choice(QUESTION, OPTIONS) } }),
+    !screen || !buttons.length || buttons.length > 250 ? undefined : client.systemOne({
+      model: JEV_MODEL,
+      state: { ...words, app_in_front: screen.app, window_title: screen.obs.title, page_url: screen.obs.url ?? "", window: screen.obs.text },
+      questions: {
+        kind: choice(QUESTION, OPTIONS),
+        pick: choice("The user controls their Mac by voice. If what they just said asks to press one thing in this window, which one? Names may be misheard: match them by how they sound.",
+          { ...Object.fromEntries(buttons.map((b) => [b.id, b.description ?? null])), none_of_these: "Nothing listed is what the user means, or they did not ask to press something." }),
+      },
+    }).catch(() => undefined),
+  ]);
+  const a = alone.answers.kind, sure = !!a && (a.confidence ?? 0) >= MIN_CONFIDENCE;
+  const k = seen?.answers.kind, p = seen?.answers.pick;
+  const press: Command = { op: "task", goal: said, once: true };
+  if (sure && a.choice !== "click" && a.choice !== "other") {
+    const keys = browser ? KEYS[a.choice] : undefined;
+    return keys ? { cmd: { op: "keys", keys } } : undefined;
+  }
+  if (p && p.choice !== "none_of_these" && (p.confidence ?? 0) >= 0.9 && k?.choice === "click" && (k.confidence ?? 0) >= 0.5) {
+    return { cmd: press, pick: { id: p.choice, confidence: p.confidence ?? 0 } };
+  }
+  return sure && a.choice === "click" ? { cmd: press } : undefined;
 }

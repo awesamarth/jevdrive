@@ -237,6 +237,9 @@ export interface RunHooks {
   onStart?(runId: string): void;
   /** Right before an action: what it is and, when the latest read knows, where (screen points, top-left origin). */
   onAction?(info: { step: number; kind: Candidate["kind"]; label: string; frame?: Frame }): void;
+  /** The first press, already decided by the caller on an earlier read of this view (voice: while the user was
+   * still pausing). Made when the fresh read still offers it. */
+  decided?: { id: string; confidence: number };
   /** Resolve a field from the locked, current observation, never cached coordinates. */
   inputField?(obs: Observation, slot: number): string | undefined;
   /** Optional in-process success condition, checked only after a successful action. */
@@ -533,6 +536,10 @@ async function drive(
       if (named) {
         view = { ...obs, candidates: [...view.candidates.filter((c) => c.id !== named.id), named] };
         d = { choice: named.id, confidence: 1, probabilities: { [named.id]: 1 }, inputTokens: 0, costUsd: 0, ms: 0, calls: 0 };
+      }
+      if (!d && hooks?.decided && stepsThisCall === 0 && view.candidates.filter((c) => c.id === hooks.decided!.id).length === 1) {
+        const { id, confidence } = hooks.decided;
+        planned = { choice: id, confidence, probabilities: { [id]: confidence }, inputTokens: 0, costUsd: 0, ms: 0, calls: 0 };
       }
       d ??= planned;
       planned = undefined;
