@@ -238,6 +238,15 @@ export class NativeSurface implements Surface {
     return grew ? "grew" : "same";
   }
 
+  /** The window was still filling in while Jev decided (Finder, at every folder opened: all six answers were
+   * thrown away and asked again, the same each time). A press stands while the newer read of the same window
+   * still offers that one control; act() finds it there by its id. */
+  keepsChoice(seen: Observation, chosen: Candidate): boolean {
+    const now = this.last;
+    return !!now && now.title === seen.title && (chosen.kind === "click" || chosen.kind === "open") &&
+      now.candidates.filter((c) => c.id === chosen.id).length === 1;
+  }
+
   /**
    * Before trusting "nothing here" on a window that may still be filling in (an app jevdrive just launched:
    * Spotify showed 7 controls on the first read, 165 a moment later), read it again until its controls
