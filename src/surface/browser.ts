@@ -1000,6 +1000,7 @@ export class BrowserSurface implements Surface {
     // still recognised: the name check alone refused X's notifications as gone (Dec 22).
     const expect = r?.name && (await cua.accepts("browser_click", "expect"))
       ? { name: r.name, ...(r.url && /^https?:/i.test(r.url) ? { href: r.url } : {}),
+          ...(this.stillRead && await cua.accepts("browser_click", "expect.still") ? { still: true } : {}),
           ...(await cua.accepts("browser_click", "expect.frame") ? { frame: { x: f.x - v.x, y: f.y - v.y, w: f.w, h: f.h } } : {}) }
       : undefined;
     try {
