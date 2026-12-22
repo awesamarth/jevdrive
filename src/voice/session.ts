@@ -628,9 +628,14 @@ export class VoiceSession {
         const goal = `${cmd.goal} (The user spoke this; names in it may be misheard: match them by how they sound.)`;
         const r = await startRun({ goal, app: surface.appName, inputs: cmd.inputs, options }, { surface, hooks })
           .then(summarize);
-        if (cmd.reflex) return r.steps_taken.length ? "acted" : "nothing";
+        // A press that the driver refused is in the history too ("tried: ..., but the action failed"); it is not a
+        // press (Dec 22: two refused clicks on an X notification were reported done, and the brain then
+        // described a page that never opened).
+        const pressed = r.reason !== "action_failed" && r.steps_taken.some((s) => !s.startsWith("tried:"));
+        if (cmd.reflex) return pressed ? "acted" : "nothing";
         // One click: pressing it is the whole job (it never wanders on to the next video).
-        if (cmd.once) return r.steps_taken.length ? undefined : `FAILED:${r.reason === "model_abstained" || r.reason === "low_confidence" ? r.reason : "model_abstained"}`;
+        if (cmd.once) return pressed ? undefined
+          : `FAILED:${r.reason === "model_abstained" || r.reason === "low_confidence" || r.reason === "action_failed" ? r.reason : "model_abstained"}`;
         // "unverified" is engine bookkeeping (no caller-supplied check ran), not doubt: said as finished, the
         // brain stops telling the user "the driver couldn't verify the action".
         const outcome = r.status === "done" || r.status === "unverified" ? "finished" : `${r.status}${r.reason ? ` (${r.reason})` : ""}${r.error ? `: ${r.error}` : ""}`;

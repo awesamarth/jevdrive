@@ -690,7 +690,7 @@ async function drive(
         : cand.kind === "wait" ? "waited for the page to finish loading"
         : cand.kind === "menu" ? (cand.path!.length === 1 ? `opened the ${JSON.stringify(cand.label)} menu` : `chose the menu item ${cand.path!.join(" > ")}`)
         : cand.kind === "scroll_down" ? "scrolled down" : "scrolled up";
-      const verb = `${label}${cand.kind === "find_link" && act.message ? `: ${act.message}` : ""}`;
+      const verb = `${label}${cand.kind === "find_link" && act.message ? `: ${act.message}` : ""}${act.ok && act.newTab ? ` (it opened in a new tab, ${JSON.stringify(act.newTab)}; working in that tab now)` : ""}`;
       if (!act.ok && act.retryable && !retriedStale) {
         retriedStale = true;
         await record();

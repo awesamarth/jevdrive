@@ -28,6 +28,8 @@ export interface ActOutcome {
   obs?: Observation;
   /** The surface saw the view move (a list scrolled) even if the text it reads stayed the same. */
   moved?: boolean;
+  /** The click opened a page in a new tab and the surface now works there (its title or URL). */
+  newTab?: string;
 }
 
 export type BrowserMode = "isolated" | "mine";

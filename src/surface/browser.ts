@@ -841,11 +841,23 @@ export class BrowserSurface implements Surface {
     // The element Jev chose moved away or was replaced before the click: nothing was pressed; look again.
     const moved = (e: unknown): ActOutcome => {
       if (!(e instanceof TargetMoved)) throw e;
-      return { ok: false, retryable: true, message: `"${c.label}" moved or changed just before the click; nothing was pressed` };
+      // Cua's check right before the click: "covered" (something is over it), "ambiguous" (several match),
+      // "gone" (not found where it was read, or not recognisable as that element).
+      const why = e.message === "covered" ? "something was covering it" : e.message === "ambiguous" ? "several elements matched it"
+        : "it wasn't found where the page was read";
+      return { ok: false, retryable: true, message: `"${c.label}" was not clicked: ${why}; nothing was pressed` };
     };
-    if (c.kind === "find_link") return this.findLink(c.label).catch(moved);
+    if (c.kind === "find_link") {
+      const before = await this.tabUrls();
+      const out = await this.findLink(c.label).catch(moved);
+      return out.ok ? this.followNewTab(before, out) : out;
+    }
     if (c.kind === "type" && c.input) return this.fill(c.label, c.input.text, c.input.submit);
     // The page may have been re-read since this candidate was built (watch); use the current ref.
+    // A link to another page may open it in a new tab (target=_blank): know the tabs before the click.
+    const pressed = this.refs.find((r) => r.ref === this.current.get(c.id)?.ref);
+    const before = pressed?.url && /^https?:/i.test(pressed.url) && canonicalUrl(pressed.url) !== canonicalUrl(this.page.url)
+      ? await this.tabUrls() : undefined;
     try {
       const ref = this.current.get(c.id)?.ref;
       if (!ref) return { ok: false, retryable: true, message: `"${c.label}" is no longer on the page` };
@@ -859,7 +871,36 @@ export class BrowserSurface implements Surface {
       if (!ref) return { ok: false, retryable: true, message: `"${c.label}" is no longer on the page` };
       try { await this.clickRef(ref); } catch (e2) { return moved(e2); }
     }
-    return { ok: true, obs: await this.observeAfterClick() };
+    const out: ActOutcome = { ok: true, obs: await this.observeAfterClick() };
+    return before ? this.followNewTab(before, out) : out;
+  }
+
+  /** The window's tab URLs, in Cua's order (for newTab); undefined when they can't be read. */
+  private async tabUrls(): Promise<string[] | undefined> {
+    const b = await cua.call<{ status: string; tabs?: { url?: string }[] }>("get_browser_state", { pid: this.pid, window_id: this.windowId })
+      .catch(() => undefined);
+    return b?.status === "ok" && b.tabs ? b.tabs.map((t) => t.url ?? "") : undefined;
+  }
+
+  /** After a link click that left this tab's page as it was: if the link opened a new tab, work there
+   * from now on (the user sees that tab; this one only looked unchanged, Dec 22: four clicks, four tabs). */
+  private async followNewTab(before: string[] | undefined, out: ActOutcome): Promise<ActOutcome> {
+    if (!before || !out.ok) return out;
+    const urlBefore = this.page.url;
+    for (let i = 0; i < 3; i++) {
+      const b = await cua.call<{ status: string; target_id?: string; tabs?: { tab_id: string; url?: string; active?: boolean | null }[] }>(
+        "get_browser_state", { pid: this.pid, window_id: this.windowId }).catch(() => undefined);
+      const opened = b?.status === "ok" && b.target_id && b.tabs ? newTab(before, b.tabs) : undefined;
+      if (opened && b?.target_id) {
+        this.tab = { target_id: b.target_id, tab_id: opened.tab_id };
+        const obs = this.build(await this.read(true));
+        return { ok: true, obs, newTab: this.page.title || this.page.url || "a new page" };
+      }
+      // Same tab navigated after all, or no tab yet: a new tab's address is set within a few hundred ms.
+      if (this.page.url !== urlBefore || b?.tabs?.length !== before.length) break;
+      await sleep(150);
+    }
+    return out;
   }
 
   frameOf(c: Candidate): Frame | undefined {
@@ -919,15 +960,21 @@ export class BrowserSurface implements Surface {
     if (x < 0 || y < 0 || x > v.w || y > v.h) return false;
     // The point is from the last read; Cua checks right before the click that it still presses this
     // element (name, and URL for a link), follows it if it moved, and sends nothing if it is gone.
+    // Its box too, so a card a script makes clickable (no button or link inside it carries the name) is
+    // still recognised: the name check alone refused X's notifications as gone (Dec 22).
     const expect = r?.name && (await cua.accepts("browser_click", "expect"))
-      ? { name: r.name, ...(r.url && /^https?:/i.test(r.url) ? { href: r.url } : {}) } : undefined;
+      ? { name: r.name, ...(r.url && /^https?:/i.test(r.url) ? { href: r.url } : {}),
+          ...(await cua.accepts("browser_click", "expect.frame") ? { frame: { x: f.x - v.x, y: f.y - v.y, w: f.w, h: f.h } } : {}) }
+      : undefined;
     try {
       if (process.env.JEVDRIVE_TRACE) process.stderr.write(`pointer click ${token} at ${Math.round(x)},${Math.round(y)} (frame ${f.x},${f.y} ${f.w}x${f.h})\n`);
-      const res = await cua.call<{ effect?: string; error?: { code?: string; hint?: string } }>("browser_click",
+      const res = await cua.call<{ effect?: string; error?: { code?: string; hint?: string; detail?: { target_check?: string } } }>("browser_click",
         { ...this.tab, x, y, viewport_width: v.w, ...(expect ? { expect } : {}) });
       // Refusals come back as an action result, not an error: nothing was sent.
       if (res?.effect === "refused") {
-        if (res.error?.code === "browser_ref_stale") throw new TargetMoved(res.error.hint ?? "not at the click point");
+        if (res.error?.code === "browser_ref_stale") {
+          throw new TargetMoved(res.error.detail?.target_check ?? /\((gone|covered|ambiguous)\)/.exec(res.error.hint ?? "")?.[1] ?? "gone");
+        }
         return false; // e.g. trusted input unavailable: AXPress instead
       }
       return true;

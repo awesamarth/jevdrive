@@ -185,14 +185,18 @@ export async function listTools(): Promise<string[]> {
   return (inventory.tools ?? []).map((t) => t.name);
 }
 
-let inputs: Promise<Map<string, Set<string>>> | undefined;
+let inputs: Promise<Map<string, any>> | undefined;
 /** Whether the daemon's `tool` takes the argument `name` (its input schema lists it). */
+/** Whether the daemon's `tool` takes the argument `name`; a dotted name looks inside an object
+ * argument ("expect.frame"). */
 export async function accepts(tool: string, name: string): Promise<boolean> {
   inputs ??= getDriver().then((d) => d.listToolsJson()).then((s) => {
     const tools = (JSON.parse(s) as { tools?: { name: string; input_schema?: any; inputSchema?: any }[] }).tools ?? [];
-    return new Map(tools.map((t) => [t.name, new Set(Object.keys((t.input_schema ?? t.inputSchema)?.properties ?? {}))]));
+    return new Map(tools.map((t) => [t.name, t.input_schema ?? t.inputSchema ?? {}]));
   }).catch(() => new Map());
-  return (await inputs).get(tool)?.has(name) ?? false;
+  let schema = (await inputs).get(tool);
+  for (const part of name.split(".")) schema = schema?.properties?.[part];
+  return !!schema;
 }
 
 export async function shutdown(): Promise<void> {
