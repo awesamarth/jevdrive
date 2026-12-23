@@ -817,7 +817,7 @@ export class VoiceSession {
         const scroll = surface.kind === "native" && !cmd.inputs?.length && scrollIntent(cmd.goal);
         if (scroll) {
           const ref = surface.ref();
-          const result = await scrollList({ pid: ref.pid, window_id: ref.window_id, app_name: surface.appName, title: ref.title ?? "" }, scroll);
+          const result = await scrollList({ pid: ref.pid, window_id: ref.window_id, app_name: surface.appName, title: ref.title ?? "" }, scroll, () => !!this.current?.stopped);
           if (result) return result;
         }
         const hooks: RunHooks = {
@@ -1100,7 +1100,7 @@ const SPOKEN: Record<string, string> = {
   action_failed: "That click didn't go through.",
   quit_unclear: "I didn't quit anything. Say ‘close this app’ or name the app.",
   cancel_unconfirmed: "I couldn't confirm Cancel on that alert.",
-  scroll_unconfirmed: "I couldn't confirm that the list moved.",
+  scroll_unconfirmed: "It didn't move. It may already be at the end.",
   not_typed: "I couldn't find where to type that, so I stopped.",
 };
 /** Voice works in the app the user is watching: real input there (see NativeSurface.foreground). */
