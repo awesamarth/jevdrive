@@ -336,9 +336,9 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
 
 /** jevdrive's Cua build, when installed: jevdrive's driver talks to its daemon (driver/cua.ts). */
 const POLTERGEIST = {
-  version: "0.1.2",
-  url: "https://github.com/awesamarth/poltergeist/releases/download/v0.1.2/Poltergeist-0.1.2-macos-arm64.zip",
-  sha256: "f24c61a6393d8dfde299f7040fdd8898833408157872553b972601875c01aaa1",
+  version: "0.1.3",
+  url: "https://github.com/awesamarth/poltergeist/releases/download/v0.1.3/Poltergeist-0.1.3-macos-arm64.zip",
+  sha256: "3e45efe1a01fdcd49e49e6b95daf4aa730ddc0183568518d3eaa961b34a680cd",
   // SHA-1 of the "Poltergeist (awesamarth)" signing certificate: every release is signed with it, so macOS
   // keeps the app's permissions across updates.
   certificate: "7cde2d3a21a63adf6025a36e3ad377cb2ea2d119",
