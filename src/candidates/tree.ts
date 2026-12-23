@@ -197,7 +197,36 @@ export function shortRole(role: string): string {
   return role.replace(/^AX/, "").toLowerCase();
 }
 
+/** What a list row says besides its name, and which row it is: "play the one by ISOxo" and "play the first result" can't
+ * be told from "IMESSAGE" and four options called "Play" (Spotify's search, Dec 24). By row index, for all it holds. */
+function rowContext(rows: Row[]): Map<number, { at: string; says: string; bare: boolean }> {
+  const out = new Map<number, { at: string; says: string; bare: boolean }>();
+  const lists: { depth: number; name?: string; n: number }[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i]!;
+    while (lists.length && lists[lists.length - 1]!.depth >= r.depth) lists.pop();
+    if (SCROLLERS.has(r.role)) { lists.push({ depth: r.depth, name: r.title ?? r.description, n: 0 }); continue; }
+    const list = lists[lists.length - 1];
+    if (r.role !== "AXRow" || !list) continue;
+    const texts: string[] = [];
+    let j = i + 1;
+    for (; j < rows.length && rows[j]!.depth > r.depth; j++) {
+      const d = rows[j]!;
+      const t = (d.role === "AXStaticText" ? d.value ?? d.title : d.role === "AXLink" ? d.title ?? d.description : undefined)?.trim();
+      if (t && /[\p{L}\p{N}]/u.test(t) && !texts.includes(t)) texts.push(t);
+    }
+    const name = labelOf(rows, i);
+    if (name && !texts.includes(name)) texts.unshift(name);
+    if (!texts.length) continue;
+    const says = texts.join(", ");
+    const c = { at: `row ${++list.n}${list.name ? ` of ${JSON.stringify(list.name)}` : ""}`, says: says.length > 140 ? `${says.slice(0, 137)}...` : says, bare: texts.length < 2 };
+    for (let k = i; k < j; k++) out.set(rows[k]!.index, c);
+  }
+  return out;
+}
+
 export function buildCandidates(rows: Row[]): Candidate[] {
+  const context = rowContext(rows);
   const out: Candidate[] = [];
   const seen = new Map<string, number>();
   // A container (AXRow) and the cell inside it that it takes its label from are one item: offer it once.
@@ -237,7 +266,9 @@ export function buildCandidates(rows: Row[]): Candidate[] {
       const parent = r.ancestors[r.ancestors.length - 1];
       id = parent ? `${id}@${parent}#${n}` : `${id}#${n}`;
     }
-    out.push({ id, label, role: r.role, kind: opens ? "open" : "click", index });
+    const at = opens ? undefined : context.get(r.index);
+    out.push({ id, label, role: r.role, kind: opens ? "open" : "click", index,
+      ...(at && !(at.bare && r.role === "AXRow") ? { description: `${r.role === "AXRow" ? `The ${at.at}` : `${JSON.stringify(label)} in ${at.at}`}: ${at.says}` } : {}) });
     // A list row that opens through its cell can also just be selected (a click on the row), which is
     // what a menu command on it (copy, move, rename) needs: offering only "open" opened the file instead.
     if (opens && index !== r.index) {

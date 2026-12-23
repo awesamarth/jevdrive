@@ -226,7 +226,10 @@ export class VoiceSession {
       system: () => this.system,
       history: () => this.turns(),
       context: () => this.context(),
-      issue: (cmd, said) => { if (cmd.op === "self" || cmd.op === "quit") this.commandWords.set(cmd, said); this.issue(cmd, entry); },
+      issue: (cmd, said) => { if (cmd.op === "self" || cmd.op === "quit") this.commandWords.set(cmd, said);
+        // A new instruction from the user (the key can be held through many): its own looks, not what earlier ones left.
+        entry.looks = 0; entry.handedOver = false;
+        this.issue(cmd, entry); },
       local: (text) => this.localPlan(entry, text),
       quick: (segment) => this.quick(segment),
       simple: async (segment, before) => {
@@ -849,7 +852,17 @@ export class VoiceSession {
           // Scrolling to look for it isn't pressing it.
           (!cmd.once || !s.startsWith("scrolled") || /scroll/i.test(cmd.goal)));
         if (cmd.reflex) return pressed ? "acted" : "nothing";
+        // In a Mac app, a task that found nothing to press goes to the brain once, with a screenshot: it
+        // judges pictures better than Jev's screenshot step (Resolve's first clip: only in the overview strip,
+        // Jev 0.31; Dec 19), and knows a name that was misheard ("by EXO" for a song by ISOxo; Dec 24).
+        const askBrain = () => {
+          if (!(r.reason === "model_abstained" || r.reason === "low_confidence") || surface.kind !== "native" || !request || request.handedOver) return false;
+          request.handedOver = true;
+          this.issue({ op: "look", why: `nothing on screen matched "${cmd.goal}". Its names came through speech recognition: if one on screen is clearly what was meant, click it by its exact name shown; or use click_at, drag or a more specific task. If it isn't there, say so` }, request);
+          return true;
+        };
         // One click: pressing it is the whole job (it never wanders on to the next video).
+        if (cmd.once && !pressed && askBrain()) return "couldn't find it by that name; looking";
         if (cmd.once) return pressed ? undefined
           : `FAILED:${r.reason === "model_abstained" || r.reason === "low_confidence" || r.reason === "action_failed" ? r.reason : "model_abstained"}`;
         // "unverified" is engine bookkeeping (no caller-supplied check ran), not doubt: said as finished, the
@@ -868,14 +881,7 @@ export class VoiceSession {
           return undefined;
         }
         if (r.status === "stopped") return "stopped";
-        // In a Mac app, a task that found nothing to press goes to the brain once, with a screenshot: it
-        // judges pictures better than Jev's screenshot step (Resolve's first clip: only in the overview strip,
-        // Jev 0.31; Dec 19). Then the brain plans the clicks itself.
-        if ((r.reason === "model_abstained" || r.reason === "low_confidence") && surface.kind === "native" && request && !request.handedOver) {
-          request.handedOver = true;
-          this.issue({ op: "look", why: `a task couldn't find what to press for "${cmd.goal}"; find it yourself and use click_at, drag or a more specific task` }, request);
-          return "the task couldn't find what to press; looking to find it";
-        }
+        if (askBrain()) return "the task couldn't find what to press; looking to find it";
         return `FAILED:${r.reason ?? r.status}${r.error ? `: ${plainError(r.error)}` : ""}`;
       }
     }
