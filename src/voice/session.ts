@@ -647,7 +647,9 @@ export class VoiceSession {
         // A press that the driver refused is in the history too ("tried: ..., but the action failed"); it is not a
         // press (Dec 22: two refused clicks on an X notification were reported done, and the brain then
         // described a page that never opened).
-        const pressed = r.reason !== "action_failed" && r.steps_taken.some((s) => !s.startsWith("tried:"));
+        const pressed = r.reason !== "action_failed" && r.steps_taken.some((s) => !s.startsWith("tried:") &&
+          // Scrolling to look for it isn't pressing it.
+          (!cmd.once || !s.startsWith("scrolled") || /scroll/i.test(cmd.goal)));
         if (cmd.reflex) return pressed ? "acted" : "nothing";
         // One click: pressing it is the whole job (it never wanders on to the next video).
         if (cmd.once) return pressed ? undefined

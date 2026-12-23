@@ -112,6 +112,30 @@ export function parseLine(line: string): { cmd: Command; draft: boolean } | unde
 
 const split = (s: string) => s.trim().split(/\s+/).filter(Boolean);
 
+/** Words that can't be a request yet: joining words or a verb with nothing after it ("And", "Click on"). */
+const unfinished = (s: string) =>
+  /^(?:(?:okay|ok|now|and|then|also|so|please|can you|could you) ?)*(?:open|launch|go|go to|switch to|search|search for|type|show|show me|(?:click|tap|press|select|choose)(?: on)?)?$/.test(norm(s));
+/** Only the kind of thing just named, said late ("show 31 posts" ... "button"): nothing new. */
+const afterthought = (s: string) => /^(?:(?:the|button|link|tab|option|icon|page|section|please) ?)+$/.test(norm(s));
+
+/** How many of `now`'s words are the words already planned. The recogniser rewrites earlier words ("Go home
+ * again" became "Nice go home again"), so counting words made an old word look new and it ran twice (Dec 23).
+ * The cut is where the rewritten text is closest to the planned one; on a tie, the later. */
+export function plannedWords(before: string[], now: string[]): number {
+  const TAIL = 40, skip = Math.max(0, Math.min(before.length, now.length) - TAIL);
+  const a = before.slice(skip).map(norm), b = now.slice(skip).map(norm);
+  let row = b.map((_, j) => j + 1);
+  row.unshift(0);
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++) next[j] = Math.min(row[j]! + 1, next[j - 1]! + 1, row[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
+    row = next;
+  }
+  let cut = 0;
+  for (let j = 1; j <= b.length; j++) if (row[j]! <= row[cut]!) cut = j;
+  return skip + cut;
+}
+
 export interface PlannerIO {
   brain: Brain;
   system: () => string;
@@ -159,8 +183,8 @@ export class Utterance {
   private text = "";
   private finished = false;
   private closed = false;
-  /** Words (of the running transcript) already planned. */
-  private planned = 0;
+  /** The running transcript's words when they were last planned. */
+  private planned: string[] = [];
   /** Earlier parts of this hold and the commands they gave. */
   private readonly parts: { said: string; cmds: Command[] }[] = [];
   private ahead?: Plan;
@@ -230,16 +254,16 @@ export class Utterance {
   }
 
   /** The words not yet planned. */
-  private fresh(): { words: number; text: string } {
+  private fresh(): { words: string[]; text: string } {
     const w = split(this.text);
-    return { words: w.length, text: w.slice(Math.min(this.planned, w.length)).join(" ") };
+    return { words: w, text: w.slice(plannedWords(this.planned, w)).join(" ") };
   }
 
   private planAhead(): void {
     if (this.closed || this.finished) return;
     const { text } = this.fresh();
     if (!norm(text) || this.ahead?.text === text) return;
-    if (/^(?:please )?(?:open|launch|go to|switch to|search(?: for)?|type|click(?: on)?)$/.test(norm(text))) return;
+    if (unfinished(text) || (this.parts.length && afterthought(text))) return;
     this.ahead?.controller.abort();
     this.askSimple(text);
     this.ahead = this.call(text, false);
@@ -261,8 +285,12 @@ export class Utterance {
 
   private async plan(final: boolean): Promise<void> {
     if (this.closed) return;
+    const at = this.text;
     const { words, text } = this.fresh();
     if (!norm(text)) return;
+    // Wait for the rest: "Click" ran by itself while "on it" was still being heard (Dec 23).
+    if (unfinished(text) && !final) return;
+    if (this.parts.length && afterthought(text)) return this.markPlanned(words, text);
     // A literal search on the page in front (session.localPlan): no brain call.
     const local = this.io.local?.(this.text);
     if (local) {
@@ -306,7 +334,8 @@ export class Utterance {
     // The last instruction isn't finished: keep its words for the next pause (what ran is remembered). If
     // nothing more is said, it runs DRAFT_HOLD_MS after the last word.
     if (r.draft && !final) {
-      const draft = r.draft, at = this.text;
+      // `at` is the text this plan was for: words that came while it was being made cancel the draft.
+      const draft = r.draft;
       clearTimeout(this.draftTimer);
       this.draftTimer = setTimeout(() => {
         this.chain = this.chain.then(() => {
@@ -322,7 +351,7 @@ export class Utterance {
   }
 
   /** These words are planned: remember them and what they gave. */
-  private markPlanned(words: number, text: string): void {
+  private markPlanned(words: string[], text: string): void {
     // A draft waiting from an earlier plan of these words is superseded (Dec 23: four closes planned, then
     // the stale draft closed a fifth tab, one of the user's).
     clearTimeout(this.draftTimer);
