@@ -77,7 +77,7 @@ export function appAliases(apps: AppEntry[]): Map<string, string> {
     full.set(t.join(" "), a.name);
     if (t.length > 1 && /^(browser|app)$/.test(t.at(-1)!)) full.set(t.slice(0, -1).join(" "), a.name);
     const last = t.at(-1)!;
-    if (t.length > 1 && last.length >= 4 && !/^(browser|app|pro|studio|desktop)$/.test(last)) {
+    if (t.length > 1 && last.length >= 4 && t[0] !== "uninstall" && !/^(browser|app|pro|studio|desktop)$/.test(last)) {
       tail.set(last, tail.has(last) && tail.get(last) !== a.name ? null : a.name);
     }
   }

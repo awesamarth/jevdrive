@@ -559,7 +559,9 @@ export class VoiceSession {
     if (cmd.op !== "say" && cmd.op !== "stop") await this.syncToFront();
     switch (cmd.op) {
       case "app": {
-        const app = this.appNamed(cmd.name);
+        let app = this.appNamed(cmd.name);
+        // Installed since the list was read: look again before saying it isn't there.
+        if (!app) { await this.refreshApps(); app = this.appNamed(cmd.name); }
         if (!app) return `FAILED:there is no app called ${JSON.stringify(cmd.name)} on this Mac`;
         if (ISOLATED && resolveBrowser(app.name)) { this.target = { app: app.name }; return "(test mode: the isolated browser stands in)"; }
         // Already in front ("in Resolve, ..." with Resolve open): nothing to do. `open -a` plus the window
@@ -791,7 +793,11 @@ export class VoiceSession {
     const k = name.trim().toLowerCase();
     const b = resolveBrowser(name);
     return this.apps.find((a) => (b && a.bundle_id === b.bundleId) || a.name.toLowerCase() === k || a.bundle_id?.toLowerCase() === k)
-      ?? this.apps.find((a) => a.name.toLowerCase().replace(/\.app$/, "").includes(k) || k.includes(a.name.toLowerCase()));
+      // Speech writes "da Vinci resolve".
+      ?? this.apps.find((a) => a.name.toLowerCase().replace(/\s+/g, "") === k.replace(/\s+/g, ""))
+      // Part of a name: the closest one ("resolve" is DaVinci Resolve, not Uninstall Resolve).
+      ?? this.apps.map((a) => ({ a, n: a.name.toLowerCase().replace(/\.app$/, "") })).filter(({ n }) => n.includes(k) || k.includes(n))
+        .sort((x, y) => Math.abs(x.n.length - k.length) - Math.abs(y.n.length - k.length))[0]?.a;
   }
 
   /** The browser a url opens in: the one named, else the one we're in, else the frontmost, else the default. */
@@ -807,6 +813,7 @@ export class VoiceSession {
   private async refreshApps(): Promise<void> {
     const { apps } = await cua.call<{ apps: App[] }>("list_apps").catch(() => ({ apps: this.apps }));
     this.apps = apps.filter((a) => a.name);
+    this.aliases = appAliases(this.apps);
   }
 
   private async surfaceFor(app?: string): Promise<Surface> {
