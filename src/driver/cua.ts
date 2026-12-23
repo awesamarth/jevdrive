@@ -139,18 +139,21 @@ export async function callWithImages<T = any>(
   tool: string,
   args: Record<string, unknown> = {},
 ): Promise<{ json: T; images: { mimeType: string; dataBase64: string }[] }> {
-  const label = await getSession();
+  const mine = getSession(), label = await mine;
   const started = performance.now();
   let res;
   try {
     res = await (await getDriver()).callTool(tool, JSON.stringify({ session: label, ...args }));
   } catch (e) {
     // Transport failure (the daemon went away). Reconnect on the next call instead of keeping a dead client.
-    forget();
+    if (session === mine) forget();
     throw e;
   }
   const ms = performance.now() - started;
-  if (res.isError && res.errorCode === "session_ended") {
+  // Only while that is still our session: a read left over from a task that has finished answers "ended" too,
+  // and dropping the session then took it from the next task (its tab was "not a live binding", its test
+  // browser was never closed; Dec 23).
+  if (res.isError && res.errorCode === "session_ended" && session === mine) {
     // Idle sessions expire (long-lived MCP server); start a fresh one and retry once.
     session = undefined;
     res = await (await getDriver()).callTool(tool, JSON.stringify({ session: await getSession(), ...args }));

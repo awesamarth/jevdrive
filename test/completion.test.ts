@@ -68,7 +68,7 @@ test("verified completion uses the existing last action observation, even at the
       const r = await startRun({ app: "Fixture", goal: "Open Archive", success: { window_title_is: "Archive" }, options: { maxSteps: 1 } });
       expect(r.status).toBe("done");
       expect(r.snapshot_id).toBe("archive");
-      expect(events).toEqual(["observe:Projects", "observe:Projects", "act"]);
+      expect(events).toEqual(["observe:Projects", "act"]); // one step: nothing later to compare a second read with
       expect(decide).toHaveBeenCalledTimes(1);
       await expect(resumeRun(r.run_id, { guidance: "again" })).rejects.toThrow("already met its success condition");
     } finally { decide.mockRestore(); }
