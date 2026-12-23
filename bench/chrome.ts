@@ -32,9 +32,14 @@ async function startChrome() {
 async function openAt(url: string, ready: (s: any) => boolean): Promise<cua.WindowRef> {
   fixture ??= await startChrome();
   const { w, tab } = fixture;
-  await cua.call("browser_navigate", { ...tab, url });
+  // Cua 0.85 removed browser_navigate and the page snapshot: raw CDP, and the tab's own title and address.
+  const lean = !(await cua.listTools()).includes("browser_navigate");
+  if (lean) await cua.call("browser_cdp", { ...tab, method: "Page.navigate", params: { url } });
+  else await cua.call("browser_navigate", { ...tab, url });
   for (let n = 0; n < 40; n++) {
-    const s = await cua.call("get_browser_state", { ...tab, snapshot_format: "semantic_v2" });
+    const s = lean
+      ? { page: (await cua.call<{ tabs?: any[] }>("get_browser_state", { pid: w.pid, window_id: w.window_id })).tabs?.[0] }
+      : await cua.call("get_browser_state", { ...tab, snapshot_format: "semantic_v2" });
     if (s.page?.url === url && ready(s)) return w;
     await Bun.sleep(200);
   }
@@ -168,4 +173,16 @@ export const chromeOrderForm: Task = {
     return { pass: ok && s.title === "Review your order", observed: s };
   },
   cleanup: closeChrome,
+};
+
+/** Start page and end check per task, for a harness that brings its own browser (internal/cua-bench/ab085b.ts). */
+export const fixtureChecks: Record<string, { start: () => string; done: (url: string, title: string) => boolean }> = {
+  "chrome-wikipedia-abacus": { start: () => START, done: (u, t) => sameUrl(u, GOAL) && t === "Abacus - Wikipedia" },
+  "chrome-explore-fjord": { start: () => atlasUrl("/"), done: (u, t) => u === atlasUrl("/fjord") && t === "Fjord" },
+  "chrome-order-form": { start: () => shopUrl("/"), done: (u, t) => {
+    const x = new URL(u);
+    return x.origin + x.pathname === shopUrl("/review") && t === "Review your order" && x.searchParams.get("plan") === "pro" &&
+      x.searchParams.get("billing") === "annual" && x.searchParams.getAll("addon").join(",") === "backup";
+  } },
+  "chrome-wikipedia-hops": { start: () => START, done: (u, t) => sameUrl(u, LOGARITHM) && t === "Logarithm - Wikipedia" },
 };

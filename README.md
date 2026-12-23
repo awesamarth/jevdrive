@@ -30,6 +30,17 @@ Agent: Codex with `gpt-6.3-astra`, medium reasoning. With Claude Code (Claude Op
 | Wikipedia: follow 3 links in a row | **12.6 s · $0.03** | 24.7 s · $0.18 |
 | Calculator: 1234 × 56 | **8.9 s · $0.02** | 11.8 s · $0.07 |
 
+Cua Driver 0.85 (Dec 23) replaced its browser tools with one that runs several steps of JavaScript per call, and it is much faster than in the tables above. The browser tasks again on the day it came out (Claude Code, Claude Opus 5.5, medium; median of 3 runs, all passed):
+
+| Task | jevdrive | Cua Driver 0.85, used directly |
+|---|---|---|
+| Wikipedia: follow one link | 9.2 s · $0.02 | **8.5 s** · $0.05 |
+| Local site: find a page through ~5 links | **7.3 s · $0.01** | 17.8 s · $0.07 |
+| Order form: 3 choices, 4 pages | **7.0 s · $0.02** | 19.8 s · $0.07 |
+| Wikipedia: follow 3 links in a row | **11.9 s · $0.02** | 17.5 s · $0.14 |
+
+Cua's browser connection was made before its timed runs; without that, its new browser tool refused to attach while Chrome was in the background. These are all click-through tasks, which is what jevdrive is for; reading data out of a page wasn't tested.
+
 The jevdrive column of the Claude Code table was re-measured on Dec 18 for 0.1.0-alpha.7 (30/30 passed); the other columns and the Codex table are from Dec 14. Times are end to end, including the agent's own thinking; cost is the estimated API list price for the agent plus Jev (Jev's own share is under $0.001 per task). One Mac, a handful of runs: a spot check, not a benchmark.
 
 ## Install

@@ -25,10 +25,13 @@ import { CHROMIUM_BROWSERS, frontmostRunningBrowser, resolveBrowser, type Browse
 import { shutdown as closeCua, daemonApp, daemonArgs, daemonHasGrant, installedDriver, DRIVERS } from "./driver/cua";
 
 const MIN_CUA = [0, 73, 7]; // the daemon version tested with the pinned @trycua/cua-driver SDK
+/** Cua 0.85 (Dec 23) removed browser_click, browser_type and the other browser tools jevdrive calls. Where
+ * Poltergeist doesn't run (Intel Macs), the last release that has them is installed. */
+const LAST_CUA = "0.84.1", NO_BROWSER_TOOLS = [0, 85];
 const INSTALL_CMD =
   process.platform === "win32"
-    ? "irm https://cua.ai/driver/install.ps1 | iex"
-    : "curl -fsSL https://cua.ai/driver/install.sh | bash";
+    ? `$env:CUA_DRIVER_RS_VERSION="${LAST_CUA}"; irm https://cua.ai/driver/install.ps1 | iex`
+    : `curl -fsSL https://cua.ai/driver/install.sh | CUA_DRIVER_RS_VERSION=${LAST_CUA} bash`;
 
 export interface SetupOptions {
   yes: boolean; // answer "yes" to every question (non-interactive)
@@ -122,7 +125,9 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
     const c: string = cua;
     const version = /\d+(?:\.\d+)+/.exec(run([c, "--version"]).out)?.[0] ?? "";
     if (!atLeast(version, MIN_CUA)) {
-      record("Cua Driver", "failed", `version ${version || "?"} is older than ${MIN_CUA.join(".")}; update with \`cua-driver update --apply\``);
+      record("Cua Driver", "failed", `version ${version || "?"} is older than ${MIN_CUA.join(".")}; install ${LAST_CUA}: ${INSTALL_CMD}`);
+    } else if (installedDriver() !== polt && atLeast(version, NO_BROWSER_TOOLS)) {
+      record("Cua Driver", "failed", `version ${version} has no browser tools jevdrive can use (removed in 0.85), so browser tasks would fail; install ${LAST_CUA}: ${INSTALL_CMD}`);
     } else if (!results.some((r) => r.step === "Cua Driver" || r.step === "Poltergeist")) {
       record("Driver", "ok", installedDriver() === polt ? `Poltergeist ${appVersion(polt.path)} (Cua Driver ${version})` : `${installedDriver()?.shown ?? "Cua Driver"} (Cua ${version})`);
     }
