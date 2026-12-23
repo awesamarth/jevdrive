@@ -1,7 +1,7 @@
 // Native window surface: Cua's accessibility tree, clicks by element token.
 import * as cua from "../driver/cua";
 import { sleep } from "../util/rt";
-import { buildCandidates, dropRows, editableFields, FIELD_ROLES, fieldName, unreadableLists, offscreenListRows, parseTree, scrollContainers, windowOnly, type Candidate, type Row } from "../candidates/tree";
+import { buildCandidates, plainTree, dropRows, editableFields, FIELD_ROLES, fieldName, unreadableLists, offscreenListRows, parseTree, scrollContainers, windowOnly, type Candidate, type Row } from "../candidates/tree";
 import type { ActOutcome, Frame, Observation, Surface, SurfaceRef, VisionShot } from "./types";
 
 /** How long a click whose effect is not visible yet is re-read for (Cua's own post-action wait). */
@@ -29,6 +29,9 @@ function compareControls(seen: Observation, now: Observation, before = controlsO
   for (const [k, n] of before) if (after.get(k) !== n) return "changed";
   return after.size > before.size ? "grew" : "same";
 }
+
+/** Characters of tree text above which Jev gets the plain one: ~20k tokens, where a decision starts to take longer. */
+const BIG_TREE = 30_000;
 
 export class NativeSurface implements Surface {
   readonly kind = "native" as const;
@@ -127,6 +130,7 @@ export class NativeSurface implements Surface {
     }
     const menu = this.menu;
     this.windowText = text;
+    if (text.length > BIG_TREE) text = plainTree(text);
     return (this.last = {
       snapshotId: state.snapshot_id,
       text: menu ? `${text}\n\nThe "${menu.title}" menu is open. Its items:\n${menu.items.map((i) => `- ${JSON.stringify(i)}`).join("\n")}` : text,

@@ -852,6 +852,9 @@ export class VoiceSession {
           // Scrolling to look for it isn't pressing it.
           (!cmd.once || !s.startsWith("scrolled") || /scroll/i.test(cmd.goal)));
         if (cmd.reflex) return pressed ? "acted" : "nothing";
+        // An error is not "couldn't find it" (Jev refused a request that was too long; the user was told the button
+        // wasn't there, three times; Dec 24).
+        if (r.status === "error") return `FAILED:error: ${plainError(r.error)}`;
         // In a Mac app, a task that found nothing to press goes to the brain once, with a screenshot: it
         // judges pictures better than Jev's screenshot step (Resolve's first clip: only in the overview strip,
         // Jev 0.31; Dec 19), and knows a name that was misheard ("by EXO" for a song by ISOxo; Dec 24).

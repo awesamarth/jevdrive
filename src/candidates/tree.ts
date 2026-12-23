@@ -199,8 +199,8 @@ export function shortRole(role: string): string {
 
 /** What a list row says besides its name, and which row it is: "play the one by ISOxo" and "play the first result" can't
  * be told from "IMESSAGE" and four options called "Play" (Spotify's search, Dec 24). By row index, for all it holds. */
-function rowContext(rows: Row[]): Map<number, { at: string; says: string; bare: boolean }> {
-  const out = new Map<number, { at: string; says: string; bare: boolean }>();
+function rowContext(rows: Row[]): Map<number, { at: string; says: string }> {
+  const out = new Map<number, { at: string; says: string }>();
   const lists: { depth: number; name?: string; n: number }[] = [];
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i]!;
@@ -219,10 +219,19 @@ function rowContext(rows: Row[]): Map<number, { at: string; says: string; bare: 
     if (name && !texts.includes(name)) texts.unshift(name);
     if (!texts.length) continue;
     const says = texts.join(", ");
-    const c = { at: `row ${++list.n}${list.name ? ` of ${JSON.stringify(list.name)}` : ""}`, says: says.length > 140 ? `${says.slice(0, 137)}...` : says, bare: texts.length < 2 };
+    const c = { at: `row ${++list.n}${list.name ? ` of ${JSON.stringify(list.name)}` : ""}`, says: says.length > 80 ? `${says.slice(0, 77)}...` : says };
     for (let k = i; k < j; k++) out.set(rows[k]!.index, c);
   }
   return out;
+}
+
+/** The tree without what only the driver needs (row numbers, actions, internal ids), which was two thirds of its
+ * tokens: for a window so full that the whole thing is slow or over Jev's limit. What can be pressed is in the options. */
+export function plainTree(text: string): string {
+  return text.split("\n").flatMap((line) => {
+    const plain = line.replace(/^(\s*- )(?:\[\d+\] )?AX/, "$1").replace(/ \[(?:id=|help=|placeholder=|enabled=|actions=|custom_actions=)(?:[^\[\]]|\[[^\[\]]*\])*\]/, (m) => (/enabled=false/.test(m) ? " (disabled)" : ""));
+    return /^\s*- (Cell|Group|Row|Image|Button)\s*$/.test(plain) ? [] : [plain.replace(/^(\s*)- StaticText = /, "$1- ").replace(/^\s+/, (s) => " ".repeat(s.length / 2))];
+  }).join("\n");
 }
 
 export function buildCandidates(rows: Row[]): Candidate[] {
@@ -230,7 +239,7 @@ export function buildCandidates(rows: Row[]): Candidate[] {
   const out: Candidate[] = [];
   const seen = new Map<string, number>();
   // A container (AXRow) and the cell inside it that it takes its label from are one item: offer it once.
-  const within: { depth: number; label: string }[] = [];
+  const within: { depth: number; label: string; row: boolean }[] = [];
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i]!;
     while (within.length && within[within.length - 1]!.depth >= r.depth) within.pop();
@@ -249,16 +258,10 @@ export function buildCandidates(rows: Row[]): Candidate[] {
     }
     if (!label) continue;
     if (within.some((w) => w.label === label)) continue;
-    // A list row around a button or link of the same name (Spotify's playlists): the control inside is what
-    // responds. The row takes AXPress too, and does nothing with it (Dec 24).
-    // Only a row that claims AXPress: one without it (System Settings' sidebar) is clicked as a row, which works.
-    if (!opens && r.actions.includes("press") && (r.role === "AXRow" || r.role === "AXCell")) {
-      for (let j = i + 1; j < rows.length && rows[j]!.depth > r.depth; j++) {
-        const d = rows[j]!;
-        if ((d.role === "AXButton" || d.role === "AXLink") && d.enabled && d.actions.includes("press") && labelOf(rows, j) === label) { index = d.index; break; }
-      }
-    }
-    within.push({ depth: r.depth, label });
+    // A cell with no action of its own, in a row that is offered: what can be pressed in it is offered by itself, and
+    // the rest is text (a track's number, its date). A long playlist had over a hundred of them (Dec 24).
+    if (r.role === "AXCell" && !opens && !r.actions.includes("press") && within.some((w) => w.row)) continue;
+    within.push({ depth: r.depth, label, row: r.role === "AXRow" });
     let id = `${shortRole(r.role)}:${label}`;
     const n = seen.get(id) ?? 0;
     seen.set(id, n + 1);
@@ -266,15 +269,21 @@ export function buildCandidates(rows: Row[]): Candidate[] {
       const parent = r.ancestors[r.ancestors.length - 1];
       id = parent ? `${id}@${parent}#${n}` : `${id}#${n}`;
     }
-    const at = opens ? undefined : context.get(r.index);
-    out.push({ id, label, role: r.role, kind: opens ? "open" : "click", index,
-      ...(at && !(at.bare && r.role === "AXRow") ? { description: `${r.role === "AXRow" ? `The ${at.at}` : `${JSON.stringify(label)} in ${at.at}`}: ${at.says}` } : {}) });
+    out.push({ id, label, role: r.role, kind: opens ? "open" : "click", index });
     // A list row that opens through its cell can also just be selected (a click on the row), which is
     // what a menu command on it (copy, move, rename) needs: offering only "open" opened the file instead.
     if (opens && index !== r.index) {
       out.push({ id: `select:${id}`, label, role: r.role, kind: "click", index: r.index,
         description: `Select ${JSON.stringify(label)} without opening it (for example to copy, move, rename or delete it next).` });
     }
+  }
+  // The window's text already says what is in each row. Only options that share a name ("Play" on every search result)
+  // need to say which row they are in. On every option it doubled the request and put a long playlist over Jev's limit.
+  const same = new Map<string, number>();
+  for (const c of out) same.set(c.label, (same.get(c.label) ?? 0) + 1);
+  for (const c of out) {
+    const at = c.kind === "click" && !c.description && same.get(c.label)! > 1 ? context.get(c.index) : undefined;
+    if (at) c.description = `${c.role === "AXRow" ? "The" : "In"} ${at.at}: ${at.says}`;
   }
   return out;
 }
