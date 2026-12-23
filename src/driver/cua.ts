@@ -299,9 +299,15 @@ export function pickWindow(windows: any[], want?: string): any | undefined {
   // Normal windows (layer 0) and on-screen modal panels (layer 8: kCGModalPanelWindowLevel). A modal is
   // what the user faces and must be answered first: DaVinci Resolve's "Software Update" sits at layer 8
   // over its Project Manager, and with layer 0 only, tasks went to a hidden "New Project" window (Dec 19).
-  const normal = windows
-    .filter((w) => w.layer === 0 || (w.layer === 8 && w.is_on_screen))
-    .filter((w) => !want || String(w.title ?? "").toLowerCase().includes(want))
+  const named = windows.filter((w) => !want || String(w.title ?? "").toLowerCase().includes(want));
+  let normal = named.filter((w) => w.layer === 0 || (w.layer === 8 && w.is_on_screen));
+  // None of those on screen: a window the app floats above the normal layer is the one the user sees (Resolve's
+  // Project Manager is on layer 4). Below the Dock's layer (20), and big enough not to be a tool palette.
+  if (!normal.some((w) => w.is_on_screen)) {
+    const floating = named.filter((w) => w.is_on_screen && w.layer > 0 && w.layer < 20 && (w.bounds?.width ?? 0) >= 300 && (w.bounds?.height ?? 0) >= 200);
+    if (floating.length) normal = floating;
+  }
+  normal = normal
     .sort((a, b) => Number(b.is_on_screen) - Number(a.is_on_screen) || (b.layer ?? 0) - (a.layer ?? 0) || (b.z_index ?? -1) - (a.z_index ?? -1));
   return normal[0];
 }

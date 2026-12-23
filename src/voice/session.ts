@@ -579,6 +579,19 @@ export class VoiceSession {
         if (resolveBrowser(app.name)) void this.checkBrowsers([app.name]);
         return undefined;
       }
+      case "quit": {
+        const running = (await cua.runningApps()).filter((a) => a.pid);
+        const name = this.appNamed(cmd.name)?.name ?? cmd.name;
+        const app = running.find((a) => a.name.toLowerCase() === name.toLowerCase());
+        if (!app) return `FAILED:${name} isn't open`;
+        // The same request as the app's own Quit: it can still ask about unsaved work. Never a kill.
+        await run("osascript", ["-l", "JavaScript", "-e", `ObjC.import("AppKit"); $.NSRunningApplication.runningApplicationWithProcessIdentifier(${app.pid}).terminate`]);
+        if (this.target?.app === app.name) this.target = undefined;
+        for (const until = performance.now() + 5000; performance.now() < until; await sleep(100)) {
+          if (!(await cua.runningApps()).some((a) => a.pid === app.pid)) return undefined;
+        }
+        return `FAILED:asked ${app.name} to quit, but it is still open`;
+      }
       case "url": {
         if (ISOLATED) {
           const cur = this.target?.surface;
@@ -846,7 +859,9 @@ export class VoiceSession {
     const visible = (await cua.call<{ windows: any[] }>("list_windows", { pid: ref.pid }).catch(() => ({ windows: [] as any[] }))).windows
       .filter((w) => w.is_on_screen && w.on_current_space !== false && w.kind !== "window_sharing_indicator");
     const single = ref.kind === "browser" && visible.length === 1 && visible[0].window_id === ref.window_id;
-    await cua.call("bring_to_front", single ? { pid: ref.pid } : { pid: ref.pid, window_id: ref.window_id }).catch(() => {});
+    await cua.call("bring_to_front", single ? { pid: ref.pid } : { pid: ref.pid, window_id: ref.window_id })
+      // A floating window (Resolve's Project Manager) can't be raised by itself: its app can.
+      .catch((e) => /not_ordinary/.test(JSON.stringify(e?.payload ?? "")) ? cua.call("bring_to_front", { pid: ref.pid }).catch(() => {}) : undefined);
     await this.untilFront(s.appName);
   }
 
@@ -878,8 +893,10 @@ export class VoiceSession {
   private async windowOf(app: string, ms: number): Promise<void> {
     const until = performance.now() + ms;
     while (performance.now() < until) {
-      const { windows } = await cua.call<{ windows: any[] }>("list_windows", {}).catch(() => ({ windows: [] as any[] }));
-      if (windows.some((w) => w.app_name === app && w.layer === 0 && w.is_on_screen)) return;
+      // By pid: only that list has windows floating above the normal layer.
+      const pid = (await cua.runningApps().catch(() => [])).find((a) => a.name === app)?.pid;
+      const { windows } = pid ? await cua.call<{ windows: any[] }>("list_windows", { pid }).catch(() => ({ windows: [] as any[] })) : { windows: [] as any[] };
+      if (cua.pickWindow(windows.filter((w) => w.is_on_screen))) return;
       await new Promise((r) => setTimeout(r, 100));
     }
   }

@@ -4,6 +4,7 @@ import { norm } from "./reflex";
 
 export type Command =
   | { op: "app"; name: string }
+  | { op: "quit"; name: string }
   | { op: "url"; url: string; browser?: string; tab?: "new" | "current" }
   | { op: "task"; goal: string; app?: string; inputs?: { text: string; field?: string; submit?: boolean }[]; reflex?: boolean; once?: boolean }
   | { op: "keys"; keys: string }
@@ -61,6 +62,7 @@ ${e.settings ? `- Your settings: ${e.settings}.\n` : ""}- Computer: ${e.os}. Eac
 
 Reply with commands, one JSON object per line, nothing else:
 {"op":"app","name":"<app>"}  open or switch to a Mac app the user named. With a website in front, "settings", "messages", "notifications", "profile" are that site's pages, not apps.
+{"op":"quit","name":"<app>"}  close a whole app: the user names it ("close Resolve", "quit Spotify"), or says "close it" about an app just opened. Not for a tab, page, popup or one window.
 {"op":"url","url":"https://...","browser":"<app, if named>","tab":"new"}  navigate directly. "tab":"current" when the user means the tab they are on ("this tab", "the tab", "here", "same tab"); otherwise a new tab. Never type a destination URL into a page field.
 {"op":"search","query":"<query>"}  search the current site or app, nothing further. Correct obvious speech recognition errors in names.
 {"op":"task","goal":"<end state>","inputs":[{"text":"<exact text>","submit":true}]}  clicks and typing in the current app or tab, done by the UI agent. When the user names the app ("in Resolve, ..."), the task (and click) carries "app": otherwise it runs in the front window, whatever that is. goal: the end state the user asked for, no further ("search results for cat videos are showing"): only what the final screen shows, never the page it starts from ("the second MrBeast video is open", not "open the second video in the search results": the UI agent would go back to the results). inputs only when typing: the user's words, or text you write for them; submit presses Enter. One task per goal, with the text it needs in its inputs ("create a project called X" is one task with input X, not "create" then "name"). Add "app" for another app.
@@ -96,7 +98,7 @@ const RULES = `Rules:
 - An instruction whose words could still change where it goes ("go to settings" before "...YouTube settings") is not finished: draft it until the user moves on or pauses.
 - Complaints and questions about what you did ("why did you go back?", "what are you doing?") are not instructions: never repeat or undo an action because of them. Answer briefly (say) only when the user pauses.`;
 
-const OPS = new Set(["app", "url", "task", "keys", "say", "ask", "stop", "look", "click_at", "drag", "self"]);
+const OPS = new Set(["app", "quit", "url", "task", "keys", "say", "ask", "stop", "look", "click_at", "drag", "self"]);
 const point = (p: unknown): p is [number, number] => Array.isArray(p) && p.length === 2 && p.every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0);
 /** One press on what the user named: a task that takes one step and stops. */
 const clickTask = (target: string, app?: string): Extract<Command, { op: "task" }> => ({ op: "task", goal: `Click ${target}`, once: true, ...(app ? { app } : {}) });
@@ -112,7 +114,7 @@ export function parseLine(line: string): { cmd: Command; draft: boolean } | unde
   if (c?.op === "search" && typeof c.query === "string" && c.query.trim() && !/[\r\n]/.test(c.query)) return { cmd: searchTask(c.query.trim()), draft };
   if (c?.op === "click" && typeof c.target === "string" && c.target.trim()) return { cmd: clickTask(c.target.trim(), typeof c.app === "string" && c.app.trim() ? c.app.trim() : undefined), draft };
   if (!c || typeof c !== "object" || !OPS.has(c.op)) return undefined;
-  if (c.op === "app" && !(typeof c.name === "string" && c.name.trim())) return undefined;
+  if ((c.op === "app" || c.op === "quit") && !(typeof c.name === "string" && c.name.trim())) return undefined;
   if (c.op === "url" && (typeof c.url !== "string" || !/^https?:\/\//.test(c.url))) return undefined;
   if (c.op === "url" && c.tab !== undefined && c.tab !== "new" && c.tab !== "current") return undefined;
   if (c.op === "task" && typeof c.goal !== "string") return undefined;
