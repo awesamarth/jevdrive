@@ -24,17 +24,21 @@ const readSchema = z.object(pageArgs).strict(), batchSchema = z.object(batchArgs
 export type ReadPageInput = z.infer<typeof readSchema>;
 export type BatchInput = z.infer<typeof batchSchema>;
 
-type Ref = { ref: string; name?: string; role: string; actions: string[]; states?: { checked?: unknown; disabled?: boolean } };
-type Snapshot = { status: string; page?: { title: string; url: string }; snapshot?: { complete: boolean }; outline?: string; refs?: Ref[] };
+type Ref = { ref: string; name?: string | null; value?: string | null; role: string; actions: string[]; order?: number; states?: { checked?: unknown; disabled?: boolean } };
+type Snapshot = {
+  status: string; page?: { title: string; url: string }; snapshot?: { continuation?: string | null; omitted?: { page_occluded?: number } };
+  refs?: Ref[]; content_refs?: Ref[];
+};
 type Target = { target_id: string; tab_id: string };
 
 async function onPage<T>(input: ReadPageInput, fn: (win: cua.WindowRef, target: Target) => Promise<T>) {
   const app = resolveBrowser(input.app);
   if (!app) throw new Error("Choose a supported Chromium browser, e.g. Brave or Chrome");
   const { windows } = await cua.call<{ windows: any[] }>("list_windows", {});
-  const win = cua.pickWindow(windows.filter(w => w.app_name === app.name && w.layer === 0 && w.is_on_screen &&
-    w.on_current_space !== false && w.kind !== "window_sharing_indicator" && w.title), input.window?.toLowerCase());
-  if (!win) throw new Error(`No visible ${app.name} window matches`);
+  // Not only windows on screen: the browser can be on another Space while the user works. Those in view come first.
+  const win = cua.pickWindow(windows.filter((w) => w.app_name === app.name && w.layer === 0 && w.kind !== "window_sharing_indicator" && w.title),
+    input.window?.toLowerCase());
+  if (!win) throw new Error(`No ${app.name} window${input.window ? ` titled like "${input.window}"` : ""} is open`);
   const release = await acquireAppLock(locksDir(), win.pid, randomUUID());
   try {
     const surface = await BrowserSurface.selected(app, win.pid, win.window_id);
@@ -42,31 +46,51 @@ async function onPage<T>(input: ReadPageInput, fn: (win: cua.WindowRef, target: 
   } finally { await release(); }
 }
 
+/** The driver returns up to 300 nodes at a time, most visible first; this many reads cover a very long page. */
+const MAX_READS = 12;
+
 async function snapshot(win: cua.WindowRef, target: Target) {
-  const s = await cua.call<Snapshot>("get_browser_state", { ...target, snapshot_format: "semantic_v2" });
-  if (s.status !== "ok" || !s.page?.url || !s.snapshot || !s.refs) throw new Error("No semantic page snapshot available");
-  // Rank and ref numbers may change between reads. Match only unique, named
-  // controls; never infer which of several identical labels the caller meant.
-  const controls = new Map<string, Ref | null>();
-  for (const r of s.refs) {
-    if (!r.name?.trim() || !["checkbox", "radio", "button"].includes(r.role)) continue;
-    const key = `${r.role}:${r.name}`;
-    controls.set(key, controls.has(key) ? null : r);
+  const refs: Ref[] = [], content: Ref[] = [];
+  let page: { title: string; url: string } | undefined, more: string | null | undefined, covered = 0;
+  for (let i = 0; i < MAX_READS && (i === 0 || more); i++) {
+    const s = await cua.call<Snapshot>("get_browser_state", { ...target, snapshot_format: "semantic_v2", ...(more ? { continuation: more } : {}) });
+    if (s.status !== "ok" || !s.page?.url || !s.refs) throw new Error("No semantic page snapshot available");
+    page ??= s.page;
+    covered = s.snapshot?.omitted?.page_occluded ?? 0;
+    refs.push(...s.refs);
+    content.push(...(s.content_refs ?? []));
+    more = s.snapshot?.continuation;
   }
-  const entries = [];
-  for (const key of [...controls.keys()].sort()) {
-    const r = controls.get(key);
-    if (!r || r.states?.disabled || !r.actions.includes("click")) continue;
-    const raw = r.states?.checked;
-    const checked = raw === true || raw === "true" ? true : raw === false || raw === "false" ? false : undefined;
-    if (r.role !== "button" && checked === undefined) continue;
-    entries.push({ key, ref: r.ref, control: { id: entries.length + 1, role: r.role, name: r.name!, checked } });
+  if (refs.some((r) => r.order === undefined)) throw new Error("This needs a newer Poltergeist; run `jevdrive setup` to update it");
+  // Everything in page order, each control numbered where it stands: options with the same name ("True" under
+  // every question) are told apart by the question above them.
+  const usable = new Set(refs.filter((r) => ["checkbox", "radio", "button"].includes(r.role) && r.name?.trim() && !r.states?.disabled &&
+    r.actions.includes("click") && (r.role === "button" || isChecked(r) !== undefined)));
+  const entries: { ref: string; order: number; control: { id: number; role: string; name: string; checked?: boolean } }[] = [];
+  const lines: string[] = [];
+  let last = "";
+  for (const r of [...refs, ...content].sort((a, b) => a.order! - b.order!)) {
+    const name = r.name?.trim() || (typeof r.value === "string" ? r.value.trim() : "");
+    if (usable.has(r)) {
+      const control = { id: entries.length + 1, role: r.role, name, checked: r.role === "button" ? undefined : isChecked(r) };
+      entries.push({ ref: r.ref, order: r.order!, control });
+      lines.push(`[${control.id}] ${r.role} ${JSON.stringify(name)}${control.checked ? " (checked)" : ""}`);
+      last = name;
+    } else if (name && name !== last) { // a label repeats its control's name, a legend its group's
+      lines.push(r.role === "statictext" ? name : `${r.role}: ${name}`);
+      last = name;
+    }
   }
-  const visible = entries.map(e => e.control);
-  const page_id = createHash("sha256").update(JSON.stringify([win.pid, win.window_id, s.page.url, s.page.title, s.outline, visible])).digest("hex").slice(0, 24);
-  return { entries, page: { page_id, url: s.page.url, title: s.page.title, complete: s.snapshot.complete, outline: s.outline, controls: visible } };
+  const text = lines.join("\n");
+  const page_id = createHash("sha256").update(JSON.stringify([win.pid, win.window_id, page!.url, page!.title, text])).digest("hex").slice(0, 24);
+  return { entries, page: { page_id, url: page!.url, title: page!.title, complete: !more,
+    ...(covered ? { covered } : {}), text, controls: entries.map((e) => e.control) } };
 }
 
+const isChecked = (r: Ref) => {
+  const v = String(r.states?.checked);
+  return v === "true" ? true : v === "false" ? false : undefined;
+};
 export async function readPage(input: ReadPageInput) {
   return onPage(readSchema.parse(input), async (win, target) => (await snapshot(win, target)).page);
 }
@@ -93,13 +117,18 @@ export async function batch(input: BatchInput) {
       if (a.checked !== undefined && a.control.checked === a.checked) { skipped.push(a.id); continue; }
       try {
         const r = await cua.call("browser_click", { ...target, ref: a.ref, input_route: "dom_event" });
-        if (r.status !== "ok" || r.effect === "refused") { failed = a.id; break; }
+        // A click that opened a dialog blocks the page: nothing after it can land.
+        if (r.effect === "refused" || r.dialog) { failed = a.id; break; }
         sent.push(a.id);
       } catch { failed = a.id; break; } // delivery may be uncertain; never replay
     }
     const after = await snapshot(win, target).catch(() => undefined);
-    const states = new Map(after?.entries.map(e => [e.key, e.control.checked]));
-    const unverified = plan.filter(a => a.checked === undefined || after?.page.url !== before.page.url || states.get(a.key) !== a.checked).map(a => a.id);
+    // Matched by place in the page: ids can shift, since a sticky bar may cover other options by now.
+    const now = new Map(after?.page.url === before.page.url ? after.entries.map((e) => [e.order, e.control]) : []);
+    const unverified = plan.filter((a) => {
+      const c = now.get(a.order);
+      return a.checked === undefined || c?.role !== a.control.role || c.name !== a.control.name || c.checked !== a.checked;
+    }).map((a) => a.id);
     return { status: failed ? "stopped" : unverified.length ? "unverified" : "done", sent, skipped, failed, unverified,
       ...(failed ? { not_attempted: plan.slice(sent.length + skipped.length + 1).map(a => a.id) } : {}) };
   });

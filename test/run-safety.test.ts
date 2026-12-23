@@ -38,29 +38,29 @@ test("browser target selection rejects unproven tabs and URL lookalikes; expired
     if (tool === "list_windows") return { windows: [win] };
     if (tool === "get_browser_state") {
       reads++;
-      return { status: "ok", page: { url, title: "Test" }, snapshot: { complete: true }, outline: "Question",
+      return { status: "ok", page: { url, title: "Test" }, snapshot: {},
         refs: checks.map((checked, i) => ({ name: ["A", "B", "C", "D", "D"][i], role: i === 2 ? "radio" : "checkbox",
-          ref: `p${reads}:${i}`, states: { checked: String(checked) }, actions: ["click"] })) };
+          ref: `p${reads}:${i}`, order: i, states: { checked: String(checked) }, actions: ["click"] })) };
     }
     if (tool !== "browser_click" || args?.tab_id !== "tab") throw new Error("unexpected driver call");
     const [snapshot, id] = String(args.ref).split(":");
     if (snapshot !== `p${reads}`) throw new Error("expired ref");
     clicks.push(Number(id));
     checks[Number(id)] = !checks[Number(id)];
-    return { status: "ok" };
+    return { effect: "confirmed", route: "dom" }; // what the driver really answers: no status
   });
   try {
     const app = "Chrome";
     const { page_id, controls } = await readPage({ app });
-    expect(controls.map(c => c.name)).toEqual(["A", "B", "C"]);
-    const actions = controls.map(({ id }) => ({ id, checked: true }));
+    expect(controls.map(c => c.name)).toEqual(["A", "B", "C", "D", "D"]);
+    const actions = controls.filter(c => c.id !== 4).map(({ id }) => ({ id, checked: true }));
     await expect(batch({ app, page_id, actions: [...actions, { id: 99, checked: true }] })).rejects.toThrow("Unknown control");
     url = lookalike.url;
     await expect(batch({ app, page_id, actions })).rejects.toThrow("Page changed");
     expect(clicks).toEqual([]);
     url = correct.url;
-    expect(await batch({ app, page_id, actions })).toMatchObject({ status: "done", skipped: [1], sent: [2, 3] });
-    expect(clicks).toEqual([1, 2]);
+    expect(await batch({ app, page_id, actions })).toMatchObject({ status: "done", skipped: [1], sent: [2, 3, 5] });
+    expect(clicks).toEqual([1, 2, 4]); // the second "D", not the first
     await expect(batch({ app, page_id, actions })).rejects.toThrow("Page changed");
   } finally { driver.mockRestore(); selected.mockRestore(); }
 });
