@@ -98,6 +98,24 @@ async function getDriver() {
   return (driver = d);
 }
 
+/** On its first start after an install or update the driver checks its macOS permissions, and answers every
+ * call with "try again" (75) until that is done. Opening a session touches no app, so asking again is safe. */
+const PERMISSION_CHECK_MS = 5000;
+async function openSession(d: Awaited<ReturnType<typeof getDriver>>, label: string): Promise<void> {
+  for (const until = performance.now() + PERMISSION_CHECK_MS; ; await sleep(100)) {
+    try {
+      await d.callTool("start_session", JSON.stringify({ session: label }));
+      return;
+    } catch (e) {
+      const inner = (e as { inner?: { errorCode?: string; message?: string } }).inner;
+      if (inner?.errorCode !== "75") throw e;
+      if (performance.now() >= until) {
+        throw new NeedsUserError(`${DAEMON_APP_NAME} is still waiting for its macOS permissions (Accessibility and Screen Recording). Turn them on in System Settings → Privacy & Security, or run \`jevdrive setup\`. It said: ${inner.message ?? "permissions pending"}`);
+      }
+    }
+  }
+}
+
 /**
  * One named Cua session per process. Browser tools need a label, and the agent cursor (on by default)
  * costs time: measured Nov 22, native click+observe median ~910 ms with it vs ~530 ms without, and
@@ -108,7 +126,7 @@ function getSession(): Promise<string> {
   const p = (async () => {
     const label = `jevdrive-${process.pid}-${Math.random().toString(36).slice(2, 6)}`;
     const d = await getDriver();
-    await d.callTool("start_session", JSON.stringify({ session: label }));
+    await openSession(d, label);
     if (process.env.JEVDRIVE_CURSOR !== "1") {
       await d.callTool("set_agent_cursor_enabled", JSON.stringify({ session: label, enabled: false }));
     }
