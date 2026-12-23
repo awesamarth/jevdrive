@@ -118,6 +118,8 @@ function compareActions(seen: Observation, now: Candidate[], url?: string): "sam
   return after.size > before.size ? "grew" : "same";
 }
 
+export type DrawStep = { key: string } | { text: string } | { click: [number, number] } | { double_click: [number, number] } | { drag: [number, number][] };
+
 export class BrowserSurface implements Surface {
   readonly kind = "browser" as const;
   private refs: Ref[] = [];
@@ -1269,6 +1271,28 @@ export class BrowserSurface implements Surface {
     } catch {
       return undefined;
     }
+  }
+
+  /** An empty new tab: nothing in it to keep. */
+  async blank(): Promise<boolean> {
+    const s = await cua.call<{ tabs?: { tab_id: string; url?: string }[] }>("get_browser_state", { pid: this.pid, window_id: this.windowId });
+    return /^(about:blank|[a-z]+:\/\/(newtab|new-tab-page|startpage)\/?)$/i.test(s.tabs?.find((t) => t.tab_id === this.tab.tab_id)?.url ?? "");
+  }
+
+  /** The page as it looks, and how many of its own (CSS) pixels one picture pixel is: what draw() takes. */
+  async picture(): Promise<{ png: Buffer; width: number; cssWidth: number } | undefined> {
+    const { json, images } = await cua.callWithImages<{ screenshot?: { width: number; viewport_css_width: number } }>(
+      "get_browser_state", { ...this.tab, include_screenshot: true });
+    if (!images[0]?.dataBase64 || !json.screenshot) return undefined;
+    return { png: Buffer.from(images[0].dataBase64, "base64"), width: json.screenshot.width, cssWidth: json.screenshot.viewport_css_width };
+  }
+
+  /** Input for a canvas, which has no elements to press: keys, clicks, drags and text, in page (CSS) pixels. It goes
+   * to this tab only and needs no focus, so it works with the window behind others. Never repeated on failure. */
+  async draw(steps: DrawStep[]): Promise<void> {
+    if (!(await cua.accepts("browser_pointer", "steps"))) throw new NeedsUserError("Drawing needs a newer Poltergeist: run `jevdrive setup` to update it.");
+    const r = await cua.call<{ effect?: string; error?: { hint?: string } }>("browser_pointer", { ...this.tab, action: "draw", steps });
+    if (r?.effect === "refused" || r?.error) throw new Error(`couldn't draw that: ${r.error?.hint ?? "refused"}`);
   }
 
   async alive(): Promise<boolean> {

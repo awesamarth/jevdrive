@@ -1,4 +1,5 @@
 // Live speech → commands, at each pause and at key release, from the words said since (see Utterance).
+import type { DrawStep } from "../surface/browser";
 import type { Brain, Turn } from "./brain";
 import { norm } from "./reflex";
 
@@ -11,6 +12,7 @@ export type Command =
   | { op: "look"; why?: string }
   | { op: "click_at"; x: number; y: number }
   | { op: "drag"; from: [number, number]; to: [number, number] }
+  | { op: "draw"; steps: DrawStep[] }
   | { op: "say"; text: string }
   | { op: "ask"; question: string }
   | { op: "self" }
@@ -72,7 +74,8 @@ Reply with commands, one JSON object per line, nothing else:
 {"op":"look","why":"..."}  see the front window yourself (a screenshot, once earlier commands finish) when the decision depends on what it looks like: a timeline or waveform, a canvas, an image, where something is. You then get the screenshot and write the next commands; look again to check a result.
 {"op":"click_at","x":0,"y":0}  click a point in the screenshot you last looked at (Mac apps; in a browser use click or task)
 {"op":"drag","from":[0,0],"to":[0,0]}  press at one point of that screenshot, drag to another, release (Mac apps: move a file into a folder, a clip, a slider, a playhead, a handle). Anything that needs a drag: look first, then drag. A task can only click and type, never drag, and never choose a point on a timeline, ruler, canvas or image: for a position (a time, a spot), look, then click_at or drag. When a later command depends on where that landed (split at the playhead you moved), look again and check it first: a click can miss, and acting on a miss does the wrong edit.
-{"op":"say","text":"..."}  a short reply, only when the user asked you something, or when they must know something failed. Never to acknowledge commands, never an apology, never internal details (drivers, verification, tool results, tab handling, how you work inside).
+{"op":"draw","steps":[{"key":"r"},{"drag":[[400,200],[600,280]]},{"key":"enter"},{"text":"Login"},{"key":"escape"}]}  draw on a canvas page in the browser (Excalidraw, tldraw, Figma), in the pixels of the page you last looked at: look first, always. Steps: key (the site's tool shortcut), drag (two points, or many for a freehand line), click, double_click, text (into the text box the step before it opened: enter opens the label of the shape just drawn, which is still selected; double_click opens that of an older one), escape to finish the text. One draw line per shape with its label, so it appears piece by piece; then the arrows, each from the edge of one shape to the edge of the next, never through a shape. Plan the layout before the first line: keep to the empty middle of the canvas, clear of toolbars and panels, and of the left and right quarter where a panel can open once a tool is picked, shapes the same size where they are alike, evenly spaced, each wide enough for its label. Asked to move or change something drawn: look, then draw with clicks and drags on it.
+{"op":"say","text":"..."}  a short reply, when the user talks to you: to ask, thank, greet or chat, or wants something said. A passing reaction to what just happened needs no reply. Also when they must know something failed. Never to acknowledge commands, never an apology, never internal details (drivers, verification, tool results, tab handling, how you work inside).
 {"op":"self"}  the user asks to change you, the assistant: your model or how hard it thinks, your voice, text size, cursor, push-to-talk keys or speech recognition, how you talk or behave, something to remember from now on ("remember ...", "from now on ...", "when I say ..."), or to undo such a change. Their words are passed on and the change is confirmed for you: write only this for it, no say. Never for a setting of the Mac, an app or a website.
 {"op":"stop"}  stop running and queued work (stop, cancel, or a correction: "no, in Brave"), then the corrected commands
 {"op":"draft","cmd":{...}}  the last instruction, if it isn't finished yet (not run; you'll see its words again with what follows)
@@ -98,7 +101,7 @@ const RULES = `Rules:
 - An instruction whose words could still change where it goes ("go to settings" before "...YouTube settings") is not finished: draft it until the user moves on or pauses.
 - Complaints and questions about what you did ("why did you go back?", "what are you doing?") are not instructions: never repeat or undo an action because of them. Answer briefly (say) only when the user pauses.`;
 
-const OPS = new Set(["app", "quit", "url", "task", "keys", "say", "ask", "stop", "look", "click_at", "drag", "self"]);
+const OPS = new Set(["app", "quit", "url", "task", "keys", "say", "ask", "stop", "look", "click_at", "drag", "draw", "self"]);
 const point = (p: unknown): p is [number, number] => Array.isArray(p) && p.length === 2 && p.every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0);
 /** One press on what the user named: a task that takes one step and stops. */
 const clickTask = (target: string, app?: string): Extract<Command, { op: "task" }> => ({ op: "task", goal: `Click ${target}`, once: true, ...(app ? { app } : {}) });
@@ -126,6 +129,11 @@ export function parseLine(line: string): { cmd: Command; draft: boolean } | unde
   if (c.op === "keys" && typeof c.keys !== "string") return undefined;
   if (c.op === "click_at" && !point([c.x, c.y])) return undefined;
   if (c.op === "drag" && (!point(c.from) || !point(c.to))) return undefined;
+  if (c.op === "draw") {
+    const ok = (s: any) => s && typeof s === "object" && Object.keys(s).length === 1 && (typeof s.key === "string" || (typeof s.text === "string" && s.text) ||
+      point(s.click) || point(s.double_click) || (Array.isArray(s.drag) && s.drag.length > 1 && s.drag.every(point)));
+    if (!Array.isArray(c.steps) || !c.steps.length || c.steps.length > 200 || !c.steps.every(ok)) return undefined;
+  }
   if (c.op === "look" && c.why !== undefined && typeof c.why !== "string") return undefined;
   if (c.op === "say" && !(typeof c.text === "string" && c.text.trim())) return undefined;
   if (c.op === "ask" && typeof c.question !== "string") return undefined;

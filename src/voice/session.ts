@@ -11,7 +11,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { clearDeadLocks } from "../loop/lock";
 import { requestStop, screenText, startRun, summarize, type RunHooks } from "../loop/run";
-import { BrowserSurface, checkOwnBrowser } from "../surface/browser";
+import { BrowserSurface, checkOwnBrowser, type DrawStep } from "../surface/browser";
 import { sleep } from "../util/rt";
 import { simpleCommand } from "./route";
 import { NativeSurface } from "../surface/native";
@@ -278,6 +278,7 @@ export class VoiceSession {
   }
 
   /** The screenshot the brain last looked at, and how its pixels map to the window's (it may be scaled down). */
+  private canvas?: { surface: BrowserSurface; scale: number };
   private shot?: { pid: number; windowId: number; captureId: string; scale: number; at: number };
 
   /** `look`: a screenshot of the window work happens in goes to the brain with the request so far; the
@@ -288,23 +289,44 @@ export class VoiceSession {
     const surface = await this.surfaceFor(undefined, false).catch(() => undefined);
     const win = surface?.ref() ?? (this.front ? { pid: this.front.pid, window_id: this.front.windowId } : undefined);
     if (!win) return "FAILED:no window to look at";
-    const fitted = await this.capture(win);
+    const page = surface instanceof BrowserSurface ? surface : undefined;
+    const fitted = page ? await this.capturePage(page) : await this.capture(win);
     if (!fitted) return "FAILED:could not capture the window";
     const done = request.commands.filter((c) => c.status !== "queued").map((c) => `${JSON.stringify(c.cmd)} [${c.status}${c.note ? `: ${c.note.slice(0, 120)}` : ""}]`);
     const text = [
       await this.context(),
       `The user said: ${JSON.stringify(request.said)}`,
       done.length ? `Done so far for it:\n${done.join("\n")}` : "",
-      `You looked at the screen${why ? ` (${why})` : ""}. Attached: the window, ${fitted.width}×${fitted.height} pixels, top-left origin; click_at and drag use these pixels.`,
+      `You looked at the screen${why ? ` (${why})` : ""}. Attached: the ${page ? "page (without the browser around it)" : "window"}, ${fitted.width}×${fitted.height} pixels, top-left origin; ${page ? "draw uses" : "click_at and drag use"} these pixels.`,
       "Write the next commands for the user's request (look again after acting if you need to check). Nothing left to do: write nothing.",
     ].filter(Boolean).join("\n");
-    let out = "";
-    await this.brain.stream(this.system, [...this.turns(), { role: "user", text, images: [fitted.png.toString("base64")] }], (d) => { out += d; });
-    for (const line of out.split("\n")) {
-      const p = parseLine(line);
-      if (p && !p.draft) this.issue(p.cmd, request);
+    // Shapes are drawn as their lines arrive, not after the whole answer: a diagram takes the brain several
+    // seconds to write. Everything else is queued as before.
+    let rest = "", drawing: Promise<void> = Promise.resolve(), problem: string | undefined;
+    const line = (l: string) => {
+      const p = parseLine(l);
+      if (!p || p.draft || problem) return;
+      if (p.cmd.op !== "draw") { drawing = drawing.then(() => { if (!problem) this.issue(p.cmd, request); }); return; }
+      const cmd = p.cmd;
+      drawing = drawing.then(async () => {
+        if (problem || !page || this.current?.stopped) return;
+        problem = await this.draw(page, cmd.steps).then(() => undefined, (e) => plainError(e));
+        request.commands.push({ cmd, status: problem ? "failed" : "done", note: problem });
+      });
+    };
+    await this.brain.stream(this.system, [...this.turns(), { role: "user", text, images: [fitted.png.toString("base64")] }], (d) => {
+      const lines = (rest + d).split("\n");
+      rest = lines.pop()!;
+      lines.forEach(line);
+    });
+    line(rest);
+    await drawing;
+    // The page wasn't as the picture showed (a panel opened over the spot): see it as it is now and go on from there.
+    if (problem && !this.current?.stopped && request.looks < MAX_LOOKS) {
+      this.issue({ op: "look", why: `drawing stopped: ${problem}. Keep what is already right, fix or finish the rest` }, request);
+      return "drawing stopped part way; looking to finish it";
     }
-    return undefined;
+    return problem && `FAILED:${problem}`;
   }
 
   /** A failure with no fixed sentence ("no window for ultraclicky" was read out as is): the brain, which
@@ -338,6 +360,23 @@ export class VoiceSession {
     const fitted = await fitImage(Buffer.from(img.dataBase64, "base64"), LOOK_WIDTH);
     this.shot = { pid: win.pid, windowId: win.window_id, captureId: String(json.capture_id), scale: Number(json.screenshot_width) / fitted.width, at: Date.now() };
     return fitted;
+  }
+
+  /** The page in a browser tab, for the brain; draw() then uses its pixels. */
+  private async capturePage(s: BrowserSurface): Promise<{ png: Buffer; width: number; height: number } | undefined> {
+    const p = await s.picture();
+    if (!p) return undefined;
+    const fitted = await fitImage(p.png, LOOK_WIDTH);
+    this.canvas = { surface: s, scale: p.cssWidth / fitted.width };
+    return fitted;
+  }
+
+  private async draw(s: BrowserSurface, steps: DrawStep[]): Promise<void> {
+    const c = this.canvas;
+    if (!c || c.surface !== s) throw new Error("look at the page first, then draw in its pixels");
+    const at = ([x, y]: [number, number]): [number, number] => [x * c.scale, y * c.scale];
+    await s.draw(steps.map((q) => "click" in q ? { click: at(q.click) } : "double_click" in q ? { double_click: at(q.double_click) } :
+      "drag" in q ? { drag: q.drag.map(at) } : q));
   }
 
   /** Single commands whose meaning doesn't need a planner round trip. */
@@ -645,6 +684,16 @@ export class VoiceSession {
           return `opened, but can't work inside ${chromium.name} until the user allows it (they were told how)`;
         }
         try {
+          // "Open a new tab", then "open Twitter": the empty tab in front is the new tab (Dec 24, two tabs each time).
+          const f = this.front;
+          if (f?.app === chromium.name) {
+            const s = await BrowserSurface.selected(chromium, f.pid, f.windowId).catch(() => undefined);
+            if (s && await s.blank()) {
+              await s.navigate(cmd.url);
+              this.target = { app: chromium.name, surface: s };
+              return undefined;
+            }
+          }
           const s = await BrowserSurface.open("mine", { url: cmd.url, browser: chromium.name, tab: "new" });
           this.target = { app: chromium.name, surface: s };
           await this.toFront(s);
@@ -690,11 +739,17 @@ export class VoiceSession {
         return undefined;
       }
       case "look": return this.lookAndPlan(cmd.why, request);
+      case "draw": {
+        const s = await this.surfaceFor(undefined, false);
+        if (!(s instanceof BrowserSurface)) return "FAILED:draw works on a page in the browser; in a Mac app use drag";
+        await this.draw(s, cmd.steps);
+        return undefined;
+      }
       case "click_at":
       case "drag": {
         const shot = this.shot;
         if (!shot || Date.now() - shot.at > 60_000) return "FAILED:look at the screen first (look), then use its coordinates";
-        if (this.target?.surface?.kind === "browser") return "FAILED:click_at and drag work in Mac apps; in a browser use click or task";
+        if (this.target?.surface?.kind === "browser") return "FAILED:click_at and drag work in Mac apps; in a browser use click or task, or draw on a canvas";
         const at = (x: number, y: number) => [Math.round(x * shot.scale), Math.round(y * shot.scale)] as const;
         // The user is watching the app: a real pointer there (Resolve took no background drag from its media
         // pool to its timeline; Dec 19). An app behind others keeps background input.
@@ -1052,17 +1107,16 @@ function quitCurrentApp(said: string): boolean {
   return /^(?:(?:okay|ok|now|please|can you|could you|just|and|then) )*(?:close|quit|exit) (?:this|the|the current|current) (?:app|application)(?: now| please)?$/.test(words(said).join(" "));
 }
 
+/** Whether the planner's Quit stands. Only a browser needs the user's own words for it: "close this tab" was heard as
+ * "closest app" and all of Brave was asked to quit (Dec 24). Any other app: the planner decides ("quitted" for "quit it"
+ * was refused here while this check covered every app). */
 export function allowsQuit(said: string, app: string, aliases: Map<string, string>): boolean {
+  if (!resolveBrowser(app) && !/^(Safari|Firefox|Arc|Zen)\b/i.test(app)) return true;
   if (quitCurrentApp(said)) return true;
-  // Check just this segment, not earlier commands mentioning a browser. Speech
-  // recognition turned “close this tab” into “closest app” and the planner guessed Quit.
   const text = words(said).join(" ");
   if (/\b(tab|tabs|page|window|popup|don t|dont|not|never|instead)\b/.test(text)) return false;
-  const match = /^(?:(?:okay|ok|now|please|can you|could you|just|and|then) )*(?:close|quit|exit) (?:the )?(.+?)(?: now| please)?$/.exec(text);
-  if (!match) return false;
-  const target = match[1]!;
-  if (target.replaceAll(" ", "") === words(app).join("") || aliases.get(target) === app) return true;
-  return !resolveBrowser(app) && !/^(Safari|Firefox|Arc|Zen)\b/i.test(app) && /^(it|this|that|this app|that app|app)$/.test(target);
+  const target = /(?:^| )(?:close|quit|exit) (?:the )?(.+?)(?: now| please)?$/.exec(text)?.[1];
+  return !!target && (target.replaceAll(" ", "") === words(app).join("") || aliases.get(target) === app);
 }
 
 export function spokenFailure(note?: string): string | undefined {
