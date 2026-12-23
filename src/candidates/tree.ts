@@ -220,6 +220,15 @@ export function buildCandidates(rows: Row[]): Candidate[] {
     }
     if (!label) continue;
     if (within.some((w) => w.label === label)) continue;
+    // A list row around a button or link of the same name (Spotify's playlists): the control inside is what
+    // responds. The row takes AXPress too, and does nothing with it (Dec 24).
+    // Only a row that claims AXPress: one without it (System Settings' sidebar) is clicked as a row, which works.
+    if (!opens && r.actions.includes("press") && (r.role === "AXRow" || r.role === "AXCell")) {
+      for (let j = i + 1; j < rows.length && rows[j]!.depth > r.depth; j++) {
+        const d = rows[j]!;
+        if ((d.role === "AXButton" || d.role === "AXLink") && d.enabled && d.actions.includes("press") && labelOf(rows, j) === label) { index = d.index; break; }
+      }
+    }
     within.push({ depth: r.depth, label });
     let id = `${shortRole(r.role)}:${label}`;
     const n = seen.get(id) ?? 0;
