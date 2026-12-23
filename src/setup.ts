@@ -124,7 +124,7 @@ export async function setup(o: SetupOptions): Promise<StepResult[]> {
     if (!atLeast(version, MIN_CUA)) {
       record("Cua Driver", "failed", `version ${version || "?"} is older than ${MIN_CUA.join(".")}; update with \`cua-driver update --apply\``);
     } else if (!results.some((r) => r.step === "Cua Driver" || r.step === "Poltergeist")) {
-      record("Driver", "ok", installedDriver() === polt ? `Poltergeist ${appVersion(polt.path)} (Cua Driver ${version})` : X
+      record("Driver", "ok", installedDriver() === polt ? `Poltergeist ${appVersion(polt.path)} (Cua Driver ${version})` : `${installedDriver()?.shown ?? "Cua Driver"} (Cua ${version})`);
     }
 
     // 2. macOS permissions -------------------------------------------------------------------
