@@ -342,6 +342,7 @@ export class VoiceSession {
 
   /** Single commands whose meaning doesn't need a planner round trip. */
   private quick(segment: string): Command | undefined {
+    if (!ISOLATED && this.front && quitCurrentApp(segment)) return { op: "quit", name: this.front.app };
     if (!ISOLATED && this.front && !resolveBrowser(this.front.app) && scrollIntent(segment)) {
       return { op: "task", goal: segment, once: true };
     }
@@ -588,10 +589,13 @@ export class VoiceSession {
       }
       case "quit": {
         const running = (await cua.runningApps()).filter((a) => a.pid);
+        const said = this.commandWords.get(cmd) ?? "";
         const name = this.appNamed(cmd.name)?.name ?? cmd.name;
-        const app = running.find((a) => a.name.toLowerCase() === name.toLowerCase());
+        const app = running.find((a) => a.name.toLowerCase() === name.toLowerCase() &&
+          (!quitCurrentApp(said) || (a.pid === this.front?.pid && a.active)));
+        if (!app && quitCurrentApp(said)) return "FAILED:quit_unclear";
         if (!app) return `FAILED:${name} isn't open`;
-        if (!allowsQuit(this.commandWords.get(cmd) ?? "", app.name, this.aliases)) return "FAILED:quit_unclear";
+        if (!allowsQuit(said, app.name, this.aliases)) return "FAILED:quit_unclear";
         // The same request as the app's own Quit: it can still ask about unsaved work. Never a kill.
         await run("osascript", ["-l", "JavaScript", "-e", `ObjC.import("AppKit"); $.NSRunningApplication.runningApplicationWithProcessIdentifier(${app.pid}).terminate`]);
         if (this.target?.app === app.name) this.target = undefined;
@@ -1033,7 +1037,7 @@ const SPOKEN: Record<string, string> = {
   no_progress: "That didn't change anything, so I stopped.",
   step_budget: "That took too many steps, so I stopped.",
   action_failed: "That click didn't go through.",
-  quit_unclear: "I didn't quit anything. To close the whole app, say quit and its name.",
+  quit_unclear: "I didn't quit anything. Say ‘close this app’ or name the app.",
   cancel_unconfirmed: "I couldn't confirm Cancel on that alert.",
   scroll_unconfirmed: "I couldn't confirm that the list moved.",
   not_typed: "I couldn't find where to type that, so I stopped.",
@@ -1044,7 +1048,12 @@ function foreground(s: NativeSurface): NativeSurface {
   return s;
 }
 
+function quitCurrentApp(said: string): boolean {
+  return /^(?:(?:okay|ok|now|please|can you|could you|just|and|then) )*(?:close|quit|exit) (?:this|the|the current|current) (?:app|application)(?: now| please)?$/.test(words(said).join(" "));
+}
+
 export function allowsQuit(said: string, app: string, aliases: Map<string, string>): boolean {
+  if (quitCurrentApp(said)) return true;
   // Check just this segment, not earlier commands mentioning a browser. Speech
   // recognition turned “close this tab” into “closest app” and the planner guessed Quit.
   const text = words(said).join(" ");
