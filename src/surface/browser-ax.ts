@@ -67,12 +67,18 @@ function visibility(f: Frame | undefined, view: Frame): string {
   return inside ? "in_viewport" : "offscreen";
 }
 
+/** Can it be clicked? AXPress, or a named control drawn on screen: Chrome gives AXPress only to an element
+ * with its own click handler or a native control, so tabs whose page listens higher up (Gmail's Promotions)
+ * have none. Jev read them but couldn't choose them (Dec 23). They are clicked where they are drawn. */
+const clickable = (e: AxElement, view: Frame) => !!e.actions?.includes("AXPress") ||
+  (!!ROLE[e.role] && e.role !== "AXLink" && e.enabled !== false && !!nameOf(e) && visibility(e.frame, view) === "in_viewport");
+
 /** Page controls (what axSnapshot makes refs of) drawn inside the viewport. */
 export function axControlsInView(read: AxRead): number {
   const els = read.elements ?? [];
   const view = els.find((e) => e.role === "AXWebArea" && e.in_web_content)?.frame;
   if (!view) return 0;
-  return els.filter((e) => e.in_web_content && ROLE[e.role] && (e.actions?.includes("AXPress") || TEXT_ROLES.has(e.role)) &&
+  return els.filter((e) => e.in_web_content && ROLE[e.role] && (clickable(e, view) || TEXT_ROLES.has(e.role)) &&
     visibility(e.frame, view) === "in_viewport").length;
 }
 
@@ -108,8 +114,9 @@ export function axSnapshot(read: AxRead, url?: string): BrowserSnapshot {
     if (vis === "offscreen") offscreen++;
     const role = ROLE[e.role];
     const name = nameOf(e);
-    if (role && (e.actions?.includes("AXPress") || TEXT_ROLES.has(e.role))) {
-      const actions = [...(e.actions?.includes("AXPress") || role === "link" ? ["click"] : []), ...(TEXT_ROLES.has(e.role) ? ["type"] : [])];
+    const click = clickable(e, view);
+    if (role && (click || TEXT_ROLES.has(e.role))) {
+      const actions = [...(click ? ["click"] : []), ...(TEXT_ROLES.has(e.role) ? ["type"] : [])];
       refs.push({ ref: e.element_token, name: name || null, role, actions, visibility: vis, states: { disabled: e.enabled === false }, ...(e.url ? { url: e.url } : {}), ...(e.frame ? { frame: e.frame } : {}) });
     } else if (e.role === "AXHeading" || e.role === "AXStaticText") {
       content.push({ ref: e.element_token, role: e.role === "AXHeading" ? "heading" : "statictext", name: name || e.value, visibility: vis });
