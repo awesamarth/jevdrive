@@ -1467,8 +1467,7 @@ async function launchBrowser(b: BrowserApp): Promise<number> {
 }
 
 async function runningBrowserWithWindow(b: BrowserApp): Promise<number | undefined> {
-  const { apps } = await cua.call<{ apps: { bundle_id?: string; pid?: number; running?: boolean }[] }>("list_apps");
-  const procs = apps.filter((a) => a.bundle_id === b.bundleId && a.running && (a.pid ?? 0) > 0);
+  const procs = (await cua.runningApps()).filter((a) => a.bundle_id === b.bundleId && (a.pid ?? 0) > 0);
   if (procs.length !== 1) return undefined;
   const { windows } = await cua.call<{ windows: any[] }>("list_windows", { pid: procs[0]!.pid });
   return windows.some((w) => w.layer === 0) ? procs[0]!.pid : undefined;

@@ -240,6 +240,8 @@ export interface RunHooks {
   /** The first press, already decided by the caller on an earlier read of this view (voice: while the user was
    * still pausing). Made when the fresh read still offers it. */
   decided?: { id: string; confidence: number };
+  /** The caller watches the app itself (voice): no screenshot is saved when the run hands off. */
+  noScreenshot?: boolean;
   /** Resolve a field from the locked, current observation, never cached coordinates. */
   inputField?(obs: Observation, slot: number): string | undefined;
   /** Optional in-process success condition, checked only after a successful action. */
@@ -475,7 +477,7 @@ async function drive(
           r.snapshot_id = lastObs.snapshotId;
           r.editable_fields = lastObs.fields;
         }
-        if (!r.screenshot && ((status === "handoff" && reason !== "completion_uncertain") || status === "error") && surface && release) {
+        if (!r.screenshot && !hooks?.noScreenshot && ((status === "handoff" && reason !== "completion_uncertain") || status === "error") && surface && release) {
           r.screenshot = await surface.screenshot(join(r.run_dir, `step-${r.totals.steps}.png`));
         }
       }
@@ -499,7 +501,8 @@ async function drive(
     }
     const expected = describeSuccess(r.success);
     let obs: Observation = await surface.observe();
-    if (surface.kind === "native" && !successMatches(r.success, obs)) {
+    // (A one-step run has no later step to compare with.)
+    if (surface.kind === "native" && r.options.maxSteps > 1 && !successMatches(r.success, obs)) {
       // Only native windows take a second sample to identify self-changing AX rows.
       const before = obs;
       obs = await surface.observe();

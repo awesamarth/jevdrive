@@ -621,6 +621,7 @@ export class VoiceSession {
           await this.toFront(surface);
         }
         const hooks: RunHooks = {
+          noScreenshot: true,
           onStart: (runId) => { if (this.current) this.current.runId = runId; if (this.current?.stopped) void requestStop(runId).catch(() => {}); },
           onAction: (a) => this.send({ type: "point", id, label: a.label, kind: a.kind, ...(a.frame ? { frame: a.frame } : {}) }),
           onStep: (s) => this.send({ type: "step", id, text: s.text }),
@@ -743,7 +744,7 @@ export class VoiceSession {
     if (this.target?.surface) return this.target.surface.pid;
     if (!ISOLATED && this.front) return this.front.pid;
     const name = this.target?.app;
-    const { apps } = await cua.call<{ apps: App[] }>("list_apps");
+    const apps = await cua.runningApps();
     return apps.find((a) => a.running && a.name === name)?.pid;
   }
 
@@ -778,8 +779,7 @@ export class VoiceSession {
       const usable = (ws: any[]) => ws.filter((x) => x.is_on_screen && x.on_current_space !== false && x.kind !== "window_sharing_indicator" &&
         (x.bounds?.height ?? 0) > 60); // not a tooltip or a browser's link bubble
       // The active app's own windows (~25 ms); every window on the Mac took up to 290 ms.
-      const { apps } = await cua.call<{ apps: App[] }>("list_apps");
-      const active = apps.find((a) => a.active && a.pid);
+      const active = (await cua.runningApps()).find((a) => a.active && a.pid);
       let w = active && cua.pickWindow(usable((await cua.call<{ windows: any[] }>("list_windows", { pid: active.pid })).windows));
       // An app with no window of its own in front (a menu-bar app, the desktop): the topmost window.
       w ??= usable((await cua.call<{ windows: any[] }>("list_windows", {})).windows)

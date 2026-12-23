@@ -285,9 +285,15 @@ export function pickWindow(windows: any[], want?: string): any | undefined {
   return normal[0];
 }
 
+/** The running apps (not the installed ones: that scans the disk, ~50 ms). `active`: the one in front. */
+export async function runningApps(): Promise<{ name: string; bundle_id?: string; pid?: number; running?: boolean; active?: boolean }[]> {
+  const only = (await accepts("list_apps", "running_only")) ? { running_only: true } : {};
+  return (await call<{ apps: any[] }>("list_apps", only)).apps.filter((a) => a.running);
+}
+
 /** Is this process the frontmost app (the one the user is looking at)? */
 export async function isFrontmost(pid: number): Promise<boolean> {
-  const { apps } = await call<{ apps: { pid?: number; active?: boolean }[] }>("list_apps").catch(() => ({ apps: [] }));
+  const apps = await runningApps().catch(() => []);
   return apps.some((a) => a.pid === pid && a.active === true);
 }
 

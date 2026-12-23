@@ -46,7 +46,7 @@ export async function simpleCommand(said: string, before: string, browser: boole
   const words = { user_just_said: said, user_said_before_that: before || "(nothing)" };
   const buttons = screen?.obs.candidates.filter((c) => c.kind === "click" || c.kind === "open") ?? [];
   // The words are a button's own name ("close", "click mark as read"): that button, no model asked.
-  const name = norm(said).replace(/^(?:(?:okay|ok|now|and|then|please|can you|just) )*(?:(?:click|press|tap|hit|open)(?: on)? )?(?:the )?/, "").replace(/ (?:button|link|tab|please)$/, "");
+  const name = norm(said).replace(/^(?:(?:okay|ok|now|and|then|please|can you|just) )*(?:(?:click|press|tap|hit|open|select|choose|go)(?: on| to)? )?(?:the )?/, "").replace(/ (?:button|link|tab|please)$/, "");
   const called = name ? buttons.filter((b) => norm(b.label) === name) : [];
   if (called.length === 1) return { cmd: { op: "task", goal: said, once: true }, pick: { id: called[0]!.id, confidence: 1 } };
   const [alone, seen] = await Promise.all([
