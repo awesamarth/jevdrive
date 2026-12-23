@@ -103,6 +103,10 @@ export class NativeSurface implements Surface {
     // or Move acts on; without the mark, selecting looked like nothing happened).
     const selected = new Set((state.elements ?? []).filter((e) => e.selected && /^AX(Row|Cell|Image)$/.test(e.role)).map((e) => e.element_index));
     if (selected.size) text = text.replace(/^(\s*- \[(\d+)\] [^\n]*)$/gm, (line, _l, n) => (selected.has(Number(n)) ? `${line} (selected)` : line));
+    // Whether a switch is on isn't in the tree text either: with the queue open, "play X from the queue" pressed
+    // Queue again and closed it, over and over (Spotify, Dec 24).
+    const on = new Map((state.elements ?? []).filter((e) => e.role === "AXCheckBox" && (e.value === "1" || e.value === "0")).map((e) => [e.element_index, e.value === "1"] as const));
+    if (on.size) text = text.replace(/^(\s*- \[(\d+)\] [^\n]*)$/gm, (line, _l, n) => (on.get(Number(n)) ? `${line} (on)` : line));
     this.where = all.map((r) => `${r.index}@${frames.get(r.index)?.y ?? ""}`).join("|");
     const rows = (this.rows = hidden.size ? parseTree(text) : all);
     this.fieldRows = rows.filter((r) => r.enabled && FIELD_ROLES.has(r.role))
@@ -129,7 +133,9 @@ export class NativeSurface implements Surface {
       title: state.window_title ?? "",
       candidates: menu
         ? menu.items.map((item) => ({ id: `menu:${menu.title} > ${item}`, label: item, role: "menuitem", kind: "menu" as const, index: -1, path: [menu.title, item] }))
-        : [...buildCandidates(rows), ...this.scrollOptions(rows), ...this.lookOptions(rows, unseen >= UNREAD_SHARE)],
+        : [...buildCandidates(rows).map((c) => (on.has(c.index)
+          ? { ...c, description: `${c.description ?? JSON.stringify(c.label)}. It is ${on.get(c.index) ? "on (open or chosen) now: pressing it turns it off" : "off now: pressing it turns it on"}.` } : c)),
+          ...this.scrollOptions(rows), ...this.lookOptions(rows, unseen >= UNREAD_SHARE)],
       fields: editableFields(rows),
     });
   }
