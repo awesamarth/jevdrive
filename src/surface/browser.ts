@@ -1150,10 +1150,22 @@ export class BrowserSurface implements Surface {
     if (!f || !v || !this.isAxRef(ref.ref) || f.w <= 1 || f.h <= 1) return undefined;
     const at = { x: f.x + f.w / 2 - v.x, y: f.y + f.h / 2 - v.y, viewport_width: v.w };
     if (at.x < 0 || at.y < 0 || at.x > v.w || at.y > v.h) return undefined;
-    const r = await cua.call<{ effect?: string; enter_pressed?: boolean }>("browser_type", { ...this.tab, at, text: submit ? `${text}\n` : text, replace: true })
-      .catch(() => undefined);
-    if (r?.effect === "confirmed") return "done";
+    // Enter as a key of its own: a "\n" at the end of the text is a line break in a multi-line field, so a chat
+    // message was written, never sent, and reported done (Dec 23). In the same call where the driver can.
+    const together = submit && await cua.accepts("browser_type", "submit");
+    const r = await cua.call<{ effect?: string; status?: string; replaced_chars?: number; enter_pressed?: boolean }>("browser_type",
+      { ...this.tab, at, text, replace: true, ...(together ? { submit: true } : {}) }).catch((e) => {
+        // Enter may have gone through: typing it again could send it twice.
+        if (/"enter_(pressed|uncertain)":true/.test(JSON.stringify(e?.payload ?? ""))) throw new Error("typed it, but couldn't confirm that Enter went through");
+        return undefined;
+      });
     if (r?.effect === "suspected_noop") throw new Error(`typed into the field, but it does not show the text afterwards; nothing was submitted`);
+    // Submitted: whatever the read-back says (a field that already held this text can't confirm it), never type it again.
+    if (r?.enter_pressed) return "done";
+    if (r?.effect === "confirmed") {
+      if (submit) refused(await cua.call("browser_type", { ...this.tab, at, text: "\n", mode: "keystrokes" }), clean(ref.name ?? ""));
+      return "done";
+    }
     return undefined;
   }
 

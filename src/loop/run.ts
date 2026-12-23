@@ -24,6 +24,7 @@ import { shortRole, visibleText } from "../candidates/tree";
 
 export type StopReason =
   | "done" // caller's condition matched the current observation
+  | "not_typed" // the text to type was not typed, and no place for it was found
   | "model_complete" // model thinks it is done, but no condition was verified
   | "inputs_unused" // the success condition matched, but some caller inputs were never typed
   | "completion_uncertain" // Jev cannot confidently stop or gives conflicting signals
@@ -244,6 +245,9 @@ export interface RunHooks {
   noScreenshot?: boolean;
   /** Resolve a field from the locked, current observation, never cached coordinates. */
   inputField?(obs: Observation, slot: number): string | undefined;
+  /** The inputs are what the user asked to have typed (voice), not text that may be needed: the goal can't be
+   * complete while one is untyped. */
+  mustType?: boolean;
   /** Optional in-process success condition, checked only after a successful action. */
   matchesAfter?(before: Observation, action: Candidate, after: Observation): boolean;
   /** After each step, what was done, in the words sent to Jev. */
@@ -596,6 +600,18 @@ async function drive(
         if (successMatches(r.success, obs)) return matched();
         view = { ...obs, candidates: [...obs.candidates, ...inputOptions(r, obs)] };
       }
+      // Judged complete with text still to type: an earlier, similar result was taken for this one ("X spoiler
+      // free" showing, "X spoiler free movie review" asked for). Ask once more, saying so.
+      if (hooks?.mustType && d.completion && d.completion.verdict === "complete" && decideNext(d, r.options.minConfidence) !== "act" && unusedInputs(r).length) {
+        const again = await decide({ goal: r.goal, app: surface.appName, title: obs.title, url: obs.url, expected, tree: obs.text, candidates: view.candidates,
+          history: [...r.history, `not typed yet: ${unusedInputs(r).map((i) => JSON.stringify(i.text)).join(", ")}. What the screen shows is from before; the goal is not reached until this is typed`] });
+        r.totals.jev_ms += d.ms;
+        r.totals.input_tokens += d.inputTokens;
+        r.totals.cost_usd += d.costUsd;
+        await log({ discarded: d.choice, snapshot_id: obs.snapshotId, reason: "judged complete before the text was typed" });
+        d = { ...again, completion: undefined };
+        if (decideNext(d, r.options.minConfidence) !== "act") return finish("handoff", "not_typed");
+      }
       // Nothing in the window fits: offer the app's menus (commands that have no button). Only then, so the
       // usual options aren't diluted; one more Jev call, on this path only.
       const firstOutcome = decideNext(d, r.options.minConfidence);
@@ -945,6 +961,7 @@ const NEXT: Record<StopReason, string> = {
   done: "The current UI matched the supplied success condition.",
   // Callers with a second GUI tool re-checked the window with it (2 extra calls, ~6–10 s) although
   // final_view already showed the result. final_view is a fresh read of the window, not Jev's opinion.
+  not_typed: "The text to type was not typed: no place for it was found on this screen.",
   inputs_unused: "The success condition matched, but some of your inputs were never typed (see inputs_unused): the task may have finished without them, e.g. a form submitted with empty fields. Check final_view.",
   model_complete: "Jev judged the goal complete (no independent success check). Use steps_taken and final_view together. If the requested final action produced the expected UI change, don't reopen it just to check. If evidence contradicts completion or work remains, resume with guidance.",
   completion_uncertain: `Jev could not confidently choose between stopping and continuing. Use final_view and top_candidates. ${ACT_YOURSELF}`,

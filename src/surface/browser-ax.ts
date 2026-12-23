@@ -57,7 +57,10 @@ const ROLE: Record<string, string> = {
 const TEXT_ROLES = new Set(["AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"]);
 const MAX_OUTLINE_LINES = 600;
 
-const nameOf = (e: AxElement) => (e.label || e.title || e.description || e.placeholder || "").replace(/\s+/g, " ").trim();
+/** A field with no name of its own is labelled with the text in it (YouTube's search box while a search is
+ * open): its placeholder is its name. */
+const nameOf = (e: AxElement) => ((TEXT_ROLES.has(e.role) && e.value && e.label === e.value && (e.title || e.description || e.placeholder)) ||
+  e.label || e.title || e.description || e.placeholder || "").replace(/\s+/g, " ").trim();
 
 /** Chrome clamps an element outside the viewport to the viewport's top or bottom edge with a height
  * (or width) of 1 px, so a 1 px frame means off-screen (or visually hidden, like skip links). */

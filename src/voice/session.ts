@@ -34,7 +34,7 @@ const LOOK_WIDTH = 1280;
 
 export type VoiceEvent = Record<string, unknown> & { type: string };
 
-interface App { name: string; bundle_id?: string; pid?: number; running?: boolean; active?: boolean }
+interface App { name: string; bundle_id?: string; pid?: number; running?: boolean; active?: boolean; launch_path?: string }
 
 interface Entry { said: string; navigation?: string; commands: { cmd: Command; status: string; note?: string }[]; looks?: number; handedOver?: boolean; explained?: boolean }
 
@@ -570,7 +570,9 @@ export class VoiceSession {
           if (this.target?.app !== app.name) this.target = { app: app.name };
           return undefined;
         }
-        await run("open", ["-a", app.name]);
+        // Ignored by an app that is already running.
+        const args = cua.launchArgs(app.launch_path);
+        await run("open", ["-a", app.name, ...(args.length ? ["--args", ...args] : [])]);
         this.target = { app: app.name };
         // `open` returns before a just-launched app has its window. Wait for it (bounded), so whatever
         // comes next finds the app running and attaches to it instead of launching it again.
@@ -738,6 +740,7 @@ export class VoiceSession {
         }
         const hooks: RunHooks = {
           noScreenshot: true,
+          mustType: true,
           onStart: (runId) => { if (this.current) this.current.runId = runId; if (this.current?.stopped) void requestStop(runId).catch(() => {}); },
           onAction: (a) => this.send({ type: "point", id, label: a.label, kind: a.kind, ...(a.frame ? { frame: a.frame } : {}) }),
           onStep: (s) => this.send({ type: "step", id, text: s.text }),
@@ -1010,6 +1013,7 @@ const SPOKEN: Record<string, string> = {
   no_progress: "That didn't change anything, so I stopped.",
   step_budget: "That took too many steps, so I stopped.",
   action_failed: "That click didn't go through.",
+  not_typed: "I couldn't find where to type that, so I stopped.",
 };
 /** Voice works in the app the user is watching: real input there (see NativeSurface.foreground). */
 function foreground(s: NativeSurface): NativeSurface {
