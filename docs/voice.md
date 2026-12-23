@@ -28,6 +28,8 @@ jevdrive voice use custom qwen3:8b --base-url http://127.0.0.1:11434/v1
 jevdrive voice use chatgpt gpt-6.1-terra  # back to your ChatGPT plan
 ```
 
+The model in use, the prompt and the other settings are files in `~/.ultraclicky` (`settings.json`, `SYSTEM.md`, `APPEND_SYSTEM.md`): edit them, use the commands above, or say "change your model to Haiku". `jevdrive voice prompt` prints the built-in prompt that `SYSTEM.md` replaces.
+
 Kinds: `chatgpt` (your plan, after `jevdrive voice login`), `openai`, `anthropic`, `openrouter` (an API key in the Keychain) and `custom` (any OpenAI-compatible server: Ollama, LM Studio, Groq, Gemini; key optional). Keys are saved in the login keychain under the service `jevdrive`. Switching kinds keeps each kind's last settings, so switching back restores them.
 
 **Or edit** `~/.jevdrive/config.json` under `voice.brain` yourself. Some examples:
@@ -103,6 +105,8 @@ In:
 | `{"type":"models","kind":"..."}` | answered with `models`: `[{id, name, image}]` from the provider (`image`: it can see screenshots), or `error`. Fetched once per start; `"refresh":true` fetches again; `"base_url"` for `custom` |
 | `{"type":"brain_set","kind":"...","model":"..."}` | switch the brain now (`base_url` for `custom`); answered with `brain` |
 | `{"type":"key_set","name":"...","key":"..."}` | save a key in the Keychain (never written to the log); answered with `brain` |
+| `{"type":"settings_set","settings":{"textSize":16}}` | change `~/.ultraclicky/settings.json`; answered with `settings` (also sent at start and whenever the file changes) |
+| `{"type":"edit_file","file":"prompt"}` | open `SYSTEM.md` (made from the built-in prompt if there is none) or, with `"settings"`, `settings.json` in the text editor |
 | `{"type":"login"}` | Sign in with ChatGPT in the browser; answered with `login` (`ok`, `email` or `error`) and `brain` |
 
 Out (every event has `t`, ms since the request began):
@@ -120,6 +124,7 @@ Out (every event has `t`, ms since the request began):
 | `planned` | everything said in a request has been planned (`commands`: how many) |
 | `reflex` | a reflex fired before the model: `kind` `app` (with `app`) or `quick` (with `cmd`) |
 | `plan`, `plan_call`, `error` | timings and problems |
+| `settings` | every setting in force: `provider`, `model`, `effort`, `speech`, `speakReplies`, `textSize`, `alwaysShow`, `shortcut`, `pauseMs` |
 | `brain`, `models`, `login`, `brain_error` | answers to the settings messages above |
 
 Every message in and out is also appended, with the time, to `~/.jevdrive/voice.log`.
