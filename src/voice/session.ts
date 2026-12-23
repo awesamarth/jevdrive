@@ -283,7 +283,7 @@ export class VoiceSession {
   private async lookAndPlan(why: string | undefined, request?: Entry): Promise<string | undefined> {
     if (!request) return "FAILED:nothing to look for";
     if ((request.looks = (request.looks ?? 0) + 1) > MAX_LOOKS) return "FAILED:looked enough times for this request; tell the user what you see";
-    const surface = await this.surfaceFor().catch(() => undefined);
+    const surface = await this.surfaceFor(undefined, false).catch(() => undefined);
     const win = surface?.ref() ?? (this.front ? { pid: this.front.pid, window_id: this.front.windowId } : undefined);
     if (!win) return "FAILED:no window to look at";
     const fitted = await this.capture(win);
@@ -376,7 +376,7 @@ export class VoiceSession {
       const front = this.front;
       if (!s && front && (!t || t.app === front.app)) {
         const browser = resolveBrowser(front.app);
-        s = browser ? await BrowserSurface.selected(browser, front.pid, front.windowId) : foreground(await NativeSurface.open(front.app));
+        s = browser ? await BrowserSurface.selected(browser, front.pid, front.windowId) : foreground(await NativeSurface.open(front.app, undefined, false));
       }
       if (!s || !this.idle || version !== this.readVersion) return;
       if (this.target?.app === s.appName) this.target.surface = s;
@@ -588,7 +588,7 @@ export class VoiceSession {
         await run("osascript", ["-l", "JavaScript", "-e", `ObjC.import("AppKit"); $.NSRunningApplication.runningApplicationWithProcessIdentifier(${app.pid}).terminate`]);
         if (this.target?.app === app.name) this.target = undefined;
         for (const until = performance.now() + 5000; performance.now() < until; await sleep(100)) {
-          if (!(await cua.runningApps()).some((a) => a.pid === app.pid)) return undefined;
+          if (!(await cua.runningApps()).some((a) => a.pid === app.pid)) { await this.refreshFront(); return undefined; }
         }
         return `FAILED:asked ${app.name} to quit, but it is still open`;
       }
@@ -709,7 +709,7 @@ export class VoiceSession {
       case "ask": {
         // The screenshot and the window's text together: the text alone missed what was only drawn (a YouTube
         // Short's thumbnail and title outside the read part of the page; Dec 20).
-        const surface = await this.surfaceFor();
+        const surface = await this.surfaceFor(undefined, false);
         const [obs, shot] = await Promise.all([surface.observe(), this.capture(surface.ref()).catch(() => undefined)]);
         const text = screenText(obs).join("\n").slice(0, 8000);
         const answer = await this.brain.stream(
@@ -829,7 +829,7 @@ export class VoiceSession {
     this.aliases = appAliases(this.apps);
   }
 
-  private async surfaceFor(app?: string): Promise<Surface> {
+  private async surfaceFor(app?: string, launch = true): Promise<Surface> {
     const f = ISOLATED ? undefined : this.front;
     const want = app ? this.appNamed(app)?.name ?? app : f?.app ?? this.target?.app;
     if (!want) throw new Error("no app to work in");
@@ -842,7 +842,7 @@ export class VoiceSession {
       this.target = { app: chromium.name, surface: await BrowserSurface.open("isolated", { url: "about:blank" }) };
       return this.target.surface!;
     }
-    const surface: Surface = !chromium ? foreground(await NativeSurface.open(want))
+    const surface: Surface = !chromium ? foreground(await NativeSurface.open(want, undefined, launch))
       : f?.app === want ? await BrowserSurface.selected(chromium, f.pid, f.windowId) // the front window's active tab
       : await BrowserSurface.open("mine", { browser: chromium.name });
     this.target = { app: want, surface };

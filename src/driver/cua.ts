@@ -258,7 +258,8 @@ export interface WindowState {
  * Launch (in the background) or find an app and return its first on-screen window.
  * `app` is a bundle id (com.apple.calculator) or a display name (Calculator).
  */
-export async function openApp(app: string, windowTitle?: string): Promise<WindowRef> {
+/** `launch: false`: only a window already open (for reading the screen, which must never open an app). */
+export async function openApp(app: string, windowTitle?: string, launch = true): Promise<WindowRef> {
   const isBundleId = /^[\w-]+(\.[\w-]+)+$/.test(app);
   const want = windowTitle?.toLowerCase();
   // launch_app takes ~540 ms even for an app that is already running (list_apps: ~40 ms). If the app is
@@ -271,6 +272,7 @@ export async function openApp(app: string, windowTitle?: string): Promise<Window
     const w = pickWindow((await call<{ windows: any[] }>("list_windows", { pid: running.pid })).windows, want);
     if (w) return { pid: w.pid, window_id: w.window_id, app_name: w.app_name, title: w.title };
   }
+  if (!launch) throw new Error(`${app} has no open window`);
   // Apps built on the Chromium Embedded Framework (Spotify, Steam) expose their UI to accessibility only
   // when started with this flag (Spotify: 13 elements without it, 1,713 with; Dec 18). It can't be turned
   // on in a running app, so only a launch jevdrive does itself gets it; a running app stays as it is.

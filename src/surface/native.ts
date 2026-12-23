@@ -54,8 +54,8 @@ export class NativeSurface implements Surface {
     private win: cua.WindowRef,
   ) {}
 
-  static async open(app: string, windowTitle?: string): Promise<NativeSurface> {
-    const s = new NativeSurface(app, await cua.openApp(app, windowTitle));
+  static async open(app: string, windowTitle?: string, launch = true): Promise<NativeSurface> {
+    const s = new NativeSurface(app, await cua.openApp(app, windowTitle, launch));
     await s.followWindow();
     // Start in the window the app has focused when that is another one on screen (a dialog left open, such as
     // Resolve's Project Manager): the main window behind it is not what the user faces, and its button for
