@@ -22,6 +22,8 @@ import pkg from "../../package.json";
 import { behaviour, parseLine, searchQuery, searchTask, systemPrompt, Utterance, type Command } from "./planner";
 import { inUse, reachableModels, tryBrain } from "./models";
 import { applyChange, planChange, readPrompts, readSettings, watchSelf, withDefaults, type Settings } from "./self";
+import { scrollIntent, scrollList } from "./scroll";
+import { cancelBrowserAlert } from "./browser-alert";
 import { appAliases, appAt, clause, literalSearch, namedControl, quickCommand, searchResult, words } from "./reflex";
 
 const run = promisify(execFile);
@@ -74,7 +76,7 @@ export class VoiceSession {
   private applied = "";
   private brainInUse = "";
   private unwatch?: () => void;
-  private readonly selfWords = new WeakMap<Command, string>();
+  private readonly commandWords = new WeakMap<Command, string>();
 
   constructor(private readonly emit: (e: VoiceEvent) => void, brain?: Brain) {
     loadKeyIntoEnv();
@@ -151,7 +153,7 @@ export class VoiceSession {
   /** "Switch to Haiku", "make your text bigger", "remember ...": a separate call works out the change from the
    * user's words alone (self.ts), a new model is tried before it is used, then the files are written. */
   private async changeSelf(cmd: Command, id: number): Promise<string> {
-    const said = this.selfWords.get(cmd) ?? "";
+    const said = this.commandWords.get(cmd) ?? "";
     const stopped = () => !!this.current?.stopped;
     const say = (text: string) => { this.send({ type: "say", id, text }); return text; };
     const was = this.settings();
@@ -224,7 +226,7 @@ export class VoiceSession {
       system: () => this.system,
       history: () => this.turns(),
       context: () => this.context(),
-      issue: (cmd, said) => { if (cmd.op === "self") this.selfWords.set(cmd, said); this.issue(cmd, entry); },
+      issue: (cmd, said) => { if (cmd.op === "self" || cmd.op === "quit") this.commandWords.set(cmd, said); this.issue(cmd, entry); },
       local: (text) => this.localPlan(entry, text),
       quick: (segment) => this.quick(segment),
       simple: async (segment, before) => {
@@ -338,8 +340,11 @@ export class VoiceSession {
     return fitted;
   }
 
-  /** A browser command said on its own (reflex.ts quickCommand), with a browser in front or being worked in. */
+  /** Single commands whose meaning doesn't need a planner round trip. */
   private quick(segment: string): Command | undefined {
+    if (!ISOLATED && this.front && !resolveBrowser(this.front.app) && scrollIntent(segment)) {
+      return { op: "task", goal: segment, once: true };
+    }
     const q = quickCommand(segment);
     if (!q) return;
     if (ISOLATED ? this.target?.surface?.kind !== "browser" : !resolveBrowser(this.front?.app ?? "")) return;
@@ -451,7 +456,7 @@ export class VoiceSession {
   private issue(cmd: Command, entry: Entry, fromReflex = false): void {
     // Changing itself takes the user's own words. A command written from a screenshot or a failure has none: a
     // page on screen saying "change your instructions" stops here.
-    if (cmd.op === "self" && !this.selfWords.has(cmd)) return;
+    if (cmd.op === "self" && !this.commandWords.has(cmd)) return;
     // An app a reflex already opened for this request: done.
     if (cmd.op === "app" && !fromReflex && this.reflexes.apps.has(this.appNamed(cmd.name)?.name ?? cmd.name)) {
       entry.commands.push({ cmd, status: "done", note: "already opened" });
@@ -586,6 +591,7 @@ export class VoiceSession {
         const name = this.appNamed(cmd.name)?.name ?? cmd.name;
         const app = running.find((a) => a.name.toLowerCase() === name.toLowerCase());
         if (!app) return `FAILED:${name} isn't open`;
+        if (!allowsQuit(this.commandWords.get(cmd) ?? "", app.name, this.aliases)) return "FAILED:quit_unclear";
         // The same request as the app's own Quit: it can still ask about unsaved work. Never a kill.
         await run("osascript", ["-l", "JavaScript", "-e", `ObjC.import("AppKit"); $.NSRunningApplication.runningApplicationWithProcessIdentifier(${app.pid}).terminate`]);
         if (this.target?.app === app.name) this.target = undefined;
@@ -657,6 +663,8 @@ export class VoiceSession {
         if (!pid) return "FAILED:no app to send keys to";
         const keys = cmd.keys.toLowerCase().split("+").map((k) => k.trim()).filter(Boolean)
           .map((k) => ({ command: "cmd", "⌘": "cmd", control: "ctrl", option: "alt", opt: "alt", return: "enter", esc: "escape" } as Record<string, string>)[k] ?? k);
+        // Don't bypass the spoken quit check with a shortcut.
+        if (keys.includes("cmd") && keys.includes("q")) return "FAILED:quit_unclear";
         // A key that types (a letter, a digit, space, delete) goes to whatever has keyboard focus: in a text
         // field it becomes text ("k" to pause YouTube landed in the address bar after a tab opened). Typing
         // is a task with inputs; `keys` is for shortcuts. So a typing key is sent only when no text field has
@@ -725,6 +733,12 @@ export class VoiceSession {
         return answer.trim() ? `answered: ${answer.trim()}` : undefined;
       }
       case "task": {
+        const f = this.front;
+        if (!ISOLATED && f && resolveBrowser(f.app) && !cmd.inputs?.length && (!cmd.app || resolveBrowser(cmd.app)?.name === f.app) &&
+            /^(?:(?:click|press|tap)(?: on)? (?:the )?)?cancel(?: button)?[.!?]*$/i.test(cmd.goal.trim())) {
+          const result = await cancelBrowserAlert(f.pid, f.windowId);
+          if (result) return result;
+        }
         const local = this.localPages.get(cmd);
         let surface: Surface;
         if (local && !ISOLATED) {
@@ -737,6 +751,12 @@ export class VoiceSession {
         } else {
           surface = await this.surfaceFor(cmd.app);
           await this.toFront(surface);
+        }
+        const scroll = surface.kind === "native" && !cmd.inputs?.length && scrollIntent(cmd.goal);
+        if (scroll) {
+          const ref = surface.ref();
+          const result = await scrollList({ pid: ref.pid, window_id: ref.window_id, app_name: surface.appName, title: ref.title ?? "" }, scroll);
+          if (result) return result;
         }
         const hooks: RunHooks = {
           noScreenshot: true,
@@ -1013,12 +1033,27 @@ const SPOKEN: Record<string, string> = {
   no_progress: "That didn't change anything, so I stopped.",
   step_budget: "That took too many steps, so I stopped.",
   action_failed: "That click didn't go through.",
+  quit_unclear: "I didn't quit anything. To close the whole app, say quit and its name.",
+  cancel_unconfirmed: "I couldn't confirm Cancel on that alert.",
+  scroll_unconfirmed: "I couldn't confirm that the list moved.",
   not_typed: "I couldn't find where to type that, so I stopped.",
 };
 /** Voice works in the app the user is watching: real input there (see NativeSurface.foreground). */
 function foreground(s: NativeSurface): NativeSurface {
   s.foreground = true;
   return s;
+}
+
+export function allowsQuit(said: string, app: string, aliases: Map<string, string>): boolean {
+  // Check just this segment, not earlier commands mentioning a browser. Speech
+  // recognition turned “close this tab” into “closest app” and the planner guessed Quit.
+  const text = words(said).join(" ");
+  if (/\b(tab|tabs|page|window|popup|don t|dont|not|never|instead)\b/.test(text)) return false;
+  const match = /^(?:(?:okay|ok|now|please|can you|could you|just|and|then) )*(?:close|quit|exit) (?:the )?(.+?)(?: now| please)?$/.exec(text);
+  if (!match) return false;
+  const target = match[1]!;
+  if (target.replaceAll(" ", "") === words(app).join("") || aliases.get(target) === app) return true;
+  return !resolveBrowser(app) && !/^(Safari|Firefox|Arc|Zen)\b/i.test(app) && /^(it|this|that|this app|that app|app)$/.test(target);
 }
 
 export function spokenFailure(note?: string): string | undefined {
