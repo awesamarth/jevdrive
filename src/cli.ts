@@ -12,6 +12,7 @@ import { serveVoice, simulate } from "./voice/serve";
 import { signIn, signedInAs } from "./voice/signin";
 import { brainState, isKind, listModels, setBrain, KINDS, KEY_KINDS } from "./voice/models";
 import { keychainSet } from "./voice/keychain";
+import { behaviour } from "./voice/planner";
 
 loadKeyIntoEnv();
 
@@ -36,6 +37,7 @@ Usage:
                                 the models a provider offers (kind: chatgpt, openai, anthropic, openrouter, custom)
   jevdrive voice use <kind> <model> [--base-url <url>]
                                 choose the voice brain (custom: any OpenAI-compatible server)
+  jevdrive voice prompt         the built-in behaviour prompt (~/.ultraclicky/SYSTEM.md replaces it)
   jevdrive voice key <openai|anthropic|openrouter|custom>
                                 save an API key in the macOS Keychain (paste it, then Enter)
 
@@ -171,6 +173,10 @@ async function main(): Promise<number> {
       }
       if (arg === "status") {
         out({ chatgpt: signedInAs() ?? "not signed in", ...(await brainState()) });
+        return 0;
+      }
+      if (arg === "prompt") {
+        console.log(behaviour("ultraclicky"));
         return 0;
       }
       if (arg === "models") {

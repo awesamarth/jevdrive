@@ -12,6 +12,7 @@ export type Command =
   | { op: "drag"; from: [number, number]; to: [number, number] }
   | { op: "say"; text: string }
   | { op: "ask"; question: string }
+  | { op: "self" }
   | { op: "stop" };
 
 export function searchTask(query: string): Extract<Command, { op: "task" }> {
@@ -33,17 +34,30 @@ export interface PromptEnv {
   os: string;
   apps: string[];
   browsers: string[];
+  /** Its settings now, in a few words (self.ts). */
+  settings?: string;
+  /** The user's SYSTEM.md, instead of BEHAVIOUR; and their APPEND_SYSTEM.md. */
+  system?: string;
+  append?: string;
 }
 
-export function systemPrompt(e: PromptEnv): string {
-  return `You are ${e.host}. The user holds a key and talks; you act on their Mac each time they pause, and when they let go.
+/** What the user's SYSTEM.md replaces: who it is and how it behaves. The rest (its commands, the facts about
+ * this Mac) is always added by systemPrompt: without the commands' format it could do nothing, not even
+ * change itself back. */
+export const behaviour = (host: string): string => `${intro(/^[^\s,]+/.exec(host)?.[0] ?? host)}\n\n${RULES}`;
+const intro = (host: string) => `You are ${host}. The user holds a key and talks; you act on their Mac each time they pause, and when they let go.`;
 
-About you (answer honestly when asked):
-- Your model: ${e.brain}.
+export function systemPrompt(e: PromptEnv): string {
+  // SYSTEM.md comes after the commands: before them, terra chose worse ones ("scroll down" became a task 4 times
+  // of 5, never with this order; Dec 23).
+  return `${e.system ? "" : `${intro(e.host)}
+
+`}About you (answer honestly when asked):
+${e.system ? `- You are: ${e.host}.\n` : ""}- Your model: ${e.brain}.
 - Your hands: ${e.engine}. Inside a window, TypeSafe's Jev model picks each click and Cua Driver performs it.
 - What you see: the front window's name and the results of your commands; "ask" and "look" show you the window itself (a screenshot).
-- Memory: this conversation since the app started (the turns above). Nothing older.
-- Computer: ${e.os}. Each message has the time.
+- Memory: this conversation since the app started (the turns above), and the user's own notes when there are any.
+${e.settings ? `- Your settings: ${e.settings}.\n` : ""}- Computer: ${e.os}. Each message has the time.
 
 Reply with commands, one JSON object per line, nothing else:
 {"op":"app","name":"<app>"}  open or switch to a Mac app the user named. With a website in front, "settings", "messages", "notifications", "profile" are that site's pages, not apps.
@@ -57,10 +71,20 @@ Reply with commands, one JSON object per line, nothing else:
 {"op":"click_at","x":0,"y":0}  click a point in the screenshot you last looked at (Mac apps; in a browser use click or task)
 {"op":"drag","from":[0,0],"to":[0,0]}  press at one point of that screenshot, drag to another, release (Mac apps: move a file into a folder, a clip, a slider, a playhead, a handle). Anything that needs a drag: look first, then drag. A task can only click and type, never drag, and never choose a point on a timeline, ruler, canvas or image: for a position (a time, a spot), look, then click_at or drag. When a later command depends on where that landed (split at the playhead you moved), look again and check it first: a click can miss, and acting on a miss does the wrong edit.
 {"op":"say","text":"..."}  a short reply, only when the user asked you something, or when they must know something failed. Never to acknowledge commands, never an apology, never internal details (drivers, verification, tool results, tab handling, how you work inside).
+{"op":"self"}  the user asks to change you, the assistant: your model or how hard it thinks, your voice, text size, cursor, push-to-talk keys or speech recognition, how you talk or behave, something to remember from now on ("remember ...", "from now on ...", "when I say ..."), or to undo such a change. Their words are passed on and the change is confirmed for you: write only this for it, no say. Never for a setting of the Mac, an app or a website.
 {"op":"stop"}  stop running and queued work (stop, cancel, or a correction: "no, in Brave"), then the corrected commands
 {"op":"draft","cmd":{...}}  the last instruction, if it isn't finished yet (not run; you'll see its words again with what follows)
 
-Rules:
+${e.system ?? RULES}
+${e.append ? `
+The user's own instructions (they win over everything above, except the commands' format; how to talk applies only to say, while goals, targets and questions stay in English and the choice of command stays the same):
+${e.append}
+` : ""}
+Apps: ${e.apps.join(", ")}
+Browsers the UI agent can work inside: ${e.browsers.join(", ") || "none running"}`;
+}
+
+const RULES = `Rules:
 - You get the words said since you were last asked (the user paused, or let go), and what this request already did. Act on those new words only.
 - The user paused mid-request: write the finished instructions. If the last one is unfinished (its next words could still change it: "go to settings" before "... YouTube settings", a search ending at "and"), write it as a draft instead. When the key is released (final), nothing is unfinished.
 - Never redo or re-answer what this request already did, and never act on words you already acted on. Nothing new to do: write nothing.
@@ -70,13 +94,9 @@ Rules:
 - Speech recognition mishears: map names to the closest app ("google crow" = Google Chrome).
 - "this", "it", "the video", "the page" mean what is in the front window. In a browser, a page or section name (settings, messages, notifications, profile, inbox, history, bookmarks) means that site's page: a task in the browser, not a Mac app or the browser's own page, unless the user says the app or the browser.
 - An instruction whose words could still change where it goes ("go to settings" before "...YouTube settings") is not finished: draft it until the user moves on or pauses.
-- Complaints and questions about what you did ("why did you go back?", "what are you doing?") are not instructions: never repeat or undo an action because of them. Answer briefly (say) only when the user pauses.
+- Complaints and questions about what you did ("why did you go back?", "what are you doing?") are not instructions: never repeat or undo an action because of them. Answer briefly (say) only when the user pauses.`;
 
-Apps: ${e.apps.join(", ")}
-Browsers the UI agent can work inside: ${e.browsers.join(", ") || "none running"}`;
-}
-
-const OPS = new Set(["app", "url", "task", "keys", "say", "ask", "stop", "look", "click_at", "drag"]);
+const OPS = new Set(["app", "url", "task", "keys", "say", "ask", "stop", "look", "click_at", "drag", "self"]);
 const point = (p: unknown): p is [number, number] => Array.isArray(p) && p.length === 2 && p.every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0);
 /** One press on what the user named: a task that takes one step and stops. */
 const clickTask = (target: string, app?: string): Extract<Command, { op: "task" }> => ({ op: "task", goal: `Click ${target}`, once: true, ...(app ? { app } : {}) });
@@ -143,11 +163,14 @@ export interface PlannerIO {
   history?: () => Turn[];
   /** The state of things now (time, screen, work), fresh for each call. */
   context: () => Promise<string>;
-  issue: (cmd: Command) => void;
+  /** `said`: the user's words this command came from. */
+  issue: (cmd: Command, said: string) => void;
   /** A complete literal instruction on a known surface. Pure; called again at commit. */
   local?: (text: string) => Command | "handled" | undefined;
   /** A command said on its own in the new words (reflex.ts quickCommand): runs without the brain. */
   quick?: (segment: string) => Command | undefined;
+  /** The user's own pause length (settings.json). */
+  pauseMs?: () => number | undefined;
   /** Jev's answer when the new words are surely one simple command (route.ts); runs without the brain. */
   simple?: (segment: string, before: string) => Promise<Command | undefined>;
   log?: (event: Record<string, unknown>) => void;
@@ -224,7 +247,7 @@ export class Utterance {
     clearTimeout(this.pauseTimer);
     clearTimeout(this.aheadTimer);
     clearTimeout(this.draftTimer);
-    this.pauseTimer = setTimeout(() => this.commit(false), this.markedPauses ? MARKED_PAUSE_BACKSTOP_MS : PAUSE_MS);
+    this.pauseTimer = setTimeout(() => this.commit(false), this.markedPauses ? MARKED_PAUSE_BACKSTOP_MS : this.io.pauseMs?.() ?? PAUSE_MS);
     this.aheadTimer = setTimeout(() => this.planAhead(), AHEAD_MS);
   }
 
@@ -296,7 +319,7 @@ export class Utterance {
     if (local) {
       this.ahead?.controller.abort();
       this.ahead = undefined;
-      if (local !== "handled") this.run([local]);
+      if (local !== "handled") this.run([local], text);
       this.markPlanned(words, text);
       return;
     }
@@ -305,7 +328,7 @@ export class Utterance {
       this.ahead?.controller.abort();
       this.ahead = undefined;
       this.io.log?.({ type: "reflex", kind: "quick", utterance: this.id, cmd: quick });
-      this.run([quick]);
+      this.run([quick], text);
       this.markPlanned(words, text);
       return;
     }
@@ -321,7 +344,7 @@ export class Utterance {
     if (simple) {
       plan.controller.abort();
       this.io.log?.({ type: "reflex", kind: "simple", utterance: this.id, cmd: simple });
-      this.run([simple]);
+      this.run([simple], text);
       this.markPlanned(words, text);
       return;
     }
@@ -330,7 +353,7 @@ export class Utterance {
     if (r && final && r.draft) { r.cmds.push(r.draft); r.draft = undefined; }
     if (this.closed || !r) return;
     this.io.log?.({ type: "plan", utterance: this.id, ms: Math.round(performance.now() - plan.started), final, cmds: r.cmds.length, draft: !!r.draft });
-    this.run(r.cmds);
+    this.run(r.cmds, text);
     // The last instruction isn't finished: keep its words for the next pause (what ran is remembered). If
     // nothing more is said, it runs DRAFT_HOLD_MS after the last word.
     if (r.draft && !final) {
@@ -341,7 +364,7 @@ export class Utterance {
         this.chain = this.chain.then(() => {
           if (this.closed || this.finished || this.text !== at) return;
           this.io.log?.({ type: "draft_run", utterance: this.id });
-          this.run([draft]);
+          this.run([draft], text);
           this.markPlanned(words, text);
         });
       }, Math.max(0, this.lastWordAt + DRAFT_HOLD_MS - performance.now()));
@@ -362,12 +385,14 @@ export class Utterance {
   /** Commands run for the words now being planned (moved to `parts` when they are done). */
   private issuedFor: Command[] = [];
 
-  private run(cmds: Command[]): void {
-    let said = false;
+  private run(cmds: Command[], text: string): void {
+    let said = false, self = false;
     const seen = new Map<string, number>();
     for (const cmd of cmds) {
       // One reply per pause: a second is the brain talking over itself.
       if (cmd.op === "say") { if (said) continue; said = true; }
+      // One call works out everything these words change about the assistant.
+      if (cmd.op === "self") { if (self) continue; self = true; }
       // A re-plan of the same words repeats what already ran: skip it. But the same command twice in one
       // plan is meant twice ("open two new tabs": cmd+t, cmd+t; Dec 23 it opened one).
       const key = JSON.stringify(cmd), nth = (seen.get(key) ?? 0) + 1;
@@ -378,7 +403,7 @@ export class Utterance {
       if (this.issuedFor.filter((c) => JSON.stringify(c) === key).length >= nth) continue;
       this.issued.push(cmd);
       this.issuedFor.push(cmd);
-      this.io.issue(cmd);
+      this.io.issue(cmd, text);
     }
   }
 

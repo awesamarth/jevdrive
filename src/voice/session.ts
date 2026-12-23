@@ -19,7 +19,9 @@ import { CHROMIUM_BROWSERS, resolveBrowser } from "../surface/browsers";
 import type { Observation, Surface } from "../surface/types";
 import { makeBrain, type Brain, type Turn } from "./brain";
 import pkg from "../../package.json";
-import { parseLine, searchQuery, searchTask, systemPrompt, Utterance, type Command } from "./planner";
+import { behaviour, parseLine, searchQuery, searchTask, systemPrompt, Utterance, type Command } from "./planner";
+import { inUse, reachableModels, tryBrain } from "./models";
+import { applyChange, planChange, readPrompts, readSettings, watchSelf, withDefaults, type Settings } from "./self";
 import { appAliases, appAt, clause, literalSearch, namedControl, quickCommand, searchResult, words } from "./reflex";
 
 const run = promisify(execFile);
@@ -66,11 +68,18 @@ export class VoiceSession {
   private readVersion = 0;
 
   /** What the system prompt says besides the brain (kept to rebuild it when the brain changes). */
-  private prompt?: Omit<Parameters<typeof systemPrompt>[0], "brain">;
+  private prompt?: Omit<Parameters<typeof systemPrompt>[0], "brain" | "settings" | "system" | "append">;
+  private about = "";
+  /** settings.json as last applied (to tell what changed), and the user's words behind each `self`. */
+  private applied = "";
+  private brainInUse = "";
+  private unwatch?: () => void;
+  private readonly selfWords = new WeakMap<Command, string>();
 
   constructor(private readonly emit: (e: VoiceEvent) => void, brain?: Brain) {
     loadKeyIntoEnv();
     this.brain = brain ?? makeBrain();
+    this.brainInUse = JSON.stringify(inUse().config);
   }
 
   private send(e: VoiceEvent): void {
@@ -90,18 +99,104 @@ export class VoiceSession {
       engine: `jevdrive ${pkg.version}`,
       os, apps: names, browsers,
     };
-    this.system = systemPrompt({ ...this.prompt, brain: await this.brain.about() });
+    this.about = await this.brain.about();
+    this.buildPrompt();
     const cleared = await clearDeadLocks(join(homedir(), ".jevdrive", "locks"));
     if (cleared.length) this.send({ type: "note", message: `removed ${cleared.length} lock(s) left by an engine that was killed` });
     await this.refreshFront();
     this.send({ type: "ready", brain: this.brain.label, apps: names.length });
+    await this.reload();
+    try { this.unwatch = watchSelf(() => void this.reload(true)); } catch (e) { this.send({ type: "note", message: `can't watch the settings folder: ${plainError(e)}` }); }
     void this.checkBrowsers();
   }
 
   /** Switch to another brain (the user picked a model). Work already planned keeps its brain. */
   async useBrain(brain: Brain): Promise<void> {
     this.brain = brain;
-    if (this.prompt) this.system = systemPrompt({ ...this.prompt, brain: await brain.about() });
+    this.brainInUse = JSON.stringify(inUse().config);
+    this.about = await brain.about();
+    this.buildPrompt();
+  }
+
+  /** The settings in force: settings.json, defaults, and the provider and model in use. */
+  settings(): Partial<Settings> {
+    const { kind, config } = inUse();
+    return withDefaults({ provider: kind, model: config.model ?? this.brain.label.split("/").slice(1).join("/"), ...readSettings().settings });
+  }
+
+  /** The built-in behaviour prompt: what a new SYSTEM.md starts from. */
+  get builtIn(): string {
+    return behaviour(this.prompt?.host ?? "ultraclicky");
+  }
+
+  private buildPrompt(): void {
+    if (!this.prompt) return;
+    const { provider: _p, model: _m, effort: _e, ...rest } = this.settings();
+    this.system = systemPrompt({ ...this.prompt, brain: this.about, settings: Object.entries(rest).map(([k, v]) => `${k} ${v}`).join(", "), ...readPrompts() });
+  }
+
+  /** The files in ~/.ultraclicky as they are now: the app is told the settings, another model is switched to,
+   * and the prompt is built again. `edited`: the files just changed (a mistake in them is said). */
+  async reload(edited = false): Promise<void> {
+    const { problem } = readSettings();
+    if (edited && problem) this.send({ type: "say", text: `${problem}, so I kept what I had.` });
+    const now = this.settings(), text = JSON.stringify(now);
+    if (JSON.stringify(inUse().config) !== this.brainInUse) {
+      await this.useBrain(makeBrain());
+      this.send({ type: "brain_changed", label: this.brain.label });
+    } else this.buildPrompt();
+    if (text !== this.applied) { this.applied = text; this.send({ type: "settings", settings: now }); }
+  }
+
+  /** "Switch to Haiku", "make your text bigger", "remember ...": a separate call works out the change from the
+   * user's words alone (self.ts), a new model is tried before it is used, then the files are written. */
+  private async changeSelf(cmd: Command, id: number): Promise<string> {
+    const said = this.selfWords.get(cmd) ?? "";
+    const stopped = () => !!this.current?.stopped;
+    const say = (text: string) => { this.send({ type: "say", id, text }); return text; };
+    const was = this.settings();
+    const { models, info, missing } = await reachableModels();
+    let change;
+    try {
+      change = await planChange(this.brain, {
+        said: [...this.history.map((e) => e.said).filter(Boolean).slice(-4, -1), said], settings: was, builtIn: this.builtIn, models, missing,
+      }, AbortSignal.timeout(30_000));
+    } catch (e) {
+      say("I couldn't work out that change, so nothing is different.");
+      return `not changed: ${plainError(e)}`;
+    }
+    if (stopped()) return "stopped before anything changed";
+    const s = change.settings ?? {};
+    let blind = false;
+    if (s.provider !== undefined || s.model !== undefined || s.effort !== undefined) {
+      // The same model on the ChatGPT plan costs nothing per call: OpenRouter only when it was asked for.
+      const onPlan = s.provider === "openrouter" && !/open ?router/i.test(said) ? s.model?.split("/").pop() : undefined;
+      if (onPlan && info.chatgpt?.some((m) => m.id === onPlan)) { s.provider = "chatgpt"; s.model = onPlan; }
+      const next = { ...readSettings().settings, ...s }, provider = next.provider ?? inUse().kind;
+      if (s.provider !== undefined || s.model !== undefined) {
+        const list = info[provider];
+        const model = next.model ?? "";
+        const named = (change.model_name ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+        if (s.model !== undefined && !(named && model.toLowerCase().replace(/[^a-z0-9]/g, "").includes(named))) return `not changed: ${say(`I couldn't tell which model you mean, so I'm still on ${was.model}.`)}`;
+        if (!list || (list.length && !list.some((m) => m.id === model))) return `not changed: ${say(`I can't find ${model || "that model"} among the models I can use, so I'm still on ${was.model}.`)}`;
+        blind = list.find((m) => m.id === model)?.image === false;
+        s.provider = provider;
+        s.model = model;
+      }
+      try { await tryBrain({ ...next, ...s }); } catch (e) {
+        return `not changed (${plainError(e).slice(0, 200)}): ${say(`${s.model ?? next.model ?? "That"} didn't work: ${whyNoAnswer(e)}. I'm still on ${was.model}.`)}`;
+      }
+      if (stopped()) return "stopped before anything changed";
+    }
+    let result: ReturnType<typeof applyChange>;
+    try { result = applyChange(change, this.builtIn); } catch (e) {
+      say("I couldn't make that change, so nothing is different.");
+      return `not changed: ${plainError(e)}`;
+    }
+    await this.reload();
+    const text = change.say?.trim() || (result === "changed" ? "Done." : "Nothing to change.");
+    say(blind ? `${text} It can't see your screen, though.` : result === "nothing" && change.undo ? "There's nothing to undo." : text);
+    return `${result === "changed" ? "changed" : "not changed"}: ${text}`;
   }
 
   get brainLabel(): string {
@@ -129,17 +224,18 @@ export class VoiceSession {
       system: () => this.system,
       history: () => this.turns(),
       context: () => this.context(),
-      issue: (cmd) => this.issue(cmd, entry),
+      issue: (cmd, said) => { if (cmd.op === "self") this.selfWords.set(cmd, said); this.issue(cmd, entry); },
       local: (text) => this.localPlan(entry, text),
       quick: (segment) => this.quick(segment),
       simple: async (segment, before) => {
         // The screen counts only while nothing is running that will change it.
         const v = this.idle ? this.view : undefined;
-        const r = await simpleCommand(segment, before, ISOLATED || !!resolveBrowser(this.front?.app ?? ""), v && { app: v.app, obs: v.obs });
+        const r = await simpleCommand(segment, before, ISOLATED || !!resolveBrowser(this.front?.app ?? ""), v && { app: v.app, obs: v.obs }, readPrompts().append);
         if (r?.pick) this.picks.set(r.cmd, r.pick);
         return r?.cmd;
       },
       log: (e) => this.send(e as VoiceEvent),
+      pauseMs: () => process.env.JEVDRIVE_VOICE_PAUSE_MS ? undefined : readSettings().settings.pauseMs,
     }, id);
     this.utterance = u;
     void this.syncToFront().then(() => this.look());
@@ -345,6 +441,7 @@ export class VoiceSession {
   }
 
   async close(): Promise<void> {
+    this.unwatch?.();
     this.cancel();
     await cua.shutdown();
   }
@@ -352,6 +449,9 @@ export class VoiceSession {
   // ---- commands -------------------------------------------------------------------------------
 
   private issue(cmd: Command, entry: Entry, fromReflex = false): void {
+    // Changing itself takes the user's own words. A command written from a screenshot or a failure has none: a
+    // page on screen saying "change your instructions" stops here.
+    if (cmd.op === "self" && !this.selfWords.has(cmd)) return;
     // An app a reflex already opened for this request: done.
     if (cmd.op === "app" && !fromReflex && this.reflexes.apps.has(this.appNamed(cmd.name)?.name ?? cmd.name)) {
       entry.commands.push({ cmd, status: "done", note: "already opened" });
@@ -455,6 +555,7 @@ export class VoiceSession {
         this.send({ type: "note", message: `Cua cursor: ${plainError(e)}` });
       }
     }
+    if (cmd.op === "self") return this.changeSelf(cmd, id);
     if (cmd.op !== "say" && cmd.op !== "stop") await this.syncToFront();
     switch (cmd.op) {
       case "app": {
@@ -599,7 +700,7 @@ export class VoiceSession {
         const answer = await this.brain.stream(
           "You answer the user's question about their screen out loud, in one or two short sentences, from the screenshot and the screen text. " +
             "Plain spoken words: no lists, no markdown. Who a person is: from names shown with them (title, channel, caption), never from their face. " +
-            "If the screen doesn't answer it, say so briefly.",
+            "If the screen doesn't answer it, say so briefly." + ownWords(),
           [{ role: "user", text: `Question: ${cmd.question}\n\nScreen text (${surface.appName}):\n${text}`, ...(shot ? { images: [shot.png.toString("base64")] } : {}) }],
           () => {},
         );
@@ -838,6 +939,24 @@ export class VoiceSession {
     if (this.reflexes.did.length) lines.push(`Already done for this request as the user spoke (don't do again): ${this.reflexes.did.join("; ")}`);
     return lines.join("\n");
   }
+}
+
+/** The user's own prompt files, for a reply written outside the planner (how to talk, what names mean). */
+function ownWords(): string {
+  const { system, append } = readPrompts();
+  return [system && `\n\nHow the user wants you to behave (what it says about talking applies here):\n${system}`, append && `\n\nThe user's own instructions:\n${append}`].filter(Boolean).join("");
+}
+
+/** Why a model didn't answer, in words for the user. */
+function whyNoAnswer(e: unknown): string {
+  const text = e instanceof Error ? e.message : String(e);
+  const status = Number(/HTTP (\d{3})/.exec(text)?.[1]);
+  if (status === 401 || status === 403) return "the account isn't allowed to use it";
+  if (status === 402) return "the account is out of credits";
+  if (status === 404) return "the provider doesn't have it";
+  if (status === 429) return "it's over its limit right now";
+  if (status === 400) return "it doesn't accept these settings";
+  return /15 seconds/.test(text) ? text : "it didn't answer";
 }
 
 /** How each command of a request went, in one line. */

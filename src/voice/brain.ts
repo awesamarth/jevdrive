@@ -4,11 +4,12 @@
 //   openai     Responses API. Auth: an API key, or the user's ChatGPT plan (Sign in with ChatGPT, see signin.ts).
 //   compatible Any OpenAI-compatible /chat/completions endpoint (OpenRouter, Gemini, Groq, Ollama, LM Studio, ...).
 //   anthropic  Messages API with an API key.
-// Config: ~/.jevdrive/config.json `voice.brain` (see BrainConfig); env JEVDRIVE_BRAIN_* overrides.
+// Config: see brainConfig in models.ts (which model: ~/.ultraclicky/settings.json; how to reach it:
+// ~/.jevdrive/config.json `voice.brains`); env JEVDRIVE_BRAIN_* overrides.
 import { execFileSync } from "node:child_process";
-import { readConfig } from "../config";
 import { chatgptToken } from "./signin";
 import { keychainGet } from "./keychain";
+import { brainConfig } from "./models";
 
 export interface BrainConfig {
   provider?: "openai" | "compatible" | "anthropic";
@@ -56,19 +57,7 @@ const WARM_TOKENS = 16;
 
 const turns = (input: string | Turn[]): Turn[] => typeof input === "string" ? [{ role: "user", text: input }] : input;
 
-export function brainConfig(): BrainConfig {
-  const c: BrainConfig = { ...((readConfig() as any).voice?.brain ?? {}) };
-  const env = process.env;
-  if (env.JEVDRIVE_BRAIN_PROVIDER) c.provider = env.JEVDRIVE_BRAIN_PROVIDER as BrainConfig["provider"];
-  if (env.JEVDRIVE_BRAIN_MODEL) c.model = env.JEVDRIVE_BRAIN_MODEL;
-  if (env.JEVDRIVE_BRAIN_BASE_URL) c.base_url = env.JEVDRIVE_BRAIN_BASE_URL;
-  if (env.JEVDRIVE_BRAIN_API_KEY) c.api_key = env.JEVDRIVE_BRAIN_API_KEY;
-  if (env.JEVDRIVE_BRAIN_API_KEY_CMD) c.api_key_cmd = env.JEVDRIVE_BRAIN_API_KEY_CMD;
-  if (env.JEVDRIVE_BRAIN_EFFORT) c.effort = env.JEVDRIVE_BRAIN_EFFORT;
-  return c;
-}
-
-const DEFAULT_MODEL = { openai: "gpt-6.1-terra", compatible: "", anthropic: "claude-haiku-5-5" } as const;
+export const DEFAULT_MODEL = { openai: "gpt-6.1-terra", compatible: "", anthropic: "claude-haiku-5-5" } as const;
 
 /** Where this config's key comes from, in order: the key itself, a command, the Keychain, the environment,
  * the ChatGPT sign-in (OpenAI only). Local servers need none. */

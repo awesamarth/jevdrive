@@ -4,11 +4,14 @@
 //
 // Kinds: chatgpt (Sign in with ChatGPT: the user's plan), openai / anthropic / openrouter (an API key in
 // the Keychain), custom (any OpenAI-compatible server: Ollama, LM Studio, Groq, Gemini; key optional).
-// The last config used for each kind is kept under voice.brains, so switching back restores it.
+// Which one is in use (provider, model, effort) is in ~/.ultraclicky/settings.json (self.ts). How each kind is
+// reached (address, key command, last model) is kept in ~/.jevdrive/config.json under voice.brains, so
+// switching back restores it.
 import { readConfig, writeConfig } from "../config";
-import { keySource, type BrainConfig } from "./brain";
+import { DEFAULT_MODEL, keySource, makeBrain, type BrainConfig } from "./brain";
 import { keychainHas } from "./keychain";
 import { signedInAs } from "./signin";
+import { readSettings, writeSettings, type Settings } from "./self";
 
 export const KINDS = ["chatgpt", "openai", "anthropic", "openrouter", "custom"] as const;
 export type Kind = (typeof KINDS)[number];
@@ -47,7 +50,7 @@ function rawBrain(): { cfg: any; current: BrainConfig } {
 /** The config a kind would use: the one last used for it, else a new one. */
 function configFor(kind: Kind, baseUrl?: string): BrainConfig {
   const { cfg, current } = rawBrain();
-  const saved: BrainConfig | undefined = kindOf(current) === kind ? current : cfg.voice?.brains?.[kind];
+  const saved: BrainConfig | undefined = cfg.voice?.brains?.[kind] ?? ((current.provider || current.model) && kindOf(current) === kind ? current : undefined);
   const c = { ...(saved ?? fresh(kind, baseUrl)) };
   if (kind === "custom" && baseUrl) c.base_url = baseUrl;
   return c;
@@ -61,6 +64,47 @@ function checkBaseUrl(u: string | undefined): string {
   throw new Error("enter the server's address, like http://127.0.0.1:11434/v1");
 }
 
+/** OpenAI-style effort is sent only where it is known to be understood (a custom server may refuse the field). */
+const TAKES_EFFORT = (k: Kind) => k === "chatgpt" || k === "openai" || k === "openrouter";
+
+/** The provider and model in use: settings.json, else what config.json had before that file existed. */
+export function inUse(s: Partial<Settings> = readSettings().settings): { kind: Kind; config: BrainConfig } {
+  const kind = s.provider ?? kindOf(rawBrain().current);
+  const config = configFor(kind);
+  if (s.model) config.model = s.model;
+  if (s.effort && TAKES_EFFORT(kind)) config.effort = s.effort;
+  return { kind, config };
+}
+
+export function brainConfig(): BrainConfig {
+  const c = inUse().config;
+  const env = process.env;
+  if (env.JEVDRIVE_BRAIN_PROVIDER) c.provider = env.JEVDRIVE_BRAIN_PROVIDER as BrainConfig["provider"];
+  if (env.JEVDRIVE_BRAIN_MODEL) c.model = env.JEVDRIVE_BRAIN_MODEL;
+  if (env.JEVDRIVE_BRAIN_BASE_URL) c.base_url = env.JEVDRIVE_BRAIN_BASE_URL;
+  if (env.JEVDRIVE_BRAIN_API_KEY) c.api_key = env.JEVDRIVE_BRAIN_API_KEY;
+  if (env.JEVDRIVE_BRAIN_API_KEY_CMD) c.api_key_cmd = env.JEVDRIVE_BRAIN_API_KEY_CMD;
+  if (env.JEVDRIVE_BRAIN_EFFORT) c.effort = env.JEVDRIVE_BRAIN_EFFORT;
+  return c;
+}
+
+/** Does the model with these settings answer? Throws with the reason when it doesn't. */
+export async function tryBrain(s: Partial<Settings>): Promise<void> {
+  const brain = makeBrain(inUse(s).config);
+  const signal = AbortSignal.timeout(15_000);
+  await brain.stream("Answer with one word.", "Say ready.", () => {}, signal)
+    .catch((e) => { throw signal.aborted ? new Error("it didn't answer within 15 seconds") : e; });
+}
+
+/** Model ids of every provider with a login or key here, and the providers without one. */
+export async function reachableModels(): Promise<{ models: Record<string, string[]>; info: Record<string, ModelInfo[]>; missing: string[] }> {
+  const state = await brainState();
+  const has = (k: Kind) => k === "chatgpt" ? !!state.chatgpt || state.kind === "chatgpt" : k === "custom" ? !!state.custom_base_url : state.keys[k] || state.kind === k;
+  const info: Record<string, ModelInfo[]> = {};
+  await Promise.all(KINDS.filter(has).map(async (k) => { info[k] = await listModels(k).catch(() => []); }));
+  return { info, models: Object.fromEntries(Object.entries(info).map(([k, v]) => [k, v.map((m) => m.id)])), missing: KINDS.filter((k) => !has(k)) };
+}
+
 /** Switch the brain. Returns the config now in use. */
 export function setBrain(kind: Kind, model: string, baseUrl?: string): BrainConfig {
   if (!isKind(kind)) throw new Error(`unknown kind: ${kind}`);
@@ -69,12 +113,11 @@ export function setBrain(kind: Kind, model: string, baseUrl?: string): BrainConf
   const { cfg, current } = rawBrain();
   cfg.voice ??= {};
   cfg.voice.brains ??= {};
-  if (current.provider || current.model) cfg.voice.brains[kindOf(current)] = current;
-  const next = { ...configFor(kind, baseUrl), model: model.trim() };
-  cfg.voice.brain = next;
-  cfg.voice.brains[kind] = next;
+  if (current.provider || current.model) cfg.voice.brains[kindOf(current)] ??= current;
+  cfg.voice.brains[kind] = { ...configFor(kind, baseUrl), model: model.trim() };
+  writeSettings({ provider: kind, model: model.trim() });
   writeConfig(cfg);
-  return next;
+  return inUse().config;
 }
 
 export interface BrainState {
@@ -90,14 +133,14 @@ export interface BrainState {
 }
 
 export async function brainState(): Promise<BrainState> {
-  const { cfg, current } = rawBrain();
-  const kind = kindOf(current);
+  const { cfg } = rawBrain();
+  const { kind, config: current } = inUse();
   const has = await Promise.all(KEY_KINDS.map((k) => keychainHas(k)));
   const chatgpt = signedInAs()
     ?? (kind === "chatgpt" && current.api_key_cmd ? "your key command" : cfg.voice?.brains?.chatgpt?.api_key_cmd ? "your key command" : undefined);
   return {
     kind,
-    model: current.model,
+    model: current.model || DEFAULT_MODEL[current.provider ?? "openai"] || undefined,
     base_url: current.base_url,
     chatgpt,
     keys: Object.fromEntries(KEY_KINDS.map((k, i) => [k, has[i]])) as BrainState["keys"],

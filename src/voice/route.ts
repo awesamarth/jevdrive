@@ -22,7 +22,7 @@ export const OPTIONS: Record<string, string> = {
   "ctrl+shift+tab": "Go to the previous tab.",
   scroll_down: "Scroll the page down.",
   scroll_up: "Scroll the page up.",
-  other: "Anything else: several steps, typing or searching text, opening an app or a website by name, a question or remark to the assistant, a complaint, an unfinished sentence, a number of times, or unclear.",
+  other: "Anything else: a change to the assistant itself (its model, voice, text size, rules, something to remember), several steps, typing or searching text, opening an app or a website by name, a question or remark to the assistant, a complaint, an unfinished sentence, a number of times, or unclear.",
 };
 /** Keys it may send. Not opening or closing tabs: "okay, close this" meant a dialog, not the tab. Those stay
  * exact phrases (reflex.ts) or the cloud model's. */
@@ -41,9 +41,9 @@ const QUESTION = "The user controls their Mac by voice. What does what they just
 /** The command, when these words are surely a simple one. `browser`: a browser is in front. Two requests side
  * by side: the words alone, and the words with the screen, which also picks what to press. The second takes
  * "open my notifications" for the link it is (alone it could be anything) and finds nothing when it isn't there. */
-export async function simpleCommand(said: string, before: string, browser: boolean, screen?: Screen): Promise<Simple | undefined> {
+export async function simpleCommand(said: string, before: string, browser: boolean, screen?: Screen, notes?: string): Promise<Simple | undefined> {
   client ??= createTypeSafeClient();
-  const words = { user_just_said: said, user_said_before_that: before || "(nothing)" };
+  const words = { user_just_said: said, user_said_before_that: before || "(nothing)", ...(notes ? { what_the_users_words_mean_by_their_own_notes: notes } : {}) };
   const buttons = screen?.obs.candidates.filter((c) => c.kind === "click" || c.kind === "open") ?? [];
   // The words are a button's own name ("close", "click mark as read"): that button, no model asked.
   const name = norm(said).replace(/^(?:(?:okay|ok|now|and|then|please|can you|just) )*(?:(?:click|press|tap|hit|open|select|choose|go)(?: on| to)? )?(?:the )?/, "").replace(/ (?:button|link|tab|please)$/, "");

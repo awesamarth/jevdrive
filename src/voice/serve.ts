@@ -13,6 +13,9 @@
 //      {"type":"brain_set","kind":"openrouter","model":"..."}  switch the brain now -> brain
 //      {"type":"key_set","name":"openrouter","key":"..."}  save a key in the Keychain -> brain
 //      {"type":"login"}                  Sign in with ChatGPT in the browser -> login, brain
+//      {"type":"settings_set","settings":{"textSize":16}}  change ~/.ultraclicky/settings.json -> settings
+//                                         (also sent at start and whenever the file changes)
+//      {"type":"edit_file","file":"prompt"|"settings"}  open SYSTEM.md / settings.json in the text editor
 //      Kinds: chatgpt, openai, anthropic, openrouter, custom (see models.ts).
 // Out: ready, listening, heard, command, start, point {frame: screen points, top-left origin}, step,
 //      done, say, idle, cancelled, plan / plan_call (timing), error. Every event has t: ms since the
@@ -27,6 +30,8 @@ import { makeBrain } from "./brain";
 import { brainState, isKind, listModels, setBrain, KEY_KINDS } from "./models";
 import { keychainSet } from "./keychain";
 import { signIn } from "./signin";
+import { ensureSettingsFile, ensureSystemFile, writeSettings } from "./self";
+import { execFile } from "node:child_process";
 
 /** Every message in and out, with wall-clock time, in ~/.jevdrive/voice.log (to see what happened when). */
 const LOG = join(homedir(), ".jevdrive", "voice.log");
@@ -42,6 +47,8 @@ export async function serveVoice(): Promise<void> {
     const line = JSON.stringify(e);
     logLine("out", line);
     process.stdout.write(line + "\n");
+    // Switched by voice or in the file: the panel's picker follows.
+    if (e.type === "brain_changed") void brainEvent();
   };
   logLine("in", JSON.stringify({ type: "engine_start", pid: process.pid }));
   const s = new VoiceSession(write);
@@ -64,8 +71,16 @@ export async function serveVoice(): Promise<void> {
       if (m.type === "brain_set") {
         if (!isKind(m.kind)) throw new Error(`unknown kind: ${m.kind}`);
         setBrain(m.kind, m.model, typeof m.base_url === "string" ? m.base_url : undefined);
-        await s.useBrain(makeBrain());
+        await s.reload();
         return await brainEvent();
+      }
+      if (m.type === "settings_set") {
+        writeSettings(m.settings ?? {});
+        return await s.reload();
+      }
+      if (m.type === "edit_file") {
+        const path = m.file === "prompt" ? ensureSystemFile(s.builtIn) : ensureSettingsFile(s.settings());
+        return void execFile("open", ["-t", path]);
       }
       if (m.type === "key_set") {
         if (!(KEY_KINDS as readonly string[]).includes(m.name)) throw new Error(`unknown key: ${m.name}`);
@@ -88,7 +103,7 @@ export async function serveVoice(): Promise<void> {
     try { m = JSON.parse(line); } catch { logLine("in", line); return write({ type: "error", where: "input", message: "not JSON" }); }
     // Keys never reach the log.
     logLine("in", m?.type === "key_set" ? JSON.stringify({ type: "key_set", name: m.name, key: "(hidden)" }) : line);
-    if (["brain_get", "models", "brain_set", "key_set", "login"].includes(m?.type)) return void settings(m);
+    if (["brain_get", "models", "brain_set", "key_set", "login", "settings_set", "edit_file"].includes(m?.type)) return void settings(m);
     try {
       if (m.type === "begin") s.begin();
       else if (m.type === "partial" && typeof m.text === "string") s.partial(m.text, m.pause === true, m.marks === true);
