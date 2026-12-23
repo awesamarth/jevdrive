@@ -8,6 +8,7 @@ import { loadKeyIntoEnv } from "./config";
 // and a second copy of the Cua driver module means a second session that exit cleanup never ends.
 import { readSecret, setup } from "./setup";
 import { serveMcp } from "./mcp";
+import { batch, readPage } from "./page";
 import { serveVoice, simulate } from "./voice/serve";
 import { signIn, signedInAs } from "./voice/signin";
 import { brainState, isKind, listModels, setBrain, KINDS, KEY_KINDS } from "./voice/models";
@@ -28,6 +29,8 @@ Usage:
   jevdrive setup [--browser brave,chrome] [--no-own-browser] [--yes] [--dry-run] [--agents claude,codex,pi]
                                      install/check Cua Driver, pick your browser(s), save your TypeSafe key, add jevdrive to your agents
   jevdrive clean [--older-than 7d]   delete finished runs (default: older than 7 days)
+  jevdrive read-page --app Brave [--window <title>]
+  jevdrive batch '<JSON actions>' --app Brave --page-id <id from read-page> [--window <title>]
   jevdrive mcp                  start the MCP stdio server
   jevdrive voice                the voice engine for a UI app (JSON lines on stdin/stdout)
   jevdrive voice --say "<speech>" [--wps 2.5] [--typed] [--json]
@@ -74,6 +77,7 @@ const { values, positionals } = parseArgs({
     guidance: { type: "string" },
     url: { type: "string" },
     browser: { type: "string" },
+    "page-id": { type: "string" },
     tab: { type: "string" },
     type: { type: "string" },
     field: { type: "string" },
@@ -109,6 +113,16 @@ async function main(): Promise<number> {
     return cmd ? 0 : 1;
   }
   switch (cmd) {
+    case "read-page":
+    case "batch": {
+      if (!values.app) throw new Error("Specify a running browser with --app");
+      const page = { app: values.app, window: values.window };
+      if (cmd === "read-page") { out(await readPage(page)); return 0; }
+      if (!arg || !values["page-id"]) throw new Error("Give a JSON array of actions and --page-id from read-page");
+      const result = await batch({ ...page, page_id: values["page-id"], actions: JSON.parse(arg) });
+      out(result);
+      return result.status === "stopped" ? 1 : 0;
+    }
     case "run": {
       if (!arg || !(values.app || values.url || values.browser)) throw new Error("usage: jevdrive run <goal> --app <name> | --url <url> | --browser isolated|mine");
       if (values.browser && values.browser !== "isolated" && values.browser !== "mine") throw new Error("--browser must be isolated or mine");

@@ -13,6 +13,7 @@ import { shutdown } from "./driver/cua";
 
 export type { RunInput, RunOptions, RunRecord, RunStatus, StartInput, StopReason, TypeInput } from "./loop/run";
 export type { SuccessCondition } from "./loop/success";
+export { batch, readPage, type BatchInput, type ReadPageInput } from "./page";
 
 export type TaskResult = ReturnType<typeof summarize>;
 

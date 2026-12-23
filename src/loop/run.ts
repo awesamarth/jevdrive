@@ -129,7 +129,7 @@ export function runsDir(): string {
 }
 
 // Different log directories still drive the same desktop and must see the same locks.
-const locksDir = () => join(homedir(), ".jevdrive", "locks");
+export const locksDir = () => join(homedir(), ".jevdrive", "locks");
 
 /** Delete finished runs older than `olderThanMs`. Running runs are kept. */
 export async function cleanRuns(olderThanMs: number): Promise<{ removed: string[]; kept: number }> {

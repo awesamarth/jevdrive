@@ -64,8 +64,22 @@ Once set up, ask your agent to do a GUI task. It calls:
 
 - `run_task`: one goal in one app or browser tab.
 - `run_tasks`: several independent tasks at once, in different apps.
+- `read_page` and `batch`: read the selected tab of a running Chromium browser, then apply many choices on that page without a Jev call per action.
 - `resume`: continue after a handoff (for example, with text to type).
 - `status`, `stop`.
+
+### Several choices on one page
+
+The calling agent reads the questions and chooses the answers. `read_page` returns a page outline, a `page_id` and numbered controls. Use the IDs from that read, not the example numbers below.
+
+```bash
+jevdrive read-page --app Brave
+jevdrive batch '[{"id":1,"checked":true},{"id":2,"checked":false}]' --app Brave --page-id <page_id>
+```
+
+The same operations are available as `readPage({ app })` and `batch({ app, page_id, actions })` in JS. Use `window` to narrow the window by title. A changed snapshot is refused before input. `complete: false` means the outline is partial. Only uniquely named, actionable controls in the snapshot get IDs. Use `checked: true` for a radio, either boolean for a checkbox, and omit `checked` to click a button. No submit click is added.
+
+Actions run in order on one tab, not in parallel. The batch skips selections already in the requested state, stops on a driver error and checks the resulting selections. Buttons are reported as `unverified`: dispatch isn't proof of the effect. A batch isn't a transaction; check `sent`, `skipped`, `failed`, `not_attempted` and `unverified` before deciding what to do next. Use a fresh read for another page or after a form changes.
 
 ### From the command line
 

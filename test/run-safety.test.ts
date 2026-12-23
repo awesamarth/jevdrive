@@ -6,6 +6,8 @@ import { acquireAppLock } from "../src/loop/lock";
 import { resolveRunOptions, resumeRun, type RunRecord } from "../src/loop/run";
 import { BrowserSurface, selectBrowserTab } from "../src/surface/browser";
 import { NativeSurface } from "../src/surface/native";
+import { batch, readPage } from "../src/page";
+import * as cua from "../src/driver/cua";
 
 const scratch = () => mkdtemp(join(tmpdir(), "jevdrive-test-safety-"));
 
@@ -22,6 +24,45 @@ test("browser target selection rejects unproven tabs and URL lookalikes; expired
   const claim = spyOn({ claim: async (_pid: number) => {} }, "claim");
   await expect(BrowserSurface.reopen({ ...expired, exact_new_tab: true }, claim)).rejects.toThrow("original tab binding expired");
   expect(claim).not.toHaveBeenCalled();
+
+  // Separate page reads mint different refs. Batch must use the fresh ones,
+  // refuse a changed page before input and never toggle a correct checkbox.
+  const win = { pid: 984321, window_id: 55, app_name: "Google Chrome", layer: 0, is_on_screen: true, title: "Test" };
+  const selected = spyOn(BrowserSurface, "selected").mockResolvedValue({
+    pageTarget: () => ({ target_id: "browser", tab_id: "tab" }),
+  } as BrowserSurface);
+  let reads = 0, url = correct.url;
+  const checks = [true, false, false, false, false];
+  const clicks: number[] = [];
+  const driver = spyOn(cua, "call").mockImplementation(async (tool, args): Promise<any> => {
+    if (tool === "list_windows") return { windows: [win] };
+    if (tool === "get_browser_state") {
+      reads++;
+      return { status: "ok", page: { url, title: "Test" }, snapshot: { complete: true }, outline: "Question",
+        refs: checks.map((checked, i) => ({ name: ["A", "B", "C", "D", "D"][i], role: i === 2 ? "radio" : "checkbox",
+          ref: `p${reads}:${i}`, states: { checked: String(checked) }, actions: ["click"] })) };
+    }
+    if (tool !== "browser_click" || args?.tab_id !== "tab") throw new Error("unexpected driver call");
+    const [snapshot, id] = String(args.ref).split(":");
+    if (snapshot !== `p${reads}`) throw new Error("expired ref");
+    clicks.push(Number(id));
+    checks[Number(id)] = !checks[Number(id)];
+    return { status: "ok" };
+  });
+  try {
+    const app = "Chrome";
+    const { page_id, controls } = await readPage({ app });
+    expect(controls.map(c => c.name)).toEqual(["A", "B", "C"]);
+    const actions = controls.map(({ id }) => ({ id, checked: true }));
+    await expect(batch({ app, page_id, actions: [...actions, { id: 99, checked: true }] })).rejects.toThrow("Unknown control");
+    url = lookalike.url;
+    await expect(batch({ app, page_id, actions })).rejects.toThrow("Page changed");
+    expect(clicks).toEqual([]);
+    url = correct.url;
+    expect(await batch({ app, page_id, actions })).toMatchObject({ status: "done", skipped: [1], sent: [2, 3] });
+    expect(clicks).toEqual([1, 2]);
+    await expect(batch({ app, page_id, actions })).rejects.toThrow("Page changed");
+  } finally { driver.mockRestore(); selected.mockRestore(); }
 });
 
 test("resume takes the app lock before input and secret mode never reads or captures the result", async () => {

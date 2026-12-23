@@ -157,6 +157,9 @@ export class BrowserSurface implements Surface {
     return this.app.name;
   }
 
+  /** Bound capabilities for the page tools. Never expose these as caller-supplied refs. */
+  pageTarget(): Readonly<Tab> { return { ...this.tab }; }
+
   /** Read-only setup for voice: bind the selected tab of an existing window, never launch. */
   static async selected(app: BrowserApp, pid: number, windowId: number): Promise<BrowserSurface> {
     const { win, tab } = await attach(pid, "mine", undefined, app.name, undefined, { windowId, appName: app.name });
