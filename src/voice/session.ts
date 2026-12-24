@@ -745,6 +745,11 @@ export class VoiceSession {
         else await cua.call("press_key", { pid, key: keys[0], post_action_wait: "none" });
         return undefined;
       }
+      case "mac": {
+        const r = await cua.call<{ effect?: string; changed?: boolean; volume?: number; brightness?: number }>("system_control", { action: cmd.do, ...(cmd.value !== undefined ? { value: cmd.value } : {}) });
+        if (!r.changed) return cmd.do === "pause" ? "nothing was playing" : "it already was";
+        return cmd.do.includes("volume") ? `volume is ${r.volume}%` : cmd.do.includes("brightness") ? `brightness is ${r.brightness}%` : r.effect === "confirmed" ? undefined : "key sent, result not seen";
+      }
       case "look": return this.lookAndPlan(cmd.why, request);
       case "draw": {
         const s = await this.surfaceFor(undefined, false);

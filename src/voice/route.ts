@@ -22,6 +22,7 @@ export const OPTIONS: Record<string, string> = {
   "ctrl+shift+tab": "Go to the previous tab.",
   scroll_down: "Scroll the page down.",
   scroll_up: "Scroll the page up.",
+  mac: "Control the Mac itself, not the page: its music (pause my music, next song), its volume or its screen brightness.",
   other: "Anything else: a change to the assistant itself (its model, voice, text size, rules, something to remember), several steps, typing or searching text, opening an app or a website by name, a question or remark to the assistant, a complaint, an unfinished sentence, a number of times, or unclear.",
 };
 /** Keys it may send. Not opening or closing tabs: "okay, close this" meant a dialog, not the tab. Those stay

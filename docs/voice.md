@@ -115,7 +115,7 @@ Out (every event has `t`, ms since the request began):
 |---|---|
 | `ready` | started; `brain` names the model |
 | `heard` | the final transcript |
-| `command` | a planned command `{id, cmd}`; `cmd.op` is `app`, `url`, `task`, `keys`, `ask`, `look`, `click_at`, `drag`, `say` or `stop` |
+| `command` | a planned command `{id, cmd}`; `cmd.op` is `app`, `url`, `task`, `keys`, `mac`, `ask`, `look`, `click_at`, `drag`, `say` or `stop` |
 | `start` / `done` | a command began / ended (`status`: `done`, `failed`, `stopped`; `note`) |
 | `point` | about to act on an element: `label`, `kind`, `frame` (screen points, top-left origin of the main display) |
 | `step` | what the last action did |

@@ -3,12 +3,17 @@ import type { DrawStep } from "../surface/browser";
 import type { Brain, Turn } from "./brain";
 import { norm } from "./reflex";
 
+/** What the keyboard's top row does (Poltergeist's system_control). */
+export const MAC_ACTIONS = ["play", "pause", "next", "previous", "volume_up", "volume_down", "set_volume", "mute", "unmute", "brightness_up", "brightness_down", "set_brightness"] as const;
+export type MacAction = (typeof MAC_ACTIONS)[number];
+
 export type Command =
   | { op: "app"; name: string }
   | { op: "quit"; name: string }
   | { op: "url"; url: string; browser?: string; tab?: "new" | "current" }
   | { op: "task"; goal: string; app?: string; inputs?: { text: string; field?: string; submit?: boolean }[]; reflex?: boolean; once?: boolean }
   | { op: "keys"; keys: string }
+  | { op: "mac"; do: MacAction; value?: number }
   | { op: "look"; why?: string }
   | { op: "click_at"; x: number; y: number }
   | { op: "drag"; from: [number, number]; to: [number, number] }
@@ -70,6 +75,7 @@ Reply with commands, one JSON object per line, nothing else:
 {"op":"task","goal":"<end state>","inputs":[{"text":"<exact text>","submit":true}]}  clicks and typing in the current app or tab, done by the UI agent. When the user names the app ("in Resolve, ..."), the task (and click) carries "app": otherwise it runs in the front window, whatever that is. goal: the end state the user asked for, no further ("search results for cat videos are showing"): only what the final screen shows, never the page it starts from ("the second MrBeast video is open", not "open the second video in the search results": the UI agent would go back to the results). inputs only when typing: the user's words, or text you write for them; submit presses Enter. One task per goal, with the text it needs in its inputs ("create a project called X" is one task with input X, not "create" then "name"). Add "app" for another app.
 {"op":"click","target":"<what to click, as the user said it>","app":"<app, if named>"}  one click on something in the current window ("click the second video", "open the first email", "go to my profile"): one press, then stop. Use task only for goals that take several steps.
 {"op":"keys","keys":"cmd+t"}  a key or shortcut in the current app. In a browser: back cmd+[, forward cmd+], reload cmd+r, new tab cmd+t, close the tab in front cmd+w (one tab; never several), next tab ctrl+tab, previous tab ctrl+shift+tab, the browser's own history cmd+y, close a popup or menu escape. A plain key (a letter, a digit, space) types into a focused text field, so it is refused while one has focus. Play or pause a video: click its Pause/Play button.
+{"op":"mac","do":"pause"}  the Mac's own sound, music and screen brightness, whatever app is in front; nothing is opened. do: ${MAC_ACTIONS.join(", ")}. "value" (0 to 100): the level for set_volume and set_brightness, how much for _up and _down (default 10; "a bit" 5). For "my music", "the song", "the volume", "the brightness". Not when the user names an app or means the video or player on the page in front: that is a click or task there. Choosing what to play is a task in the music app.
 {"op":"ask","question":"..."}  a question about what is on the screen ("who is this", "what does it say", "can you see ..."), answered from a screenshot of the window and its text once earlier commands finish. Asked whether you can see something: ask, don't just say you can. Who a person is: from names shown with them (title, channel, caption), never from their face.
 {"op":"look","why":"..."}  see the front window yourself (a screenshot, once earlier commands finish) when the decision depends on what it looks like: a timeline or waveform, a canvas, an image, where something is. You then get the screenshot and write the next commands; look again to check a result.
 {"op":"click_at","x":0,"y":0}  click a point in the screenshot you last looked at (Mac apps; in a browser use click or task)
@@ -101,7 +107,7 @@ const RULES = `Rules:
 - An instruction whose words could still change where it goes ("go to settings" before "...YouTube settings") is not finished: draft it until the user moves on or pauses.
 - Complaints and questions about what you did ("why did you go back?", "what are you doing?") are not instructions: never repeat or undo an action because of them. Answer briefly (say) only when the user pauses.`;
 
-const OPS = new Set(["app", "quit", "url", "task", "keys", "say", "ask", "stop", "look", "click_at", "drag", "draw", "self"]);
+const OPS = new Set(["app", "quit", "url", "task", "keys", "mac", "say", "ask", "stop", "look", "click_at", "drag", "draw", "self"]);
 const point = (p: unknown): p is [number, number] => Array.isArray(p) && p.length === 2 && p.every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0);
 /** One press on what the user named: a task that takes one step and stops. */
 const clickTask = (target: string, app?: string): Extract<Command, { op: "task" }> => ({ op: "task", goal: `Click ${target}`, once: true, ...(app ? { app } : {}) });
@@ -127,6 +133,8 @@ export function parseLine(line: string): { cmd: Command; draft: boolean } | unde
     if (!c.inputs.length) delete c.inputs;
   }
   if (c.op === "keys" && typeof c.keys !== "string") return undefined;
+  if (c.op === "mac" && (!MAC_ACTIONS.includes(c.do) || (c.value !== undefined && !(typeof c.value === "number" && c.value >= 0 && c.value <= 100)))) return undefined;
+  if (c.op === "mac" && c.value === undefined && c.do.startsWith("set_")) return undefined;
   if (c.op === "click_at" && !point([c.x, c.y])) return undefined;
   if (c.op === "drag" && (!point(c.from) || !point(c.to))) return undefined;
   if (c.op === "draw") {
