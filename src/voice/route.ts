@@ -5,7 +5,7 @@
 // Replayed on 373 real commands (internal/cua-bench/route.ts, Dec 23).
 import { choice } from "@typesafe-ai/sdk";
 import { createTypeSafeClient } from "../decide/client";
-import { JEV_MODEL } from "../decide/jev";
+import { JEV_MODEL, MAX_CANDIDATES_PER_QUESTION as MAX_OPTIONS } from "../decide/jev";
 import type { Observation } from "../surface/types";
 import { MAC_ACTIONS, type Command, type MacAction } from "./planner";
 import { norm } from "./reflex";
@@ -62,27 +62,32 @@ export async function simpleCommand(said: string, before: string, browser: boole
   const name = norm(said).replace(/^(?:(?:okay|ok|now|and|then|please|can you|just) )*(?:(?:click|press|tap|hit|open|select|choose|go)(?: on| to)? )?(?:the )?/, "").replace(/ (?:button|link|tab|please)$/, "");
   const called = name ? buttons.filter((b) => norm(b.label) === name) : [];
   if (called.length === 1) return { cmd: { op: "task", goal: said, once: true }, pick: { id: called[0]!.id, confidence: 1 } };
+  // A full window (a playlist in Spotify) has more than one question can hold: ask about each part, in one request.
+  const lists = Array.from({ length: Math.ceil(buttons.length / MAX_OPTIONS) }, (_, i) => buttons.slice(i * MAX_OPTIONS, (i + 1) * MAX_OPTIONS));
   const [alone, seen] = await Promise.all([
     client.systemOne({ model: JEV_MODEL, state: words, questions: { kind: choice(QUESTION, OPTIONS) } }),
-    !screen || !buttons.length || buttons.length > 250 ? undefined : client.systemOne({
+    !screen || !buttons.length ? undefined : client.systemOne({
       model: JEV_MODEL,
       state: { ...words, app_in_front: screen.app, window_title: screen.obs.title, page_url: screen.obs.url ?? "", window: screen.obs.text },
       questions: {
         kind: choice(QUESTION, OPTIONS),
-        pick: choice("The user controls their Mac by voice. If what they just said asks to press one thing in this window, which one? Names may be misheard: match them by how they sound.",
-          { ...Object.fromEntries(buttons.map((b) => [b.id, b.description ?? null])), none_of_these: "Nothing listed is what the user means, or they did not ask to press something." }),
+        ...Object.fromEntries(lists.map((list, i) => [i ? `pick${i}` : "pick", choice("The user controls their Mac by voice. If what they just said asks to press one thing in this window, which one? Names may be misheard: match them by how they sound.",
+          { ...Object.fromEntries(list.map((b) => [b.id, b.description ?? null])), none_of_these: "Nothing listed is what the user means, or they did not ask to press something." })])),
       },
     }).catch(() => undefined),
   ]);
   const a = alone.answers.kind, sure = !!a && (a.confidence ?? 0) >= MIN_CONFIDENCE;
-  const k = seen?.answers.kind, p = seen?.answers.pick;
+  const answers = seen?.answers as Record<string, { choice: string; confidence?: number } | undefined> | undefined;
+  // Two parts each naming something: not sure which, so the planner decides.
+  const picks = lists.flatMap((_, i) => answers?.[i ? `pick${i}` : "pick"] ?? []).filter((a) => a.choice !== "none_of_these");
+  const k = answers?.kind, p = picks.length === 1 ? picks[0] : undefined;
   const press: Command = { op: "task", goal: said, once: true };
   if (sure && a.choice !== "click" && a.choice !== "other") {
     if (MAC.has(a.choice)) return { cmd: { op: "mac", do: a.choice as MacAction } };
     const keys = browser ? KEYS[a.choice] : undefined;
     return keys ? { cmd: { op: "keys", keys } } : undefined;
   }
-  if (p && p.choice !== "none_of_these" && (p.confidence ?? 0) >= 0.9 && k?.choice === "click" && (k.confidence ?? 0) >= 0.5) {
+  if (p && (p.confidence ?? 0) >= 0.9 && k?.choice === "click" && (k.confidence ?? 0) >= 0.5) {
     return { cmd: press, pick: { id: p.choice, confidence: p.confidence ?? 0 } };
   }
   return sure && a.choice === "click" ? { cmd: press } : undefined;
