@@ -226,6 +226,13 @@ const pageOf = (url?: string) => (url ?? "").replace(/#.*$/, "");
 
 /** A control that does something, as opposed to an item that is opened or selected (a row, a link): pressing one again does it again. */
 const isCommand = (c: Candidate) => c.kind === "menu" ? c.path!.length > 1 : c.kind === "click" && /^(button|menuitem|menuitemcheckbox|menuitemradio)$/.test(shortRole(c.role));
+const wordsOf = (s: string) => s.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+/** "Delete" and "Delete Note": one name is the start of the other. */
+const sameCommand = (a: string, b: string) => {
+  const p: string[] = wordsOf(a), q: string[] = wordsOf(b);
+  const [x, y] = p.length <= q.length ? [p, q] : [q, p];
+  return a === b || (x.length > 0 && x.every((w, i) => w === y[i]));
+};
 const commandKey = (c: Candidate) => c.kind === "menu" ? `menu:${c.path!.join(" > ")}` : `${shortRole(c.role)}:${c.label}`;
 
 const isMenuItem = (c: Candidate) => /^menuitem(checkbox|radio)?$/.test(c.role);
@@ -475,6 +482,14 @@ async function drive(
     return a;
   };
 
+  /** The step before this one pressed a command that worked, and that press was all the goal asked for. */
+  const finishedBy = async (o: Observation, step: number) => {
+    const last = Object.values(r.pressed ?? {}).find((p) => p.step === step - 1);
+    if (!last || r.success) return false;
+    const a = await timesWanted(last, o, step);
+    return a.probability <= 1 - SURE_OF_COUNT && !a.moreToDo;
+  };
+
   let claimedPid: number | undefined;
   const claim = async (pid: number) => {
     if (!Number.isSafeInteger(pid) || pid < 1) throw new Error("could not identify the app's process (it may still be starting); try again");
@@ -637,7 +652,11 @@ async function drive(
       // Nothing in the window fits: offer the app's menus (commands that have no button). Only then, so the
       // usual options aren't diluted; one more Jev call, on this path only.
       const firstOutcome = decideNext(d, r.options.minConfidence);
-      const menus = firstOutcome === "model_abstained" || firstOutcome === "low_confidence" ? surface.menuOptions?.() ?? [] : [];
+      const nothingFits = firstOutcome === "model_abstained" || firstOutcome === "low_confidence";
+      // Not when the last command was all the goal asked for: nothing fits because it is done ("delete this note"
+      // deleted it, then went through the File and Edit menus for 4 s; Dec 24).
+      const allDone = nothingFits && !!surface.menuOptions && (await finishedBy(obs, r.totals.steps + 1));
+      const menus = nothingFits && !allDone ? surface.menuOptions?.() ?? [] : [];
       if (menus.length) {
         const viaMenu = await ask({ ...view, candidates: menus });
         r.totals.jev_ms += d.ms;
@@ -701,10 +720,8 @@ async function drive(
         await record();
         // Nothing left to press right after a command that worked: finished, if that press was all the goal asked for
         // ("I couldn't find that" after a delete that went through made the user say it again).
-        const last = Object.values(r.pressed ?? {}).find((p) => p.step === step - 1);
-        if (last && !r.success && (outcome === "model_abstained" || outcome === "low_confidence" || (outcome === "completion_uncertain" && !replay))) {
-          const a = await timesWanted(last, obs, step);
-          if (a.probability <= 1 - SURE_OF_COUNT && !a.moreToDo) return finish("unverified", "already_pressed");
+        if (allDone || ((outcome === "model_abstained" || outcome === "low_confidence" || (outcome === "completion_uncertain" && !replay)) && (await finishedBy(obs, step)))) {
+          return finish("unverified", "already_pressed");
         }
         return finish(outcome === "model_complete" ? "unverified" : "handoff", outcome);
       }
@@ -741,12 +758,16 @@ async function drive(
       const key = commandKey(cand);
       const latest = Object.values(r.pressed ?? {}).sort((a, b) => b.step - a.step)[0];
       const repeats = isCommand(cand) ? r.pressed?.[key] : undefined;
-      const reopens = !repeats && latest?.openers.includes(key) ? latest : undefined;
-      const earlier = repeats ?? reopens;
+      // The same command under another name (the button "Delete Note", then Edit > Delete) counts together.
+      const alike = isCommand(cand) ? Object.values(r.pressed ?? {}).filter((p) => sameCommand(p.label, cand.label)).sort((a, b) => b.step - a.step) : [];
+      const twin = repeats ? undefined : alike[0];
+      const reopens = !repeats && !twin && latest?.openers.includes(key) ? latest : undefined;
+      const total = alike.reduce((n, p) => n + p.count, 0);
+      const earlier = (repeats ?? twin) ? { ...(repeats ?? twin)!, count: total, step: alike[0]!.step } : reopens;
       if (earlier && !successMatches(r.success, obs)) {
         const a = await timesWanted(earlier, obs, step);
         // Another item of the same menu may be next; the command itself is still checked when it comes up.
-        if (!a.again && !(reopens && a.moreToDo)) {
+        if (!a.again && !((reopens || twin) && a.moreToDo)) {
           await record();
           const sure = a.probability <= 1 - SURE_OF_COUNT && !a.moreToDo && !r.success;
           return finish(sure ? "unverified" : "handoff", sure ? "already_pressed" : "completion_uncertain");
