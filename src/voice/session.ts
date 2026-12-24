@@ -867,10 +867,13 @@ export class VoiceSession {
         // In a Mac app, a task that found nothing to press goes to the brain once, with a screenshot: it
         // judges pictures better than Jev's screenshot step (Resolve's first clip: only in the overview strip,
         // Jev 0.31; Dec 19), and knows a name that was misheard ("by EXO" for a song by ISOxo; Dec 24).
+        // Nothing pressed and unsure whether it's done already is the same case: one "Play" among a page of them
+        // (Spotify's home; Dec 24).
+        const nothingPressed = r.reason === "model_abstained" || r.reason === "low_confidence" || (r.reason === "completion_uncertain" && !r.steps_taken.length);
         const askBrain = () => {
-          if (!(r.reason === "model_abstained" || r.reason === "low_confidence") || surface.kind !== "native" || !request || request.handedOver) return false;
+          if (!nothingPressed || surface.kind !== "native" || !request || request.handedOver) return false;
           request.handedOver = true;
-          this.issue({ op: "look", why: `nothing on screen matched "${cmd.goal}". Its names came through speech recognition: if one on screen is clearly what was meant, click it by its exact name shown; or use click_at, drag or a more specific task. If it isn't there, say so` }, request);
+          this.issue({ op: "look", why: `nothing was pressed for "${cmd.goal}": no sure match on screen. Already done: write nothing. Its names came through speech recognition: if one on screen is clearly what was meant, click it by its exact name shown (several things with that name: click_at the right one); or use click_at, drag or a more specific task. If it isn't there, say so` }, request);
           return true;
         };
         // One click: pressing it is the whole job (it never wanders on to the next video).
