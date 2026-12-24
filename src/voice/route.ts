@@ -7,7 +7,7 @@ import { choice } from "@typesafe-ai/sdk";
 import { createTypeSafeClient } from "../decide/client";
 import { JEV_MODEL } from "../decide/jev";
 import type { Observation } from "../surface/types";
-import type { Command } from "./planner";
+import { MAC_ACTIONS, type Command, type MacAction } from "./planner";
 import { norm } from "./reflex";
 
 const MIN_CONFIDENCE = 0.8;
@@ -22,7 +22,16 @@ export const OPTIONS: Record<string, string> = {
   "ctrl+shift+tab": "Go to the previous tab.",
   scroll_down: "Scroll the page down.",
   scroll_up: "Scroll the page up.",
-  mac: "Control the Mac itself, not the page: its music (pause my music, next song), its volume or its screen brightness.",
+  play: "Start or resume the user's music or song, without naming an app or what to play. Not a video on the page.",
+  pause: "Pause or stop the user's music or song, without naming an app. Not a video on the page.",
+  next: "Skip to the next song.",
+  previous: "Go back to the previous song.",
+  volume_up: "Turn the Mac's volume up, no amount or level said.",
+  volume_down: "Turn the Mac's volume down, no amount or level said.",
+  mute: "Mute the Mac's sound.",
+  unmute: "Unmute the Mac's sound.",
+  brightness_up: "Make the screen brighter, no amount or level said.",
+  brightness_down: "Make the screen dimmer, no amount or level said.",
   other: "Anything else: a change to the assistant itself (its model, voice, text size, rules, something to remember), several steps, typing or searching text, opening an app or a website by name, a question or remark to the assistant, a complaint, an unfinished sentence, a number of times, or unclear.",
 };
 /** Keys it may send. Not opening or closing tabs: "okay, close this" meant a dialog, not the tab. Those stay
@@ -31,6 +40,9 @@ const KEYS: Record<string, string> = {
   "cmd+[": "cmd+[", "cmd+]": "cmd+]", "cmd+r": "cmd+r", "ctrl+tab": "ctrl+tab", "ctrl+shift+tab": "ctrl+shift+tab",
   scroll_down: "pagedown", scroll_up: "pageup",
 };
+
+/** The Mac's own sound and brightness (the planner's "mac"), whatever is in front. */
+const MAC = new Set<string>(MAC_ACTIONS);
 
 /** What is in front, as last read. */
 export interface Screen { app: string; obs: Observation }
@@ -66,6 +78,7 @@ export async function simpleCommand(said: string, before: string, browser: boole
   const k = seen?.answers.kind, p = seen?.answers.pick;
   const press: Command = { op: "task", goal: said, once: true };
   if (sure && a.choice !== "click" && a.choice !== "other") {
+    if (MAC.has(a.choice)) return { cmd: { op: "mac", do: a.choice as MacAction } };
     const keys = browser ? KEYS[a.choice] : undefined;
     return keys ? { cmd: { op: "keys", keys } } : undefined;
   }
