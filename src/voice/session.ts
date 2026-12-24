@@ -294,7 +294,7 @@ export class VoiceSession {
 
   /** `look`: a screenshot of the window work happens in goes to the brain with the request so far; the
    * commands it writes then run (a look can ask for another look, up to MAX_LOOKS per request). */
-  private async lookAndPlan(why: string | undefined, request?: Entry): Promise<string | undefined> {
+  private async lookAndPlan(why: string | undefined, request?: Entry, check?: boolean): Promise<string | undefined> {
     if (!request) return "FAILED:nothing to look for";
     if ((request.looks = (request.looks ?? 0) + 1) > MAX_LOOKS) return "FAILED:looked enough times for this request; tell the user what you see";
     const surface = await this.surfaceFor(undefined, false).catch(() => undefined);
@@ -309,7 +309,8 @@ export class VoiceSession {
       `The user said: ${JSON.stringify(request.said)}`,
       done.length ? `Done so far for it:\n${done.join("\n")}` : "",
       `You looked at the screen${why ? ` (${why})` : ""}. Attached: the ${page ? "page (without the browser around it)" : "window"}, ${fitted.width}×${fitted.height} pixels, top-left origin; ${page ? "draw uses" : "click_at and drag use"} these pixels.`,
-      "Write the next commands for the user's request (look again after acting if you need to check). Nothing left to do: write nothing.",
+      check ? "Only a check: if it happened, write nothing. If it clearly did not, tell the user in one short sentence (say). Any other command is ignored."
+        : "Write the next commands for the user's request (look again after acting if you need to check). Nothing left to do: write nothing.",
     ].filter(Boolean).join("\n");
     // Shapes are drawn as their lines arrive, not after the whole answer: a diagram takes the brain several
     // seconds to write. Everything else is queued as before.
@@ -317,6 +318,8 @@ export class VoiceSession {
     const line = (l: string) => {
       const p = parseLine(l);
       if (!p || p.draft || problem) return;
+      // A check must never do the thing again: after "delete this note" the picture shows another note.
+      if (check && p.cmd.op !== "say") return;
       if (p.cmd.op !== "draw") { drawing = drawing.then(() => { if (!problem) this.issue(p.cmd, request); }); return; }
       const cmd = p.cmd;
       drawing = drawing.then(async () => {
@@ -768,7 +771,7 @@ export class VoiceSession {
         if (!r.changed) return "it already was";
         return cmd.do.includes("volume") ? `volume is ${r.volume}%` : cmd.do.includes("brightness") ? `brightness is ${r.brightness}%` : undefined;
       }
-      case "look": return this.lookAndPlan(cmd.why, request);
+      case "look": return this.lookAndPlan(cmd.why, request, cmd.check);
       case "draw": {
         const s = await this.surfaceFor(undefined, false);
         if (!(s instanceof BrowserSurface)) return "FAILED:draw works on a page in the browser; in a Mac app use drag";
@@ -910,7 +913,7 @@ export class VoiceSession {
         // (Resolve's split worked, but its timeline is not in the text, so Jev couldn't tell; Dec 19).
         if (r.reason === "completion_uncertain" && r.steps_taken.length > 0 && surface.kind === "native" && request
             && !this.queue.some((q) => q.request === request && q.cmd.op === "look")) {
-          this.issue({ op: "look", why: `check whether this happened: ${cmd.goal}` }, request);
+          this.issue({ op: "look", why: `check whether this happened: ${cmd.goal}. Done for it so far: ${r.steps_taken.slice(-4).join("; ").slice(0, 400)}. The app may now show the next item, which is not what was asked for`, check: true }, request);
           return undefined;
         }
         if (r.status === "stopped") return "stopped";

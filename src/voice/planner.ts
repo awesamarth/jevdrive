@@ -14,7 +14,7 @@ export type Command =
   | { op: "task"; goal: string; app?: string; inputs?: { text: string; field?: string; submit?: boolean }[]; reflex?: boolean; once?: boolean }
   | { op: "keys"; keys: string }
   | { op: "mac"; do: MacAction; value?: number }
-  | { op: "look"; why?: string }
+  | { op: "look"; why?: string; /** only to see how it went: nothing is pressed */ check?: boolean }
   | { op: "click_at"; x: number; y: number }
   | { op: "drag"; from: [number, number]; to: [number, number] }
   | { op: "draw"; steps: DrawStep[] }

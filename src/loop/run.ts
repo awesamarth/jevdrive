@@ -21,12 +21,14 @@ import { PAGE_LOAD_BUDGET_MS, type BrowserMode, type Frame, type Observation, ty
 import type { Candidate } from "../candidates/tree";
 import { resolveBrowser } from "../surface/browsers";
 import { shortRole, visibleText } from "../candidates/tree";
+import { askAgain } from "../decide/again";
 
 export type StopReason =
   | "done" // caller's condition matched the current observation
   | "not_typed" // the text to type was not typed, and no place for it was found
   | "model_complete" // model thinks it is done, but no condition was verified
   | "inputs_unused" // the success condition matched, but some caller inputs were never typed
+  | "already_pressed" // the command worked, and the goal asks for it no more times than it was pressed
   | "completion_uncertain" // Jev cannot confidently stop or gives conflicting signals
   | "low_confidence" // Jev's top pick is below minConfidence
   | "model_abstained" // Jev picked "none of these" (often: the next step needs typed text)
@@ -86,6 +88,8 @@ export interface RunRecord {
   options: RunOptions;
   /** Path into a browser menu, retained across resume so a dismissed selection isn't replayed. */
   menuPath?: { url: string; ids: string[]; dismissed: boolean };
+  /** Commands (buttons, menu items) that were pressed and changed something: none is pressed again unless the goal asks for it. */
+  pressed?: Record<string, { label: string; count: number; change: string; step: number; openers: string[] }>;
   history: string[]; // what has been done so far, in plain words; also sent to Jev
   steps: StepLog[];
   snapshot_id?: string;
@@ -108,6 +112,9 @@ export interface RunRecord {
 /** How sure Jev must be of the press after this one to make it without asking again. */
 const FOLLOW_UP_CONFIDENCE = 0.9;
 const MENU_GUESS = 0.15;
+
+/** How sure Jev must be of how often the goal needs a command to call it finished rather than uncertain. */
+const SURE_OF_COUNT = 0.9;
 
 /** Below this, a click placed from a screenshot is not made (see visionStep). */
 const MIN_BOX_CONFIDENCE = 0.5;
@@ -216,6 +223,10 @@ const MAX_INPUTS = 10;
 const QUIET_AFTER_NAV_MS = 1000;
 /** A URL without its fragment: links within one page share it. */
 const pageOf = (url?: string) => (url ?? "").replace(/#.*$/, "");
+
+/** A control that does something, as opposed to an item that is opened or selected (a row, a link): pressing one again does it again. */
+const isCommand = (c: Candidate) => c.kind === "menu" ? c.path!.length > 1 : c.kind === "click" && /^(button|menuitem|menuitemcheckbox|menuitemradio)$/.test(shortRole(c.role));
+const commandKey = (c: Candidate) => c.kind === "menu" ? `menu:${c.path!.join(" > ")}` : `${shortRole(c.role)}:${c.label}`;
 
 const isMenuItem = (c: Candidate) => /^menuitem(checkbox|radio)?$/.test(c.role);
 
@@ -425,6 +436,7 @@ export async function resumeRun(
         const where = await s.type(opts.type.text, opts.type);
         r.history.push(`the calling agent typed ${JSON.stringify(opts.type.text)} into ${where}${opts.type.submit ? " and pressed Enter" : ""}`);
       }
+      if (opts.guidance) r.pressed = {}; // the caller has looked and says what to do now
       r.history.push(opts.guidance ? `the calling agent says: ${opts.guidance}` : "the calling agent handed control back");
     });
   } finally { await releaseRun(); }
@@ -451,7 +463,17 @@ async function drive(
   const visionClicks: [number, number][] = []; // fractions of the window: no two presses in a row on one spot
   const visionPrev: { png?: Uint8Array; retried?: boolean } = {}; // screenshot before the last vision click
   let retriedStale = false;
+  let openers: string[] = []; // menus opened on the way to the next command
   let lastPress: { id: string; before: string; after: string } | undefined; // the last press and the clickable elements around it // one fresh read + new decision per click when the element token went stale
+
+  const timesWanted = async (p: NonNullable<RunRecord["pressed"]>[string], o: Observation, step: number) => {
+    const shown = [...new Set(o.candidates.filter(isCommand).map((c) => c.label))].slice(0, 15);
+    const a = await askAgain({ goal: r.goal, app: surface!.appName, title: o.title, history: r.history, label: p.label, change: p.change, pressed: p.count, justPressed: p.step === step - 1, shown });
+    r.totals.jev_ms += a.ms;
+    r.totals.input_tokens += a.inputTokens;
+    await log({ step, repeat_of: p.label, pressed: p.count, ...a });
+    return a;
+  };
 
   let claimedPid: number | undefined;
   const claim = async (pid: number) => {
@@ -677,6 +699,13 @@ async function drive(
       }
       if (outcome !== "act") {
         await record();
+        // Nothing left to press right after a command that worked: finished, if that press was all the goal asked for
+        // ("I couldn't find that" after a delete that went through made the user say it again).
+        const last = Object.values(r.pressed ?? {}).find((p) => p.step === step - 1);
+        if (last && !r.success && (outcome === "model_abstained" || outcome === "low_confidence" || (outcome === "completion_uncertain" && !replay))) {
+          const a = await timesWanted(last, obs, step);
+          if (a.probability <= 1 - SURE_OF_COUNT && !a.moreToDo) return finish("unverified", "already_pressed");
+        }
         return finish(outcome === "model_complete" ? "unverified" : "handoff", outcome);
       }
 
@@ -706,6 +735,22 @@ async function drive(
       if (fromHere.has(cand.id) && cand.kind !== "scroll_down" && cand.kind !== "scroll_up" && !successMatches(r.success, obs)) {
         await record();
         return finish("handoff", "no_progress");
+      }
+      // About to press something that already worked, or to reopen the menu it was in: only if the goal asks for
+      // it that many times. The screen can't settle this ("delete the current note": the next note is current now).
+      const key = commandKey(cand);
+      const latest = Object.values(r.pressed ?? {}).sort((a, b) => b.step - a.step)[0];
+      const repeats = isCommand(cand) ? r.pressed?.[key] : undefined;
+      const reopens = !repeats && latest?.openers.includes(key) ? latest : undefined;
+      const earlier = repeats ?? reopens;
+      if (earlier && !successMatches(r.success, obs)) {
+        const a = await timesWanted(earlier, obs, step);
+        // Another item of the same menu may be next; the command itself is still checked when it comes up.
+        if (!a.again && !(reopens && a.moreToDo)) {
+          await record();
+          const sure = a.probability <= 1 - SURE_OF_COUNT && !a.moreToDo && !r.success;
+          return finish(sure ? "unverified" : "handoff", sure ? "already_pressed" : "completion_uncertain");
+        }
       }
       if (hooks?.onAction) {
         try { hooks.onAction({ step, kind: cand.kind, label: cand.label, frame: surface.frameOf?.(cand) }); } catch {}
@@ -787,6 +832,16 @@ async function drive(
         cand.kind !== "scroll_down" && cand.kind !== "scroll_up" && cand.kind !== "wait"
         ? " (the page was still loading and changing by itself, so it is unclear whether this took effect)" : "";
       const effect = menuDismissed ? " (the menu closed after this selection)" : "";
+      if (cand.kind === "type") { r.pressed = {}; openers = []; } // new text: the same button now acts on something else
+      else if (entry.changed && !unsure && act.ok) {
+        const opened = cand.kind === "menu" ? cand.path!.length === 1
+          : cand.kind === "click" && obs.candidates.some((c) => /^menuitem/.test(shortRole(c.role)) && !before.candidates.some((b) => b.id === c.id));
+        if (opened) openers.push(key);
+        else if (isCommand(cand)) {
+          r.pressed = { ...r.pressed, [key]: { label: cand.label, count: (r.pressed?.[key]?.count ?? 0) + 1, change: titleChanged ? transition + describeChange(before, obs) : transition || describeChange(before, obs), step, openers } };
+          openers = [];
+        }
+      }
       r.history.push(`${verb}${effect}${entry.changed ? transition + unsure : effect ? "" : unchanged}`);
       try { hooks?.onStep?.({ step, text: r.history.at(-1)! }); } catch {}
       await record();
@@ -964,6 +1019,7 @@ const NEXT: Record<StopReason, string> = {
   not_typed: "The text to type was not typed: no place for it was found on this screen.",
   inputs_unused: "The success condition matched, but some of your inputs were never typed (see inputs_unused): the task may have finished without them, e.g. a form submitted with empty fields. Check final_view.",
   model_complete: "Jev judged the goal complete (no independent success check). Use steps_taken and final_view together. If the requested final action produced the expected UI change, don't reopen it just to check. If evidence contradicts completion or work remains, resume with guidance.",
+  already_pressed: "The last command in steps_taken was pressed and changed the window, and the goal does not ask for it again, so the run stopped instead of repeating it. Check final_view; do not repeat it just because the app now shows the next item. If work remains, resume with guidance.",
   completion_uncertain: `Jev could not confidently choose between stopping and continuing. Use final_view and top_candidates. ${ACT_YOURSELF}`,
   low_confidence: `Jev was unsure; see top_candidates and the screenshot. ${ACT_YOURSELF}`,
   model_abstained: `Jev found no suitable element; the next step may need typed text. ${ACT_YOURSELF}`,
