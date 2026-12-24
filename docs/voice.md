@@ -123,6 +123,7 @@ Out (every event has `t`, ms since the request began):
 | `idle` | no work left |
 | `planned` | everything said in a request has been planned (`commands`: how many) |
 | `reflex` | a reflex fired before the model: `kind` `app` (with `app`) or `quick` (with `cmd`) |
+| `covered` | a planned `cmd` that a reflex had already done for the same words, so it isn't run again |
 | `plan`, `plan_call`, `error` | timings and problems |
 | `settings` | every setting in force: `provider`, `model`, `effort`, `speech`, `speakReplies`, `textSize`, `alwaysShow`, `shortcut`, `pauseMs` |
 | `brain`, `models`, `login`, `brain_error` | answers to the settings messages above |

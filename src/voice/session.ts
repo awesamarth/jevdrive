@@ -61,8 +61,10 @@ export class VoiceSession {
   /** Browsers macOS doesn't let Cua work inside (no per-app grant yet). */
   private blocked = new Set<string>();
 
-  /** This request's reflexes: what fired, and what they did (told to the brain). */
-  private reflexes = { fired: new Set<string>(), apps: new Set<string>(), did: [] as string[], prev: [] as string[] };
+  /** Apps a reflex opened for words not planned yet, and how many words had been said by then. It covers only
+   * those words: once they are planned it is forgotten, so "go back to Brave" later in the same hold is a new
+   * instruction (Dec 24: it was dropped as "already opened" with Spotify in front). */
+  private reflexApps = new Map<string, number>();
   /** Clickable labels of the window work happens in, read while idle (for click reflexes). */
   private view?: { app: string; labels: string[]; surface: Surface; searchUrl?: string; obs: Observation };
   /** What a simple command presses, picked on `view` while the user was still pausing. */
@@ -220,7 +222,7 @@ export class VoiceSession {
     if (this.history.length > 9) this.history.shift();
     this.view = undefined;
     this.readVersion++;
-    this.reflexes = { fired: new Set(), apps: new Set(), did: [], prev: [] };
+    this.reflexApps.clear();
     const u = new Utterance({
       brain: this.brain,
       system: () => this.system,
@@ -230,6 +232,11 @@ export class VoiceSession {
         // A new instruction from the user (the key can be held through many): its own looks, not what earlier ones left.
         entry.looks = 0; entry.handedOver = false;
         this.issue(cmd, entry); },
+      planned: (text) => {
+        const n = words(text).length, spent = [...this.reflexApps].filter(([, at]) => at <= n).map(([name]) => name);
+        for (const name of spent) this.reflexApps.delete(name);
+        return spent.map((name) => ({ op: "app", name }));
+      },
       local: (text) => this.localPlan(entry, text),
       quick: (segment) => this.quick(segment),
       simple: async (segment, before) => {
@@ -258,8 +265,8 @@ export class VoiceSession {
 
   /** Act on the words just said, before the brain answers (reflex.ts). */
   private reflex(text: string): void {
-    const w = words(text);
-    const r = this.reflexes;
+    // Only the words not planned yet: the transcript comes again unchanged at a pause and at release.
+    const w = words(this.utterance!.unplanned(text));
     let app = appAt(w, this.aliases);
     // With a website in front, "go to settings" / "open my messages" mean that site's pages: the reflex
     // opened System Settings on "can you go to settings ... YouTube settings". There, only "open <the app's
@@ -269,9 +276,8 @@ export class VoiceSession {
       const full = app.toLowerCase();
       if (!new RegExp(`\\b(?:open|launch|start) (?:the )?${full.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`).test(said)) app = undefined;
     }
-    if (app && !r.apps.has(app)) {
-      r.apps.add(app);
-      r.did.push(`opened ${app}`);
+    if (app && !this.reflexApps.has(app)) {
+      this.reflexApps.set(app, words(text).length);
       this.send({ type: "reflex", kind: "app", app });
       this.issue({ op: "app", name: app }, this.history.at(-1)!, true);
       return;
@@ -391,7 +397,6 @@ export class VoiceSession {
     const q = quickCommand(segment);
     if (!q) return;
     if (ISOLATED ? this.target?.surface?.kind !== "browser" : !resolveBrowser(this.front?.app ?? "")) return;
-    this.reflexes.did.push(q.what);
     return q.keys ? { op: "keys", keys: q.keys } : { op: "task", goal: `Click ${q.click}`, once: true };
   }
 
@@ -399,7 +404,7 @@ export class VoiceSession {
   private localPlan(entry: Entry, text: string): Command | "handled" | undefined {
     if (this.history.at(-1) !== entry) return;
     const app = /^(?:please )?(?:open|launch|switch to) (.+)$/.exec(words(text).join(" "));
-    if (app && this.reflexes.apps.has(this.aliases.get(app[1]!) ?? "")) return "handled";
+    if (app && this.reflexApps.has(this.aliases.get(app[1]!) ?? "")) return "handled";
     const v = this.view;
     if (!this.idle || !v?.searchUrl || !(v.surface instanceof BrowserSurface) ||
         this.front?.app !== v.app || entry.commands.some(c => c.status !== "done" || !["app", "url"].includes(c.cmd.op))) return;
@@ -449,7 +454,6 @@ export class VoiceSession {
     void u.done.then(() => this.send({ type: "planned", utterance: u.id, commands: u.issued.length }));
     if (u.isClosed) return;
     if (text !== undefined) entry.said = text;
-    this.reflexes.prev = words(entry.said);
     this.reflex(entry.said);
     u.final(text);
   }
@@ -500,9 +504,10 @@ export class VoiceSession {
     // Changing itself takes the user's own words. A command written from a screenshot or a failure has none: a
     // page on screen saying "change your instructions" stops here.
     if (cmd.op === "self" && !this.commandWords.has(cmd)) return;
-    // An app a reflex already opened for this request: done.
-    if (cmd.op === "app" && !fromReflex && this.reflexes.apps.has(this.appNamed(cmd.name)?.name ?? cmd.name)) {
+    // A reflex already opened it for these same words: done.
+    if (cmd.op === "app" && !fromReflex && this.reflexApps.has(this.appNamed(cmd.name)?.name ?? cmd.name)) {
       entry.commands.push({ cmd, status: "done", note: "already opened" });
+      this.send({ type: "covered", cmd });
       return;
     }
     // The brain's plan arrived: a reflex still deciding gives way (it acts only when sure, and the
@@ -563,7 +568,6 @@ export class VoiceSession {
           // A reflex that didn't act (Jev unsure) is not a failure: the brain's plan follows.
           const acted = !!note?.startsWith("acted");
           item.entry.status = acted ? "done" : "skipped";
-          if (acted) this.reflexes.did.push(`clicked: ${JSON.stringify(item.cmd.goal)}`);
           this.send({ type: "done", id: item.id, status: item.entry.status, ms: Math.round(performance.now() - started) });
           continue;
         }
@@ -1051,7 +1055,7 @@ export class VoiceSession {
     if (cur?.length) lines.push(`Status of this request's commands: ${cur.map((c) => `${JSON.stringify(c.cmd)} [${c.status}${c.note ? `: ${c.note.slice(0, 160)}` : ""}]`).join(", ")}`);
     if (this.lastResult) lines.push(`Last task result: ${this.lastResult}`);
     if (this.blocked.size) lines.push(`Browsers you can't work inside yet (macOS permission missing; the user knows how to allow it): ${[...this.blocked].join(", ")}. Prefer another browser for clicks and typing.`);
-    if (this.reflexes.did.length) lines.push(`Already done for this request as the user spoke (don't do again): ${this.reflexes.did.join("; ")}`);
+    if (this.reflexApps.size) lines.push(`Already done for the new words below, as the user spoke (don't do again): opened ${[...this.reflexApps.keys()].join(", ")}`);
     return lines.join("\n");
   }
 }

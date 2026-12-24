@@ -175,6 +175,8 @@ export interface PlannerIO {
   context: () => Promise<string>;
   /** `said`: the user's words this command came from. */
   issue: (cmd: Command, said: string) => void;
+  /** Everything said up to `text` is planned. Returns what was already done for those words without a plan. */
+  planned?: (text: string) => Command[];
   /** A complete literal instruction on a known surface. Pure; called again at commit. */
   local?: (text: string) => Command | "handled" | undefined;
   /** A command said on its own in the new words (reflex.ts quickCommand): runs without the brain. */
@@ -288,8 +290,13 @@ export class Utterance {
 
   /** The words not yet planned. */
   private fresh(): { words: string[]; text: string } {
-    const w = split(this.text);
-    return { words: w, text: w.slice(plannedWords(this.planned, w)).join(" ") };
+    return { words: split(this.text), text: this.unplanned(this.text) };
+  }
+
+  /** What part of a transcript isn't planned yet. */
+  unplanned(text: string): string {
+    const w = split(text);
+    return w.slice(plannedWords(this.planned, w)).join(" ");
   }
 
   private planAhead(): void {
@@ -388,7 +395,8 @@ export class Utterance {
     // A draft waiting from an earlier plan of these words is superseded (Dec 23: four closes planned, then
     // the stale draft closed a fifth tab, one of the user's).
     clearTimeout(this.draftTimer);
-    this.parts.push({ said: text, cmds: this.issuedFor.splice(0) });
+    const cmds = this.issuedFor.splice(0), early = this.io.planned?.(words.join(" ")) ?? [];
+    this.parts.push({ said: text, cmds: [...early.filter((c) => !cmds.some((d) => d.op === c.op)), ...cmds] });
     this.planned = words;
   }
 
