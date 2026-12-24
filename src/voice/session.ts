@@ -31,7 +31,7 @@ const run = promisify(execFile);
 /** Testing: browser work goes to a fresh Cua-launched Chrome profile instead of the user's own browser. */
 const ISOLATED = process.env.JEVDRIVE_VOICE_BROWSER === "isolated";
 /** Screenshots the brain may ask for per request, and the width they are scaled to (pixels). */
-const MAX_LOOKS = 8;
+const MAX_LOOKS = 3;
 const LOOK_WIDTH = 1280;
 
 export type VoiceEvent = Record<string, unknown> & { type: string };
@@ -321,6 +321,7 @@ export class VoiceSession {
         if (problem || !page || this.current?.stopped) return;
         problem = await this.draw(page, cmd.steps).then(() => undefined, (e) => plainError(e));
         request.commands.push({ cmd, status: problem ? "failed" : "done", note: problem });
+        this.send({ type: "drew", steps: cmd.steps, ...(problem ? { problem } : {}) });
       });
     };
     await this.brain.stream(this.system, [...this.turns(), { role: "user", text, images: [fitted.png.toString("base64")] }], (d) => {
