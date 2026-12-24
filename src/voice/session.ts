@@ -747,7 +747,7 @@ export class VoiceSession {
       }
       case "mac": {
         const r = await cua.call<{ effect?: string; changed?: boolean; volume?: number; brightness?: number }>("system_control", { action: cmd.do, ...(cmd.value !== undefined ? { value: cmd.value } : {}) });
-        if (!r.changed) return cmd.do === "pause" ? "nothing was playing" : "it already was";
+        if (!r.changed) return "it already was";
         return cmd.do.includes("volume") ? `volume is ${r.volume}%` : cmd.do.includes("brightness") ? `brightness is ${r.brightness}%` : undefined;
       }
       case "look": return this.lookAndPlan(cmd.why, request);
