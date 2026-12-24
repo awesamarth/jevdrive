@@ -381,6 +381,8 @@ export class VoiceSession {
   }
 
   private async draw(s: BrowserSurface, steps: DrawStep[]): Promise<void> {
+    // Only keys (select all, delete): no place on the page to have seen first.
+    if (steps.every((q) => "key" in q)) return s.draw(steps);
     const c = this.canvas;
     if (!c || c.surface !== s) throw new Error("look at the page first, then draw in its pixels");
     const at = ([x, y]: [number, number]): [number, number] => [x * c.scale, y * c.scale];
