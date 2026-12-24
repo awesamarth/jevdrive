@@ -414,7 +414,12 @@ export class Utterance {
   private run(cmds: Command[], text: string): void {
     let said = false, self = false;
     const seen = new Map<string, number>();
+    let looked = false;
     for (const cmd of cmds) {
+      // Points written along with a look were chosen before seeing the picture, and the look writes these commands
+      // itself: "delete the first square" ran twice, the second time with guessed points (Dec 25).
+      if (looked && (cmd.op === "click_at" || cmd.op === "drag" || (cmd.op === "draw" && cmd.steps.some((q) => !("key" in q))))) continue;
+      if (cmd.op === "look") looked = true;
       // One reply per pause: a second is the brain talking over itself.
       if (cmd.op === "say") { if (said) continue; said = true; }
       // One call works out everything these words change about the assistant.
