@@ -257,6 +257,15 @@ export function buildCandidates(rows: Row[]): Candidate[] {
       }
     }
     if (!label) continue;
+    // A list row around a button or link of the same name (Spotify's playlists): the control inside is what
+    // responds. The row takes AXPress too, and only gets highlighted (Dec 24).
+    // Only a row that claims AXPress: one without it (System Settings' sidebar) is clicked as a row, which works.
+    if (!opens && r.actions.includes("press") && (r.role === "AXRow" || r.role === "AXCell")) {
+      for (let j = i + 1; j < rows.length && rows[j]!.depth > r.depth; j++) {
+        const d = rows[j]!;
+        if ((d.role === "AXButton" || d.role === "AXLink") && d.enabled && d.actions.includes("press") && labelOf(rows, j) === label) { index = d.index; break; }
+      }
+    }
     if (within.some((w) => w.label === label)) continue;
     // A cell with no action of its own, in a row that is offered: what can be pressed in it is offered by itself, and
     // the rest is text (a track's number, its date). A long playlist had over a hundred of them (Dec 24).
