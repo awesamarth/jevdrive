@@ -46,6 +46,8 @@ export class VoiceSession {
   private system = "";
   /** Where tasks run: the app (and browser tab) the last command worked in. */
   private target?: { app: string; surface?: Surface };
+  /** The app whose last command was select all: a delete right after it is meant for that selection. */
+  private selectedAll?: number;
   private front?: { app: string; title?: string; pid: number; windowId: number };
   private readonly localPages = new WeakMap<Command, { surface: BrowserSurface; url: string }>();
   private queue: { cmd: Command; request: Entry; entry: Entry["commands"][number]; id: number }[] = [];
@@ -600,6 +602,8 @@ export class VoiceSession {
 
   /** Runs one command. Returns a short note for the brain; a note starting "FAILED:" marks a failure. */
   private async execute(cmd: Command, id: number, request?: Entry): Promise<string | undefined> {
+    const selectedAll = this.selectedAll;
+    this.selectedAll = undefined;
     // Cua silently recreates idle sessions with default cursor settings under the same label.
     // Clicky supplies the visible action cursor. Reassert this session's setting before input.
     if (cmd.op === "task" || cmd.op === "keys" || cmd.op === "url") {
@@ -734,18 +738,29 @@ export class VoiceSession {
         // focus (Cua's focused_role). Without that answer (an older Cua), never in a browser.
         const modified = keys.some((k) => ["cmd", "ctrl", "alt"].includes(k));
         const types = !modified && (keys[0]!.length === 1 || ["space", "delete", "backspace", "forwarddelete"].includes(keys[0]!));
+        // Delete right after select all empties a note or a box, so there a text field is what it needs. With
+        // anything else focused (Notes' list of notes) it would delete every item, so it isn't sent.
+        const clears = selectedAll === pid && /^(delete|backspace|forwarddelete)$/.test(keys[0]!);
         if (types) {
-          const win = this.target?.surface?.ref();
+          const win = (this.target?.surface ?? (clears ? await this.surfaceFor(undefined, false).catch(() => undefined) : undefined))?.ref();
           const state = win ? await cua.call<{ focused_role?: string }>("get_window_state", {
             pid: win.pid, window_id: win.window_id, include_screenshot: false, max_elements: 1,
           }).catch(() => undefined) : undefined;
           const role = state?.focused_role;
-          if (role ? /^AX(TextField|TextArea|ComboBox|SearchField)$/.test(role) : this.target?.surface?.kind === "browser") {
+          const inText = !!role && /^AX(TextField|TextArea|ComboBox|SearchField)$/.test(role);
+          if (clears && !inText) {
+            if (this.target?.surface?.kind !== "native" || !request || request.handedOver) return "FAILED:not_in_text";
+            request.handedOver = true;
+            this.issue({ op: "look", why: "select all and delete was stopped: the keyboard is not in a text, so it could have deleted whole items. If the user wants a text emptied: click_at inside that text, then keys cmd+a, then keys delete. Otherwise say what stopped you" }, request);
+            return "the keyboard isn't in the text; looking to find it";
+          }
+          if (!clears && (role ? inText : this.target?.surface?.kind === "browser")) {
             return `FAILED:not sent: a text field has the keyboard focus, so "${cmd.keys}" would be typed into it; click the control instead`;
           }
         }
         if (keys.length > 1) await cua.call("hotkey", { pid, keys, post_action_wait: "none" });
         else await cua.call("press_key", { pid, key: keys[0], post_action_wait: "none" });
+        if (keys.length === 2 && keys.includes("cmd") && keys.includes("a")) this.selectedAll = pid;
         return undefined;
       }
       case "mac": {
@@ -1119,6 +1134,7 @@ const SPOKEN: Record<string, string> = {
   quit_unclear: "I didn't quit anything. Say ‘close this app’ or name the app.",
   cancel_unconfirmed: "I couldn't confirm Cancel on that alert.",
   scroll_unconfirmed: "It didn't move. It may already be at the end.",
+  not_in_text: "The keyboard wasn't in the text, so I didn't delete anything. Click into it and say that again.",
   not_typed: "I couldn't find where to type that, so I stopped.",
 };
 /** Voice works in the app the user is watching: real input there (see NativeSurface.foreground). */
