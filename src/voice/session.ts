@@ -397,8 +397,10 @@ export class VoiceSession {
   }
 
   /** Single commands whose meaning doesn't need a planner round trip. */
-  private quick(segment: string): Command | undefined {
+  private quick(segment: string): Command | undefined | Promise<Command | undefined> {
     if (!ISOLATED && this.front && quitCurrentApp(segment)) return { op: "quit", name: this.front.app };
+    const closes = ISOLATED ? undefined : namedQuit(segment, this.aliases);
+    if (closes) return this.quitRunning(closes);
     if (!ISOLATED && this.front && !resolveBrowser(this.front.app) && scrollIntent(segment)) {
       return { op: "task", goal: segment, once: true };
     }
@@ -406,6 +408,12 @@ export class VoiceSession {
     if (!q) return;
     if (ISOLATED ? this.target?.surface?.kind !== "browser" : !resolveBrowser(this.front?.app ?? "")) return;
     return q.keys ? { op: "keys", keys: q.keys } : { op: "task", goal: `Click ${q.click}`, once: true };
+  }
+
+  /** "Close Notes": quit it without asking the brain (~2 s), if it is open. */
+  private async quitRunning(name: string): Promise<Command | undefined> {
+    const running = await cua.runningApps().catch(() => []);
+    return running.some((a) => a.pid && a.name === name) ? { op: "quit", name } : undefined;
   }
 
   /** Consume a literal instruction only after any preceding navigation has completed. */
@@ -1148,6 +1156,12 @@ function foreground(s: NativeSurface): NativeSurface {
 
 function quitCurrentApp(said: string): boolean {
   return /^(?:(?:okay|ok|now|please|can you|could you|just|and|then) )*(?:close|quit|exit) (?:this|the|the current|current) (?:app|application)(?: now| please)?$/.test(words(said).join(" "));
+}
+
+/** The app in "close Notes", said on its own. */
+export function namedQuit(said: string, aliases: Map<string, string>): string | undefined {
+  const name = /^(?:(?:okay|ok|now|please|can you|could you|just|and|then) )*(?:close|quit|exit) (?:the )?(.+?)(?: app)?(?: now| please)*$/.exec(words(said).join(" "))?.[1];
+  return name ? aliases.get(name) : undefined;
 }
 
 /** Whether the planner's Quit stands. Only a browser needs the user's own words for it: "close this tab" was heard as

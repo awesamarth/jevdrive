@@ -188,7 +188,7 @@ export interface PlannerIO {
   /** A complete literal instruction on a known surface. Pure; called again at commit. */
   local?: (text: string) => Command | "handled" | undefined;
   /** A command said on its own in the new words (reflex.ts quickCommand): runs without the brain. */
-  quick?: (segment: string) => Command | undefined;
+  quick?: (segment: string) => Command | undefined | Promise<Command | undefined>;
   /** The user's own pause length (settings.json). */
   pauseMs?: () => number | undefined;
   /** Jev's answer when the new words are surely one simple command (route.ts); runs without the brain. */
@@ -348,7 +348,8 @@ export class Utterance {
       this.markPlanned(words, text);
       return;
     }
-    const quick = this.io.quick?.(text);
+    const quick = await this.io.quick?.(text);
+    if (this.closed) return;
     if (quick) {
       this.ahead?.controller.abort();
       this.ahead = undefined;
