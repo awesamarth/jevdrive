@@ -1158,15 +1158,18 @@ export class BrowserSurface implements Surface {
     // Enter as a key of its own: a "\n" at the end of the text is a line break in a multi-line field, so a chat
     // message was written, never sent, and reported done (Dec 23). In the same call where the driver can.
     const together = submit && await cua.accepts("browser_type", "submit");
-    const r = await cua.call<{ effect?: string; status?: string; replaced_chars?: number; enter_pressed?: boolean }>("browser_type",
+    const unsure = "typed it, but couldn't confirm that Enter went through";
+    const r = await cua.call<{ effect?: string; summary?: string }>("browser_type",
       { ...this.tab, at, text, replace: true, ...(together ? { submit: true } : {}) }).catch((e) => {
-        // Enter may have gone through: typing it again could send it twice.
-        if (/"enter_(pressed|uncertain)":true/.test(JSON.stringify(e?.payload ?? ""))) throw new Error("typed it, but couldn't confirm that Enter went through");
+        // Unless the driver refused (then nothing was sent), Enter may have gone through: never type it again.
+        if (together && !(e instanceof CuaError && (e.payload as { effect?: string })?.effect === "refused")) throw new Error(unsure);
         return undefined;
       });
     if (r?.effect === "suspected_noop") throw new Error(`typed into the field, but it does not show the text afterwards; nothing was submitted`);
-    // Submitted: whatever the read-back says (a field that already held this text can't confirm it), never type it again.
-    if (r?.enter_pressed) return "done";
+    // Submitted, whatever the read-back says (a field that already held this text can't confirm it). The driver says so
+    // only in its summary: its answer has no field for it, and every search and message got a second Enter (Dec 25).
+    if (together && / and pressed Enter\b/.test(r?.summary ?? "")) return "done";
+    if (together && r && r.effect !== "refused") throw new Error(unsure);
     if (r?.effect === "confirmed") {
       if (submit) refused(await cua.call("browser_type", { ...this.tab, at, text: "\n", mode: "keystrokes" }), clean(ref.name ?? ""));
       return "done";

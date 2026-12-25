@@ -639,7 +639,7 @@ async function drive(
       }
       // Judged complete with text still to type: an earlier, similar result was taken for this one ("X spoiler
       // free" showing, "X spoiler free movie review" asked for). Ask once more, saying so.
-      if (hooks?.mustType && d.completion && d.completion.verdict === "complete" && decideNext(d, r.options.minConfidence) !== "act" && unusedInputs(r).length) {
+      if (hooks?.mustType && d.completion && d.completion.verdict === "complete" && decideNext(d, r.options.minConfidence) !== "act" && unusedInputs(r).some((i) => !keyedIn(r, i.text))) {
         const again = await decide({ goal: r.goal, app: surface.appName, title: obs.title, url: obs.url, expected, tree: obs.text, candidates: view.candidates,
           history: [...r.history, `not typed yet: ${unusedInputs(r).map((i) => JSON.stringify(i.text)).join(", ")}. What the screen shows is from before; the goal is not reached until this is typed`] });
         r.totals.jev_ms += d.ms;
@@ -1088,6 +1088,14 @@ const dedupe = (xs: string[]) => [...new Set(xs)];
 
 function unusedInputs(r: RunRecord): RunInput[] {
   return (r.inputs ?? []).filter((_, slot) => !r.inputs_used?.includes(slot));
+}
+
+/** The text went in through on-screen keys ("67*69" pressed as 6, 7, Multiply, 6, 9 in Calculator, which has no
+ * text field): its letters and digits, in order. */
+function keyedIn(r: RunRecord, text: string): boolean {
+  const chars = (text.toLowerCase().match(/[\p{L}\p{N}]/gu) ?? []).join("");
+  const keys = r.steps.map((s) => s.action?.ok ? /^button:([\p{L}\p{N}])(?:[@#]|$)/u.exec(s.action.candidate)?.[1] ?? "" : "").join("").toLowerCase();
+  return !!chars && keys.endsWith(chars);
 }
 
 /** Compact, structured result for the calling agent (MCP tool result / CLI stdout). */
