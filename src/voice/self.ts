@@ -39,7 +39,7 @@ export const SETTINGS: Record<keyof Settings, Rule> = {
   provider: { about: "whose account runs the model", values: ["chatgpt", "openai", "anthropic", "openrouter", "custom"] },
   model: { about: "the model's id at that provider", type: "string" },
   effort: { about: "how long the model thinks; higher is slower (chatgpt, openai and openrouter only)", values: ["none", "minimal", "low", "medium", "high", "xhigh"], default: "low" },
-  fast: { about: "OpenAI's Fast mode, on the ChatGPT plan only: quicker answers, but the plan's allowance is used about 2.5 times as fast", type: "boolean", default: true },
+  fast: { about: "OpenAI's Fast mode, on the ChatGPT plan only: quicker answers, but the plan's allowance is used about 2.5 times as fast", type: "boolean", default: false },
   speech: { about: "speech recognition: Apple's or Hex's on this Mac, or OpenAI's in the cloud", values: ["apple", "hex", "openai"], default: "apple" },
   speakReplies: { about: "say replies out loud with the Mac's voice", type: "boolean", default: false },
   textSize: { about: "size of the text next to the cursor, in points", min: 9, max: 32, default: 12 },
