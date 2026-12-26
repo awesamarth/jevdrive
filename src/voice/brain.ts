@@ -24,6 +24,8 @@ export interface BrainConfig {
   /** openai: reasoning effort (default "low": fastest that every OpenAI model accepts). compatible: sent as
    * OpenRouter's `reasoning.effort` only when set. */
   effort?: string;
+  /** openai: "priority" is OpenAI's Fast mode (planner call, Dec 26, 15 each: median 3.5 -> 1.5 s, slowest 16 -> 2.3 s). */
+  service_tier?: string;
   /** compatible: extra request fields (OpenRouter `provider` routing, ...). */
   extra?: Record<string, unknown>;
 }
@@ -156,6 +158,7 @@ async function openai(c: BrainConfig, model: string, key: Key, system: string, i
       stream: true,
       store: false,
       reasoning: { effort: c.effort ?? "low" },
+      ...(c.service_tier ? { service_tier: c.service_tier } : {}),
       ...(maxTokens ? { max_output_tokens: maxTokens } : {}),
     }),
   });

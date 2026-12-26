@@ -73,6 +73,8 @@ export function inUse(s: Partial<Settings> = readSettings().settings): { kind: K
   const config = configFor(kind);
   if (s.model) config.model = s.model;
   if (s.effort && TAKES_EFFORT(kind)) config.effort = s.effort;
+  // Only on the plan: with an API key it costs more per call, which is the user's to choose (config.json).
+  if (kind === "chatgpt" && s.fast !== false) config.service_tier = "priority";
   return { kind, config };
 }
 

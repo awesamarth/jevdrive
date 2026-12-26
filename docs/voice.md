@@ -67,6 +67,7 @@ Fields:
 | `api_key_cmd` | a command that prints the key, run when needed (keeps the key out of the file). Or `api_key` with the key itself |
 | `keychain` | the name of a key saved with `jevdrive voice key <name>` (`openai`, `anthropic`, `openrouter`, `custom`) |
 | `effort` | reasoning effort, for models that have it (`low` is a good start) |
+| `service_tier` | `openai` only: `priority` is OpenAI's Fast mode. On by default with the ChatGPT plan, where it uses the allowance about 2.5 times as fast (`"fast": false` in `~/.ultraclicky/settings.json`, or "turn off fast mode", stops it); with an API key it costs more per call and is off |
 | `extra` | extra request fields sent as they are (OpenRouter's `provider` routing, for example) |
 
 Environment variables `JEVDRIVE_BRAIN_PROVIDER`, `_MODEL`, `_BASE_URL`, `_API_KEY`, `_API_KEY_CMD`, `_EFFORT` override the file for one run.
